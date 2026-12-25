@@ -58,6 +58,8 @@ def test_body_word_count_ignores_non_visible_tags():
       <noscript>Please enable JavaScript to view this app<style>.ns { display: block; }</style></noscript>
       <template><p>Template content should not count</p><script>var nested = 1;</script></template>
       <svg viewBox="0 0 100 100"><title>Ignored icon title</title><text>Ignored SVG text</text></svg>
+      <div hidden>Hidden modal content should not count</div>
+      <span aria-hidden="true">Aria hidden decorative label</span>
       <p>Visible paragraph text</p>
     </body>
     """
@@ -252,6 +254,9 @@ def test_javascript_check_reports_unavailable_browser(monkeypatch):
     assert report.rendered_word_count is None
     assert report.raw_to_rendered_ratio is None
     assert report.js_reliant is None
+    assert report.raw_primary_word_count == 2
+    assert report.rendered_primary_word_count is None
+    assert report.primary_raw_to_rendered_ratio is None
 
 
 def test_javascript_check_compares_rendered_content(monkeypatch):
@@ -329,6 +334,86 @@ def test_javascript_check_handles_zero_visible_words_without_division_error(monk
     assert report.raw_word_count == 0
     assert report.rendered_word_count == 0
     assert report.raw_to_rendered_ratio == 1.0
+    assert report.js_reliant is False
+    assert report.raw_primary_word_count == 0
+    assert report.rendered_primary_word_count == 0
+    assert report.primary_raw_to_rendered_ratio == 1.0
+
+
+def test_javascript_check_flags_spa_with_large_ssr_shell_and_empty_main(monkeypatch):
+    header_words = " ".join(f"nav{i}" for i in range(50))
+    footer_words = " ".join(f"foot{i}" for i in range(50))
+    main_words = " ".join(f"article{i}" for i in range(80))
+
+    raw_html = f"""
+    <body>
+      <header><nav>{header_words}</nav></header>
+      <main></main>
+      <footer>{footer_words}</footer>
+    </body>
+    """
+    rendered_html = f"""
+    <body>
+      <header><nav>{header_words}</nav></header>
+      <main><h1>Client Rendered Article</h1><p>{main_words}</p></main>
+      <footer>{footer_words}</footer>
+    </body>
+    """
+
+    async def rendered_page(url: str) -> str:
+        return rendered_html
+
+    monkeypatch.setattr(auditor, "render_html", rendered_page)
+
+    report, _ = asyncio.run(check_javascript("https://example.com", raw_html))
+
+    assert report.rendering_available is True
+    assert report.raw_word_count == 100
+    assert report.rendered_word_count == 183
+    assert report.raw_to_rendered_ratio == round(100 / 183, 3)
+    assert report.raw_primary_word_count == 0
+    assert report.rendered_primary_word_count == 83
+    assert report.primary_raw_to_rendered_ratio == 0.0
+    assert report.js_reliant is True
+
+
+def test_javascript_check_passes_ssr_page_even_when_js_injects_boilerplate_and_hidden_widgets(monkeypatch):
+    primary_words = " ".join(f"content{i}" for i in range(60))
+    injected_boilerplate = " ".join(f"promo{i}" for i in range(200))
+    hidden_widget = " ".join(f"modal{i}" for i in range(150))
+
+    raw_html = f"""
+    <body>
+      <main>
+        <h1>Server Rendered Documentation</h1>
+        <p>{primary_words}</p>
+      </main>
+    </body>
+    """
+    rendered_html = f"""
+    <body>
+      <main>
+        <h1>Server Rendered Documentation</h1>
+        <p>{primary_words}</p>
+        <div hidden>{hidden_widget}</div>
+        <div aria-hidden="true">{hidden_widget}</div>
+      </main>
+      <aside>{injected_boilerplate}</aside>
+      <footer>{injected_boilerplate}</footer>
+    </body>
+    """
+
+    async def rendered_page(url: str) -> str:
+        return rendered_html
+
+    monkeypatch.setattr(auditor, "render_html", rendered_page)
+
+    report, _ = asyncio.run(check_javascript("https://example.com", raw_html))
+
+    assert report.rendering_available is True
+    assert report.raw_primary_word_count == 63
+    assert report.rendered_primary_word_count == 63
+    assert report.primary_raw_to_rendered_ratio == 1.0
     assert report.js_reliant is False
 
 
@@ -827,6 +912,10 @@ def test_check_llms_file_reports_truncation_and_original_byte_length(monkeypatch
 def test_run_audit_returns_content_structure_when_rendering_unavailable(monkeypatch):
     semantic_html = """
     <html>
+      <head>
+        <title>Structured Page</title>
+        <meta name="description" content="Clear semantic landmarks and readable content.">
+      </head>
       <body>
         <main>
           <h1>Structured Page</h1>

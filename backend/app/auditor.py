@@ -17,6 +17,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
 from .config import settings
+from .content_extractor import extract_primary_content
 from .content_structure import analyze_content_structure
 from .models import (
     AgentRule,
@@ -97,6 +98,7 @@ FEED_MEDIA_TYPES = frozenset({"application/rss+xml", "application/atom+xml", "ap
 MAX_SITEMAP_REDIRECTS = 5
 UNSAFE_XML_PATTERN = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 NON_VISIBLE_TAGS = ("script", "style", "noscript", "template", "svg")
+PRIMARY_JS_RELIANCE_THRESHOLD = 0.5
 RENDERING_UNAVAILABLE_MESSAGE = (
     "Browser rendering is unavailable in this deployment; "
     "JavaScript reliance could not be evaluated."
@@ -111,12 +113,7 @@ def _site_root(url: str) -> str:
 
 
 def _body_word_count(html: str) -> int:
-    body = BeautifulSoup(html, "html.parser").body
-    if body is None:
-        return 0
-    for tag in body.find_all(NON_VISIBLE_TAGS):
-        tag.decompose()
-    return len(re.findall(r"\b[\w'-]+\b", body.get_text(" ", strip=True)))
+    return extract_primary_content(html).total_word_count
 
 
 async def _get_text(
@@ -890,7 +887,9 @@ async def check_javascript(url: str, raw_html: str) -> tuple[JavaScriptReport, s
     partial result instead of allowing Playwright's launch error to become an
     opaque HTTP 500 response.
     """
-    raw_words = _body_word_count(raw_html)
+    raw_content = extract_primary_content(raw_html)
+    raw_words = raw_content.total_word_count
+    raw_primary_words = raw_content.primary_word_count
     try:
         rendered_html = await render_html(url)
     except (PlaywrightError, RuntimeError, OSError):
@@ -902,18 +901,34 @@ async def check_javascript(url: str, raw_html: str) -> tuple[JavaScriptReport, s
                 js_reliant=None,
                 rendering_available=False,
                 error=RENDERING_UNAVAILABLE_MESSAGE,
+                raw_primary_word_count=raw_primary_words,
+                rendered_primary_word_count=None,
+                primary_raw_to_rendered_ratio=None,
             ),
             None,
         )
 
-    rendered_words = _body_word_count(rendered_html)
+    rendered_content = extract_primary_content(rendered_html)
+    rendered_words = rendered_content.total_word_count
+    rendered_primary_words = rendered_content.primary_word_count
     ratio = raw_words / rendered_words if rendered_words else 1.0
+    primary_ratio = (
+        raw_primary_words / rendered_primary_words
+        if rendered_primary_words
+        else 1.0
+    )
+    js_reliant = rendered_primary_words > 0 and (
+        raw_primary_words == 0 or primary_ratio < PRIMARY_JS_RELIANCE_THRESHOLD
+    )
     return (
         JavaScriptReport(
             raw_word_count=raw_words,
             rendered_word_count=rendered_words,
             raw_to_rendered_ratio=round(ratio, 3),
-            js_reliant=rendered_words > 0 and ratio < 0.2,
+            js_reliant=js_reliant,
+            raw_primary_word_count=raw_primary_words,
+            rendered_primary_word_count=rendered_primary_words,
+            primary_raw_to_rendered_ratio=round(primary_ratio, 3),
         ),
         rendered_html,
     )

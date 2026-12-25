@@ -5,7 +5,10 @@ def test_semantic_page_passes_with_landmarks_headings_and_patterns():
     html = """
     <!doctype html>
     <html>
-      <head><title>Ignored head title</title></head>
+      <head>
+        <title>Ignored head title</title>
+        <meta name="description" content="Geo Audit technical documentation for AI retrievers.">
+      </head>
       <body>
         <header><nav><a href="/">Home</a></nav></header>
         <main>
@@ -66,6 +69,11 @@ def test_semantic_page_passes_with_landmarks_headings_and_patterns():
     assert report.faq_count == 1
     assert report.content_density > 0.7
     assert report.main_content_word_count <= report.total_word_count
+    assert report.has_title is True
+    assert report.has_meta_description is True
+    assert report.oversized_paragraph_count == 0
+    assert report.blockquote_count == 0
+    assert report.cite_count == 0
 
 
 def test_unsemantic_div_only_page_fails():
@@ -114,15 +122,21 @@ def test_skipped_heading_levels_and_multiple_h1s_are_flagged():
 
 def test_citation_patterns_distinguish_layout_tables_and_summaryless_details():
     html = """
-    <body>
-      <main>
-        <h1>Patterns</h1>
-        <table><tr><td>Layout cell</td></tr></table>
-        <table><tr><th>Header cell</th></tr><tr><td>Value</td></tr></table>
-        <details><p>Missing summary</p></details>
-        <details><summary>Question?</summary><p>Answer.</p></details>
-      </main>
-    </body>
+    <html>
+      <head>
+        <title>Patterns</title>
+        <meta name="description" content="Structured table and FAQ patterns.">
+      </head>
+      <body>
+        <main>
+          <h1>Patterns</h1>
+          <table><tr><td>Layout cell</td></tr></table>
+          <table><tr><th>Header cell</th></tr><tr><td>Value</td></tr></table>
+          <details><p>Missing summary</p></details>
+          <details><summary>Question?</summary><p>Answer.</p></details>
+        </main>
+      </body>
+    </html>
     """
     report = analyze_content_structure(html)
 
@@ -184,8 +198,210 @@ def test_empty_and_malformed_html_handled_safely():
     assert head_only_report.total_word_count == 0
     assert head_only_report.passed is False
 
-    malformed_report = analyze_content_structure("<body><main><h1>Unclosed heading<p>Some text<div>broken")
+    malformed_report = analyze_content_structure(
+        "<head><title>Malformed</title><meta name='description' content='Still parses'></head>"
+        "<body><main><h1>Unclosed heading<p>Some text<div>broken"
+    )
     assert malformed_report.has_primary_landmark is True
     assert malformed_report.h1_count == 1
     assert malformed_report.total_word_count > 0
     assert malformed_report.passed is True
+
+
+def test_svg_hidden_and_aria_hidden_elements_excluded_from_structure_and_words():
+    html = """
+    <html>
+      <head>
+        <title>Clean Page</title>
+        <meta name="description" content="Valid page with decorative SVG and hidden modal.">
+      </head>
+      <body>
+        <main>
+          <h1>Visible Title <svg><title>Icon Title</title><text>SVG Words</text></svg></h1>
+          <p>
+            Visible paragraph text.
+            <span hidden>Hidden modal text with many extra words</span>
+            <span aria-hidden="true">Decorative aria hidden words</span>
+          </p>
+          <div hidden>
+            <h2>Hidden Heading</h2>
+            <h4>Skipped Hidden Heading</h4>
+            <ul><li>Hidden list item</li></ul>
+            <img src="hidden.png">
+          </div>
+          <div aria-hidden="true">
+            <ul><li>Aria hidden list item</li></ul>
+            <img src="aria-hidden.png">
+          </div>
+        </main>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html)
+
+    assert report.passed is True
+    assert report.issues == []
+    assert report.h1_count == 1
+    assert report.heading_counts["h2"] == 0
+    assert report.heading_counts["h4"] == 0
+    assert report.skipped_heading_levels == []
+    assert report.list_count == 0
+    assert report.image_count == 0
+    assert report.total_word_count == 5
+    assert report.main_content_word_count == 5
+    assert report.max_paragraph_word_count == 3
+
+
+def test_boilerplate_lists_and_footer_headings_do_not_distort_primary_checks():
+    html = """
+    <html>
+      <head>
+        <title>Docs Guide</title>
+        <meta name="description" content="Primary content scoped checks.">
+      </head>
+      <body>
+        <header>
+          <nav>
+            <ul><li><a href="/">Home</a></li><li><a href="/docs">Docs</a></li></ul>
+          </nav>
+        </header>
+        <main>
+          <h1>Guide Title</h1>
+          <h2>Section One</h2>
+          <p>Clear primary content explaining how retrieval chunking works.</p>
+          <ul><li>Primary list item</li></ul>
+        </main>
+        <footer>
+          <h5>Footer Heading That Would Skip Levels</h5>
+          <ul><li>Footer link</li></ul>
+        </footer>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html)
+
+    assert report.passed is True
+    assert report.issues == []
+    assert report.list_count == 1
+    assert report.h1_count == 1
+    assert report.heading_counts["h5"] == 0
+    assert report.skipped_heading_levels == []
+    assert report.heading_hierarchy_valid is True
+
+
+def test_empty_headings_do_not_satisfy_h1_requirement():
+    html = """
+    <html>
+      <head>
+        <title>Empty Heading Test</title>
+        <meta name="description" content="Testing empty heading filtering.">
+      </head>
+      <body>
+        <main>
+          <h1>   </h1>
+          <h1><svg><title>Logo</title></svg><span aria-hidden="true">Brand</span></h1>
+          <h1><span hidden>Secret</span></h1>
+          <p>Body text with no visible main heading.</p>
+        </main>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html)
+
+    assert report.passed is False
+    assert report.h1_count == 0
+    assert report.heading_hierarchy_valid is False
+    assert any("<h1>" in issue for issue in report.issues)
+
+
+def test_chunkability_flags_oversized_paragraphs_and_high_words_per_heading():
+    long_paragraph = " ".join(f"word{i}" for i in range(170))
+    medium_paragraph = " ".join(f"term{i}" for i in range(140))
+    html = f"""
+    <html>
+      <head>
+        <title>Long Wall of Text</title>
+        <meta name="description" content="Testing RAG chunkability checks.">
+      </head>
+      <body>
+        <main>
+          <h1>Long Article</h1>
+          <p>{long_paragraph}</p>
+          <p>{medium_paragraph}</p>
+        </main>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html)
+
+    assert report.passed is False
+    assert report.paragraph_count == 2
+    assert report.max_paragraph_word_count == 170
+    assert report.oversized_paragraph_count == 1
+    assert report.words_per_heading == 312.0
+    assert any("oversized paragraph" in issue.lower() for issue in report.issues)
+    assert any("words-per-heading" in issue.lower() for issue in report.issues)
+
+
+def test_short_pages_skip_words_per_heading_failure_check():
+    body_text = " ".join(f"word{i}" for i in range(120))
+    html = f"""
+    <html>
+      <head>
+        <title>Concise Landing Page</title>
+        <meta name="description" content="Short landing page under 300 words.">
+      </head>
+      <body>
+        <main>
+          <h1>Concise Product</h1>
+          <p>{body_text}</p>
+        </main>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html)
+
+    assert report.passed is True
+    assert report.issues == []
+    assert report.main_content_word_count == 122
+    assert report.words_per_heading == 122.0
+
+
+def test_metadata_image_alt_coverage_and_citation_metrics():
+    html = """
+    <html>
+      <head>
+        <title>   </title>
+        <meta name="description" content="   ">
+      </head>
+      <body>
+        <header><img src="logo-without-alt.png"></header>
+        <main>
+          <h1>Research Summary</h1>
+          <p>Findings from our benchmark study.</p>
+          <img src="chart.png" alt="Benchmark latency chart">
+          <img src="diagram.png">
+          <img src="empty-alt.png" alt="   ">
+          <img src="divider.png" role="presentation">
+          <img src="spacer.png" role="none">
+          <blockquote>
+            <p>Deterministic chunking improves citation accuracy.</p>
+            <cite>GEO Research Paper</cite>
+          </blockquote>
+        </main>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html)
+
+    assert report.passed is False
+    assert report.has_title is False
+    assert report.has_meta_description is False
+    assert report.image_count == 3
+    assert report.images_with_alt_count == 1
+    assert report.image_alt_coverage == round(1 / 3, 3)
+    assert report.blockquote_count == 1
+    assert report.cite_count == 1
+    assert any("<title>" in issue for issue in report.issues)
+    assert any('meta name="description"' in issue for issue in report.issues)
+    assert any("2 of 3 primary-content image(s)" in issue for issue in report.issues)
