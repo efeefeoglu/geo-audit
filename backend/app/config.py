@@ -13,6 +13,9 @@ class Settings(BaseSettings):
     min_words_for_heading_density: int = 300
     primary_js_word_ratio: float = 0.5
     min_content_structure_score: int = 75
+    max_deep_verification_urls: int = 3
+    min_markdown_word_ratio: float = 0.35
+    min_markdown_heading_overlap: float = 0.5
 
     model_config = SettingsConfigDict(env_prefix="GEO_AUDIT_", env_file=".env")
 

@@ -12,16 +12,28 @@ from app.ai_policy import (
     parse_tdm_from_headers,
     parse_tdm_from_html,
     parse_tdmrep_json,
+    reconcile_agent_policies,
 )
 from app.auditor import (
+    analyze_markdown_parity,
     check_markdown_delivery,
     extract_feeds,
     extract_markdown_alternates,
     fetch_tdmrep_file,
     run_audit,
+    verify_markdown_alternates,
+    verify_tdm_policy_urls,
 )
+from app.content_structure import analyze_content_structure
+from app.dom_snapshot import build_dom_snapshot
 from app.main import app
-from app.models import AgentRule, RobotsReport, TDMRepFileReport
+from app.models import (
+    AgentRule,
+    MarkdownAlternateLink,
+    PageDirective,
+    RobotsReport,
+    TDMRepFileReport,
+)
 
 
 def _mock_client(handler) -> httpx.AsyncClient:
@@ -624,3 +636,470 @@ def test_api_audit_serializes_ai_policy_and_markdown_delivery(monkeypatch):
             "title": "Markdown",
         }
     ]
+    assert ai_policy["deep_verification_performed"] is False
+    assert ai_policy["policy_verifications"] == []
+    assert len(ai_policy["effective_policies"]) == len(auditor.AI_AGENT_CATEGORIES)
+    assert md["deep_verification_performed"] is False
+    assert md["alternate_verifications"] == []
+    assert md["parity"] is not None
+    assert md["parity"]["passed"] is True
+    assert md["parity"]["heading_overlap_ratio"] == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Deterministic per-agent policy reconciliation & PageDirective conflicts
+# ---------------------------------------------------------------------------
+
+
+def test_reconcile_agent_policies_combines_all_standards_and_detects_page_directive_conflicts():
+    robots = _make_robots_report(
+        found=True,
+        search_passed=True,
+        training_passed=False,
+        blocked_agents={"GPTBot"},
+    )
+    robots.page_directives = [
+        PageDirective(source="x-robots-tag", directive="noindex", target="OAI-SearchBot"),
+        PageDirective(source="meta", directive="nosnippet", target=None),
+        PageDirective(source="meta", directive="noai", target="ClaudeBot"),
+    ]
+    report = build_ai_policy_report(
+        final_url="https://example.com/article",
+        response_headers={
+            "Content-Signal": "search=yes, ai-input=yes",
+            "TDM-Reservation": "0",
+        },
+        html="",
+        robots_text=(
+            "User-agent: *\nContent-Signal: ai-train=no, search=yes\n"
+            "User-agent: GPTBot\nDisallow: /\nContent-Signal: ai-train=yes\n"
+        ),
+        robots_report=robots,
+        tdmrep_file=_missing_tdmrep(),
+    )
+
+    by_agent = {p.agent: p for p in report.effective_policies}
+    assert set(by_agent.keys()) == set(auditor.AI_AGENT_CATEGORIES.keys())
+
+    # GPTBot: blocked in robots.txt -> crawl/search/ai_train/ai_input all blocked despite Content-Signal & TDM=0
+    gpt = by_agent["GPTBot"]
+    assert gpt.crawl == "blocked"
+    assert gpt.search == "blocked"
+    assert gpt.ai_train == "blocked"
+    assert gpt.ai_input == "blocked"
+    assert gpt.conflicts
+
+    # OAI-SearchBot: allowed in robots.txt, but targeted x-robots-tag: noindex + global meta nosnippet
+    oai = by_agent["OAI-SearchBot"]
+    assert oai.crawl == "allowed"
+    assert oai.search == "blocked"
+    assert oai.ai_train == "blocked"
+    assert oai.ai_input == "blocked"
+    assert "page_directive:x-robots-tag" in oai.sources
+    assert "page_directive:meta" in oai.sources
+    assert oai.conflicts
+
+    # PerplexityBot: allowed in robots.txt, not targeted by OAI-SearchBot noindex,
+    # search=yes -> allowed, ai_input blocked by global meta nosnippet, ai_train blocked by robots.txt * ai-train=no
+    perp = by_agent["PerplexityBot"]
+    assert perp.crawl == "allowed"
+    assert perp.search == "allowed"
+    assert perp.ai_input == "blocked"
+    assert perp.ai_train == "blocked"
+
+    # ClaudeBot: targeted meta noai blocks search/ai_train/ai_input and conflicts with TDM=0 & Content-Signal
+    claude = by_agent["ClaudeBot"]
+    assert claude.crawl == "allowed"
+    assert claude.ai_train == "blocked"
+    assert claude.search == "blocked"
+    assert claude.ai_input == "blocked"
+
+    # Cross-standard PageDirective conflicts surfaced at report level
+    conflict_layers = [tuple(c.layers) for c in report.conflicts]
+    assert ("page_directive:x-robots-tag", "content_signal:http_header") in conflict_layers
+    assert ("page_directive:meta", "content_signal:http_header") in conflict_layers
+    assert ("page_directive:meta", "tdm") in conflict_layers
+    assert report.passed is False
+
+
+def test_reconcile_agent_policies_handles_unknown_robots_and_tdm_reservation():
+    policies = reconcile_agent_policies(
+        robots_report=None,
+        content_signals=[],
+        effective_tdm="reserved",
+        tdm_reservation_source="tdmrep_json",
+    )
+    by_agent = {p.agent: p for p in policies}
+    assert by_agent["GPTBot"].crawl == "unknown"
+    assert by_agent["GPTBot"].search == "unknown"
+    assert by_agent["GPTBot"].ai_input == "unknown"
+    assert by_agent["GPTBot"].ai_train == "blocked"
+    assert "tdm:tdmrep_json" in by_agent["GPTBot"].sources
+
+
+# ---------------------------------------------------------------------------
+# Markdown-to-HTML parity checks
+# ---------------------------------------------------------------------------
+
+
+def test_analyze_markdown_parity_detects_empty_disguised_truncated_and_heading_mismatch():
+    html = """
+    <html>
+      <head><title>API Guide</title></head>
+      <body>
+        <main>
+          <h1>API Guide</h1>
+          <p>This guide explains authentication, pagination, rate limits, error handling, webhooks, and SDK setup in detail for production engineering teams building integrations.</p>
+          <h2>Authentication</h2>
+          <p>Pass your bearer token in the Authorization header for every API request over HTTPS.</p>
+          <h2>Rate Limits</h2>
+          <p>Standard workspaces receive one thousand requests per minute with retry headers on throttle responses.</p>
+        </main>
+      </body>
+    </html>
+    """
+    snapshot = build_dom_snapshot(html)
+    cs = analyze_content_structure(snapshot)
+
+    good_md = (
+        "# API Guide\n\n"
+        "This guide explains authentication, pagination, rate limits, error handling, webhooks, and SDK setup in detail for production engineering teams building integrations.\n\n"
+        "## Authentication\n\n"
+        "Pass your bearer token in the Authorization header for every API request over HTTPS.\n\n"
+        "## Rate Limits\n\n"
+        "Standard workspaces receive one thousand requests per minute with retry headers on throttle responses.\n"
+    )
+    good = analyze_markdown_parity(
+        good_md,
+        cs,
+        snapshot.primary_headings,
+        source="negotiated",
+        source_url="https://example.com/guide",
+    )
+    assert good.passed is True
+    assert good.is_empty is False
+    assert good.is_html_disguised is False
+    assert good.severely_truncated is False
+    assert good.word_count_ratio is not None and good.word_count_ratio >= 0.9
+    assert good.heading_overlap_ratio == 1.0
+    assert good.missing_headings == []
+    assert good.issues == []
+
+    empty = analyze_markdown_parity(
+        "   \n\t  ",
+        cs,
+        snapshot.primary_headings,
+        source="negotiated",
+        source_url="https://example.com/guide",
+    )
+    assert empty.passed is False
+    assert empty.is_empty is True
+    assert empty.markdown_word_count == 0
+    assert any("empty" in issue.lower() for issue in empty.issues)
+
+    disguised = analyze_markdown_parity(
+        "<!doctype html><html><body><h1>API Guide</h1></body></html>",
+        cs,
+        snapshot.primary_headings,
+        source="negotiated",
+        source_url="https://example.com/guide",
+    )
+    assert disguised.passed is False
+    assert disguised.is_html_disguised is True
+    assert any("disguised" in issue.lower() for issue in disguised.issues)
+
+    stub = analyze_markdown_parity(
+        "# API Guide\n\nComing soon.\n",
+        cs,
+        snapshot.primary_headings,
+        source="negotiated",
+        source_url="https://example.com/guide",
+    )
+    assert stub.passed is False
+    assert stub.severely_truncated is True
+    assert stub.word_count_ratio is not None and stub.word_count_ratio < 0.35
+    assert stub.heading_overlap_ratio is not None and stub.heading_overlap_ratio < 0.5
+    assert "Authentication" in stub.missing_headings
+    assert any("truncated" in issue.lower() for issue in stub.issues)
+    assert any("heading overlap" in issue.lower() for issue in stub.issues)
+
+
+# ---------------------------------------------------------------------------
+# Deep verification: TDM-Policy & Markdown alternates, caps, SSRF, default skip
+# ---------------------------------------------------------------------------
+
+
+def test_verify_tdm_policy_and_alternates_enforces_caps_and_ssrf_and_isolates_errors(monkeypatch):
+    async def check_public(url: str) -> None:
+        if "127.0.0.1" in url or "169.254.169.254" in url or "localhost" in url:
+            raise ValueError("Private, loopback, or reserved network addresses are not allowed")
+
+    monkeypatch.setattr(auditor, "validate_public_url", check_public)
+
+    fetched_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        fetched_urls.append(url)
+        if url == "https://policy.example.com/ok.json":
+            return httpx.Response(
+                200,
+                text='{"@context": "http://www.w3.org/ns/odrl.jsonld", "uid": "https://policy.example.com/ok.json"}',
+                headers={"Content-Type": "application/odrl+json"},
+            )
+        if url == "https://policy.example.com/redirect-ssrf":
+            return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+        if url == "https://policy.example.com/missing.json":
+            return httpx.Response(404, text="Not Found")
+        if url == "https://cdn.example.com/doc1.md":
+            return httpx.Response(
+                200,
+                text="# Guide\n\nComplete guide content matching the HTML page words closely.\n",
+                headers={"Content-Type": "text/markdown; charset=utf-8"},
+            )
+        if url == "https://cdn.example.com/doc2.md":
+            return httpx.Response(301, headers={"Location": "http://127.0.0.1/internal.md"})
+        if url == "https://cdn.example.com/doc3.md":
+            return httpx.Response(
+                200,
+                text="<!doctype html><html><body><h1>Oops</h1></body></html>",
+                headers={"Content-Type": "text/markdown"},
+            )
+        return httpx.Response(200, text="# Should not be fetched due to cap")
+
+    html = "<html><body><main><h1>Guide</h1><p>Complete guide content matching the HTML page words closely.</p></main></body></html>"
+    snapshot = build_dom_snapshot(html)
+    cs = analyze_content_structure(snapshot)
+
+    policy_urls = [
+        "https://policy.example.com/ok.json",
+        "http://127.0.0.1/private-policy.json",
+        "https://policy.example.com/redirect-ssrf",
+        "https://policy.example.com/fourth-should-be-capped.json",
+    ]
+    alt_links = [
+        MarkdownAlternateLink(url="https://cdn.example.com/doc1.md", type="text/markdown"),
+        MarkdownAlternateLink(url="https://cdn.example.com/doc2.md", type="text/markdown"),
+        MarkdownAlternateLink(url="https://cdn.example.com/doc3.md", type="text/markdown"),
+        MarkdownAlternateLink(url="https://cdn.example.com/doc4-capped.md", type="text/markdown"),
+    ]
+
+    async def _run():
+        async with _mock_client(handler) as client:
+            pvs = await verify_tdm_policy_urls(client, policy_urls, max_urls=3)
+            avs = await verify_markdown_alternates(
+                client,
+                alt_links,
+                cs,
+                snapshot.primary_headings,
+                max_urls=3,
+            )
+            return pvs, avs
+
+    pvs, avs = asyncio.run(_run())
+
+    # Capped at 3 URLs each; 4th URL never fetched
+    assert len(pvs) == 3
+    assert len(avs) == 3
+    assert "https://policy.example.com/fourth-should-be-capped.json" not in fetched_urls
+    assert "https://cdn.example.com/doc4-capped.md" not in fetched_urls
+    # Direct private URL rejected before any HTTP request
+    assert "http://127.0.0.1/private-policy.json" not in fetched_urls
+
+    assert pvs[0].reachable is True and pvs[0].passed is True and pvs[0].content_type == "application/odrl+json"
+    assert pvs[1].reachable is False and pvs[1].passed is False and "Private, loopback" in (pvs[1].error or "")
+    assert pvs[2].reachable is False and pvs[2].passed is False and "Private, loopback" in (pvs[2].error or "")
+
+    assert avs[0].reachable is True and avs[0].passed is True and avs[0].parity is not None and avs[0].parity.passed is True
+    assert avs[1].reachable is False and avs[1].passed is False and "Private, loopback" in (avs[1].error or "")
+    assert avs[2].reachable is True and avs[2].passed is False and avs[2].parity is not None and avs[2].parity.is_html_disguised is True
+
+
+def test_default_audit_skips_external_deep_fetches_and_deep_verification_enables_them(monkeypatch):
+    page_html = """
+    <html>
+      <head>
+        <title>Agent Handbook</title>
+        <meta name="tdm-reservation" content="1" />
+        <meta name="tdm-policy" content="https://policy.example.com/tdm.json" />
+        <link rel="alternate" type="text/markdown" title="MD" href="https://docs.example.com/handbook.md" />
+      </head>
+      <body>
+        <main>
+          <h1>Agent Handbook</h1>
+          <p>Structured documentation describing policy reconciliation and Markdown delivery parity for autonomous agents.</p>
+          <h2>Policy Rules</h2>
+          <p>Always honor robots.txt, page directives, Content-Signal, and W3C TDM declarations.</p>
+        </main>
+      </body>
+    </html>
+    """
+    alt_md = (
+        "# Agent Handbook\n\n"
+        "Structured documentation describing policy reconciliation and Markdown delivery parity for autonomous agents.\n\n"
+        "## Policy Rules\n\n"
+        "Always honor robots.txt, page directives, Content-Signal, and W3C TDM declarations.\n"
+    )
+    requested_urls: list[str] = []
+
+    async def allow_url(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return page_html
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        accept = request.headers.get("accept", "")
+        if url == "https://example.com/handbook":
+            if accept == "text/markdown":
+                # HTML fallback on negotiation so alternate parity is exercised
+                return httpx.Response(200, text=page_html, headers={"Content-Type": "text/html"})
+            return httpx.Response(200, text=page_html, headers={"Content-Type": "text/html"})
+        if url == "https://example.com/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\nUser-agent: GPTBot\nDisallow: /\n")
+        if url == "https://policy.example.com/tdm.json":
+            return httpx.Response(
+                200,
+                text='{"@context": "http://www.w3.org/ns/odrl.jsonld"}',
+                headers={"Content-Type": "application/ld+json"},
+            )
+        if url == "https://docs.example.com/handbook.md":
+            return httpx.Response(200, text=alt_md, headers={"Content-Type": "text/markdown"})
+        return httpx.Response(404, text="Not Found")
+
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_async_client)
+
+    client = TestClient(app)
+
+    # 1. Default audit (include_deep_verification omitted / False) MUST NOT fetch external TDM-Policy or alternate URLs
+    resp_default = client.post("/api/audit", json={"url": "https://example.com/handbook"})
+    assert resp_default.status_code == 200
+    data_default = resp_default.json()
+    assert "https://policy.example.com/tdm.json" not in requested_urls
+    assert "https://docs.example.com/handbook.md" not in requested_urls
+    assert data_default["ai_policy"]["deep_verification_performed"] is False
+    assert data_default["ai_policy"]["policy_verifications"] == []
+    assert data_default["markdown_delivery"]["deep_verification_performed"] is False
+    assert data_default["markdown_delivery"]["alternate_verifications"] == []
+
+    # 2. Deep verification enabled fetches both TDM-Policy and alternate Markdown URLs and computes parity
+    requested_urls.clear()
+    resp_deep = client.post(
+        "/api/audit",
+        json={"url": "https://example.com/handbook", "include_deep_verification": True},
+    )
+    assert resp_deep.status_code == 200
+    data_deep = resp_deep.json()
+    assert "https://policy.example.com/tdm.json" in requested_urls
+    assert "https://docs.example.com/handbook.md" in requested_urls
+
+    ai_policy = data_deep["ai_policy"]
+    assert ai_policy["deep_verification_performed"] is True
+    assert len(ai_policy["policy_verifications"]) == 1
+    assert ai_policy["policy_verifications"][0]["reachable"] is True
+    assert ai_policy["policy_verifications"][0]["passed"] is True
+    assert ai_policy["policy_verifications"][0]["content_type"] == "application/ld+json"
+
+    md = data_deep["markdown_delivery"]
+    assert md["deep_verification_performed"] is True
+    assert len(md["alternate_verifications"]) == 1
+    assert md["alternate_verifications"][0]["reachable"] is True
+    assert md["alternate_verifications"][0]["passed"] is True
+    assert md["parity"] is not None
+    assert md["parity"]["source"] == "alternate"
+    assert md["parity"]["passed"] is True
+    assert md["parity"]["heading_overlap_ratio"] == 1.0
+
+
+def test_deep_verification_isolates_third_party_failures_and_flags_truncated_negotiated_markdown(monkeypatch):
+    page_html = """
+    <html>
+      <head>
+        <title>Engineering Spec</title>
+        <meta name="tdm-reservation" content="1" />
+        <meta name="tdm-policy" content="https://broken-policy.example.com/tdm.json" />
+        <link rel="alternate" type="text/markdown" href="https://broken-cdn.example.com/spec.md" />
+      </head>
+      <body>
+        <main>
+          <h1>Engineering Spec</h1>
+          <p>This specification details distributed consensus, replication topology, storage compaction, failover procedures, and observability metrics across multi-region clusters.</p>
+          <h2>Consensus Protocol</h2>
+          <p>Leader election uses randomized timeouts with quorum heartbeats to guarantee safety during network partitions.</p>
+          <h2>Storage Engine</h2>
+          <p>Write-ahead logging persists mutations before acknowledging clients, followed by background SSTable compaction.</p>
+        </main>
+      </body>
+    </html>
+    """
+
+    async def allow_url(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return page_html
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        accept = request.headers.get("accept", "")
+        if url == "https://example.com/spec":
+            if accept == "text/markdown":
+                # Severely truncated negotiated Markdown stub
+                return httpx.Response(
+                    200,
+                    text="# Engineering Spec\n\nStub.\n",
+                    headers={"Content-Type": "text/markdown", "Vary": "Accept"},
+                )
+            return httpx.Response(200, text=page_html, headers={"Content-Type": "text/html"})
+        if url == "https://example.com/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\nUser-agent: GPTBot\nDisallow: /\n")
+        if url == "https://broken-policy.example.com/tdm.json":
+            return httpx.Response(503, text="Service Unavailable")
+        if url == "https://broken-cdn.example.com/spec.md":
+            raise httpx.ConnectError("Connection refused", request=request)
+        return httpx.Response(404, text="Not Found")
+
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_async_client)
+
+    report = asyncio.run(run_audit("https://example.com/spec", include_deep_verification=True))
+
+    # Overall audit succeeds despite third-party failures
+    assert report.final_url == "https://example.com/spec"
+    assert report.ai_policy.deep_verification_performed is True
+    assert len(report.ai_policy.policy_verifications) == 1
+    assert report.ai_policy.policy_verifications[0].reachable is False
+    assert report.ai_policy.policy_verifications[0].status_code == 503
+    assert report.ai_policy.policy_verifications[0].error == "HTTP 503"
+    assert report.ai_policy.passed is False
+
+    # Negotiated Markdown stub is flagged by parity check
+    assert report.markdown_delivery.serves_markdown is True
+    assert report.markdown_delivery.parity is not None
+    assert report.markdown_delivery.parity.severely_truncated is True
+    assert report.markdown_delivery.parity.passed is False
+    assert report.markdown_delivery.passed is False
+
+    # Alternate Markdown failure is recorded per-item without failing audit
+    assert len(report.markdown_delivery.alternate_verifications) == 1
+    assert report.markdown_delivery.alternate_verifications[0].reachable is False
+    assert "Connection refused" in (report.markdown_delivery.alternate_verifications[0].error or "")
+
+

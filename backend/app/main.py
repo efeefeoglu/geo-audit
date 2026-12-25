@@ -17,7 +17,10 @@ app.add_middleware(
 @app.post("/api/audit", response_model=AuditResponse, response_model_by_alias=True)
 async def audit(payload: AuditRequest) -> AuditResponse:
     try:
-        return await run_audit(str(payload.url))
+        return await run_audit(
+            str(payload.url),
+            include_deep_verification=payload.include_deep_verification,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (httpx.TimeoutException, RuntimeError) as exc:

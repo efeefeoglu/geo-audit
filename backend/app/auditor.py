@@ -1,8 +1,9 @@
 import asyncio
 import json
 import re
+import time
 import xml.etree.ElementTree as ET
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Literal
@@ -17,6 +18,7 @@ from playwright.async_api import async_playwright
 from protego import Protego
 
 from .ai_policy import (
+    AI_AGENT_CATEGORIES,
     build_ai_policy_report,
     parse_content_signals_from_headers,
     parse_content_signals_from_robots,
@@ -26,11 +28,12 @@ from .ai_policy import (
 )
 from .config import Settings, settings
 from .content_structure import analyze_content_structure
-from .dom_snapshot import DOMSnapshot, build_dom_snapshot
+from .dom_snapshot import DOMSnapshot, WORD_RE, build_dom_snapshot
 from .models import (
     AIPolicyReport,
     AgentRule,
     AuditResponse,
+    ContentStructureReport,
     CrawlAccessReport,
     DiscoveryReport,
     EntityCheck,
@@ -39,12 +42,15 @@ from .models import (
     LLMsFileReport,
     LLMsReport,
     MarkdownAlternateLink,
+    MarkdownAlternateVerification,
     MarkdownDeliveryReport,
+    MarkdownParityReport,
     PageDirective,
     ProvenanceReport,
     RedirectHop,
     RobotsReport,
     SchemaReport,
+    TDMPolicyVerification,
     TDMRepFileReport,
     TDMSignal,
     WafBarrier,
@@ -53,21 +59,6 @@ from .robots_parser import RobotsTxtParser
 from .security import validate_public_url
 from .waf import detect_waf_barriers
 
-AI_AGENT_CATEGORIES: dict[str, Literal["search", "training"]] = {
-    "OAI-SearchBot": "search",
-    "ChatGPT-User": "search",
-    "PerplexityBot": "search",
-    "Perplexity-User": "search",
-    "Claude-SearchBot": "search",
-    "Claude-User": "search",
-    "Amazonbot": "search",
-    "GPTBot": "training",
-    "ClaudeBot": "training",
-    "Google-Extended": "training",
-    "Applebot-Extended": "training",
-    "Meta-ExternalAgent": "training",
-    "CCBot": "training",
-}
 AI_AGENTS = tuple(AI_AGENT_CATEGORIES)
 _AI_AGENT_CATEGORY_BY_LOWER = {name.lower(): category for name, category in AI_AGENT_CATEGORIES.items()}
 _EXTRA_ROBOT_META_NAMES = frozenset({"googlebot", "bingbot", "applebot", "duckduckbot", "slurp", "yandex", "baiduspider"})
@@ -109,6 +100,23 @@ ALLOWED_LLMS_MEDIA_TYPES = frozenset(
 )
 MARKDOWN_MEDIA_TYPES = frozenset({"text/markdown", "text/x-markdown"})
 HTML_MEDIA_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+JSON_MEDIA_TYPES = frozenset({"application/json", "application/ld+json", "application/odrl+json"})
+ALLOWED_TDM_POLICY_MEDIA_TYPES = frozenset(
+    {
+        "application/json",
+        "application/ld+json",
+        "application/odrl+json",
+        "text/plain",
+        "text/markdown",
+        "text/x-markdown",
+        "text/html",
+        "application/xml",
+        "text/xml",
+        "text/turtle",
+        "application/rdf+xml",
+    }
+)
+_HEADING_NORM_RE = re.compile(r"[^\w\s]")
 HTML_BODY_PREFIX_RE = re.compile(
     r"^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b|<h1\b|<div\b|<section\b|<main\b|<meta\b|<title\b)",
     re.IGNORECASE,
@@ -1355,10 +1363,414 @@ async def fetch_tdmrep_file(
     return parse_tdmrep_json(text, final_url, final_tdmrep_url)
 
 
+def _normalize_heading_text(text: str) -> str:
+    cleaned = _HEADING_NORM_RE.sub("", text.lower())
+    return " ".join(cleaned.split())
+
+
+def _extract_markdown_text_and_headings(markdown_text: str) -> tuple[int, list[str]]:
+    """Parse Markdown with MarkdownIt to extract visible word count and heading texts."""
+    tokens = MarkdownIt().parse(markdown_text)
+    word_count = 0
+    headings: list[str] = []
+    in_heading = False
+
+    for token in tokens:
+        if token.type == "heading_open":
+            in_heading = True
+        elif token.type == "heading_close":
+            in_heading = False
+        elif token.type == "inline":
+            if token.children:
+                parts = [
+                    child.content
+                    for child in token.children
+                    if child.type in {"text", "code_inline"} and child.content
+                ]
+                visible = " ".join(parts).strip()
+            else:
+                visible = token.content.strip()
+            if visible:
+                word_count += len(WORD_RE.findall(visible))
+                if in_heading:
+                    headings.append(visible)
+        elif token.type in {"fence", "code_block"} and token.content:
+            word_count += len(WORD_RE.findall(token.content))
+
+    return word_count, headings
+
+
+def analyze_markdown_parity(
+    markdown_text: str,
+    content_structure: ContentStructureReport,
+    html_headings: Sequence[tuple[int, str]],
+    *,
+    source: Literal["negotiated", "alternate"],
+    source_url: str,
+    truncated: bool = False,
+    config: Settings | None = None,
+) -> MarkdownParityReport:
+    """Compare Markdown content against HTML structure for word-count and heading overlap parity."""
+    cfg = config if config is not None else settings
+    html_word_count = (
+        content_structure.main_content_word_count
+        if content_structure.main_content_word_count > 0
+        else content_structure.total_word_count
+    )
+    html_heading_count = len(html_headings)
+
+    unique_html_headings: dict[str, str] = {}
+    for _, heading_text in html_headings:
+        norm = _normalize_heading_text(heading_text)
+        if norm and norm not in unique_html_headings:
+            unique_html_headings[norm] = heading_text.strip()
+
+    issues: list[str] = []
+    is_empty = not markdown_text.strip()
+    is_html_disguised = (not is_empty) and _looks_like_html(markdown_text)
+
+    if is_empty:
+        markdown_word_count = 0
+        md_headings: list[str] = []
+        issues.append("Markdown response is empty.")
+    elif is_html_disguised:
+        markdown_word_count = 0
+        md_headings = []
+        issues.append("Markdown response appears to be HTML disguised as Markdown.")
+    else:
+        markdown_word_count, md_headings = _extract_markdown_text_and_headings(markdown_text)
+
+    word_count_ratio: float | None = (
+        round(markdown_word_count / html_word_count, 3) if html_word_count > 0 else None
+    )
+    severely_truncated = truncated or (
+        html_word_count > 0
+        and word_count_ratio is not None
+        and word_count_ratio < cfg.min_markdown_word_ratio
+    )
+    if truncated:
+        issues.append("Markdown response exceeded max_response_bytes and was truncated.")
+    elif severely_truncated and not is_empty and not is_html_disguised:
+        issues.append(
+            f"Markdown content is severely truncated compared to HTML "
+            f"(word ratio {word_count_ratio:.2f} < {cfg.min_markdown_word_ratio:.2f})."
+        )
+
+    md_heading_norms = {
+        norm for h in md_headings if (norm := _normalize_heading_text(h))
+    }
+    matched_heading_count = sum(1 for norm in unique_html_headings if norm in md_heading_norms)
+    missing_headings = [
+        orig for norm, orig in unique_html_headings.items() if norm not in md_heading_norms
+    ][:10]
+    heading_overlap_ratio: float | None = (
+        round(matched_heading_count / len(unique_html_headings), 3)
+        if unique_html_headings
+        else None
+    )
+    if (
+        not is_empty
+        and not is_html_disguised
+        and heading_overlap_ratio is not None
+        and heading_overlap_ratio < cfg.min_markdown_heading_overlap
+    ):
+        issues.append(
+            f"Low heading overlap between HTML and Markdown "
+            f"({matched_heading_count}/{len(unique_html_headings)} headings matched)."
+        )
+
+    passed = (
+        not is_empty
+        and not is_html_disguised
+        and not severely_truncated
+        and (
+            heading_overlap_ratio is None
+            or heading_overlap_ratio >= cfg.min_markdown_heading_overlap
+        )
+    )
+    return MarkdownParityReport(
+        source=source,
+        source_url=source_url,
+        html_word_count=html_word_count,
+        markdown_word_count=markdown_word_count,
+        word_count_ratio=word_count_ratio,
+        html_heading_count=html_heading_count,
+        markdown_heading_count=len(md_headings),
+        matched_heading_count=matched_heading_count,
+        heading_overlap_ratio=heading_overlap_ratio,
+        missing_headings=missing_headings,
+        is_empty=is_empty,
+        is_html_disguised=is_html_disguised,
+        severely_truncated=severely_truncated,
+        passed=passed,
+        issues=issues,
+    )
+
+
+async def verify_tdm_policy_url(
+    client: httpx.AsyncClient,
+    url: str,
+) -> TDMPolicyVerification:
+    """Validate and fetch a declared TDM-Policy URL with SSRF protection and media-type checks."""
+    try:
+        await validate_public_url(url)
+        response, text, byte_length, truncated = await _get_text(
+            client,
+            url,
+            validate_redirects=True,
+        )
+        final_url = str(response.url)
+        if final_url != url:
+            await validate_public_url(final_url)
+    except ValueError as exc:
+        return TDMPolicyVerification(url=url, reachable=False, passed=False, error=str(exc))
+    except httpx.HTTPStatusError as exc:
+        return TDMPolicyVerification(
+            url=url,
+            reachable=False,
+            status_code=int(exc.response.status_code),
+            passed=False,
+            error=f"HTTP {exc.response.status_code}",
+        )
+    except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+        return TDMPolicyVerification(
+            url=url,
+            reachable=False,
+            passed=False,
+            error=str(exc) or "Request timed out",
+        )
+
+    status_code = int(getattr(response, "status_code", 200))
+    media_type = _normalize_media_type(response.headers.get("content-type"))
+    valid_media_type = media_type in ALLOWED_TDM_POLICY_MEDIA_TYPES
+    issues: list[str] = []
+
+    if not valid_media_type:
+        issues.append(
+            f"Unsupported TDM-Policy Content-Type '{media_type or 'unknown'}'."
+        )
+    if not text.strip():
+        issues.append("TDM-Policy document is empty.")
+    if truncated:
+        issues.append("TDM-Policy document exceeded max_response_bytes and was truncated.")
+    elif media_type in JSON_MEDIA_TYPES and text.strip():
+        try:
+            json.loads(text.lstrip("\ufeff"))
+        except (json.JSONDecodeError, TypeError) as exc:
+            issues.append(f"Invalid JSON in TDM-Policy document: {exc}")
+
+    passed = valid_media_type and bool(text.strip()) and not truncated and not issues
+    return TDMPolicyVerification(
+        url=url,
+        final_url=final_url,
+        reachable=True,
+        status_code=status_code,
+        content_type=media_type,
+        valid_media_type=valid_media_type,
+        byte_length=byte_length,
+        truncated=truncated,
+        passed=passed,
+        issues=issues,
+    )
+
+
+async def verify_tdm_policy_urls(
+    client: httpx.AsyncClient,
+    policy_urls: Sequence[str],
+    *,
+    max_urls: int | None = None,
+    timeout: float | None = None,
+) -> list[TDMPolicyVerification]:
+    """Verify up to a capped number of declared TDM-Policy URLs within a timeout budget."""
+    cap = max_urls if max_urls is not None else settings.max_deep_verification_urls
+    deduped: list[str] = []
+    for raw in policy_urls:
+        if raw and raw not in deduped:
+            deduped.append(raw)
+        if len(deduped) >= cap:
+            break
+
+    if not deduped:
+        return []
+
+    budget = timeout if timeout is not None else settings.request_timeout_seconds
+
+    async def _bounded(target_url: str) -> TDMPolicyVerification:
+        try:
+            return await asyncio.wait_for(verify_tdm_policy_url(client, target_url), timeout=budget)
+        except asyncio.TimeoutError:
+            return TDMPolicyVerification(
+                url=target_url,
+                reachable=False,
+                passed=False,
+                error="Timed out while verifying TDM-Policy URL",
+            )
+
+    return list(await asyncio.gather(*(_bounded(u) for u in deduped)))
+
+
+async def verify_markdown_alternate_url(
+    client: httpx.AsyncClient,
+    link: MarkdownAlternateLink,
+    content_structure: ContentStructureReport,
+    html_headings: Sequence[tuple[int, str]],
+    *,
+    config: Settings | None = None,
+) -> MarkdownAlternateVerification:
+    """Validate, fetch, and check Markdown parity for a <link rel="alternate" type="text/markdown"> URL."""
+    url = link.url
+    try:
+        await validate_public_url(url)
+        try:
+            response, text, byte_length, truncated = await _get_text(
+                client,
+                url,
+                validate_redirects=True,
+                headers={"Accept": "text/markdown, text/plain;q=0.9, */*;q=0.1"},
+            )
+        except TypeError:
+            response, text, byte_length, truncated = await _get_text(
+                client,
+                url,
+                validate_redirects=True,
+            )
+        final_url = str(response.url)
+        if final_url != url:
+            await validate_public_url(final_url)
+    except ValueError as exc:
+        return MarkdownAlternateVerification(url=url, reachable=False, passed=False, error=str(exc))
+    except httpx.HTTPStatusError as exc:
+        return MarkdownAlternateVerification(
+            url=url,
+            reachable=False,
+            status_code=int(exc.response.status_code),
+            passed=False,
+            error=f"HTTP {exc.response.status_code}",
+        )
+    except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+        return MarkdownAlternateVerification(
+            url=url,
+            reachable=False,
+            passed=False,
+            error=str(exc) or "Request timed out",
+        )
+
+    status_code = int(getattr(response, "status_code", 200))
+    media_type = _normalize_media_type(response.headers.get("content-type"))
+    serves_markdown = media_type in MARKDOWN_MEDIA_TYPES
+    valid_markdown = False
+    issues: list[str] = []
+
+    if not serves_markdown:
+        if media_type in HTML_MEDIA_TYPES or _looks_like_html(text):
+            issues.append("Alternate Markdown link returned HTML instead of text/markdown")
+        else:
+            issues.append(
+                f"Alternate Markdown link returned '{media_type or 'unknown'}' instead of text/markdown"
+            )
+    else:
+        if _looks_like_html(text):
+            issues.append("Alternate Markdown link returned HTML disguised as text/markdown")
+        elif not text.strip():
+            issues.append("Alternate Markdown link returned an empty document")
+        else:
+            tokens = MarkdownIt().parse(text)
+            valid_markdown = bool(tokens)
+            if not valid_markdown:
+                issues.append("Alternate Markdown response did not parse into valid Markdown tokens")
+
+    parity = analyze_markdown_parity(
+        text,
+        content_structure,
+        html_headings,
+        source="alternate",
+        source_url=final_url,
+        truncated=truncated,
+        config=config,
+    )
+    if not parity.passed:
+        for parity_issue in parity.issues:
+            if (
+                parity_issue not in issues
+                and not (parity.is_empty and any("empty" in i.lower() for i in issues))
+                and not (parity.is_html_disguised and any("html" in i.lower() for i in issues))
+            ):
+                issues.append(parity_issue)
+
+    passed = serves_markdown and valid_markdown and parity.passed
+    return MarkdownAlternateVerification(
+        url=url,
+        final_url=final_url,
+        reachable=True,
+        status_code=status_code,
+        content_type=media_type,
+        serves_markdown=serves_markdown,
+        valid_markdown=valid_markdown,
+        byte_length=byte_length,
+        truncated=truncated,
+        parity=parity,
+        passed=passed,
+        issues=issues,
+    )
+
+
+async def verify_markdown_alternates(
+    client: httpx.AsyncClient,
+    alternate_links: Sequence[MarkdownAlternateLink],
+    content_structure: ContentStructureReport,
+    html_headings: Sequence[tuple[int, str]],
+    *,
+    max_urls: int | None = None,
+    timeout: float | None = None,
+    config: Settings | None = None,
+) -> list[MarkdownAlternateVerification]:
+    """Verify up to a capped number of Markdown alternate links within a timeout budget."""
+    cap = max_urls if max_urls is not None else settings.max_deep_verification_urls
+    deduped: list[MarkdownAlternateLink] = []
+    seen: set[str] = set()
+    for link in alternate_links:
+        if link.url and link.url not in seen:
+            seen.add(link.url)
+            deduped.append(link)
+        if len(deduped) >= cap:
+            break
+
+    if not deduped:
+        return []
+
+    budget = timeout if timeout is not None else settings.request_timeout_seconds
+
+    async def _bounded(link: MarkdownAlternateLink) -> MarkdownAlternateVerification:
+        try:
+            return await asyncio.wait_for(
+                verify_markdown_alternate_url(
+                    client,
+                    link,
+                    content_structure,
+                    html_headings,
+                    config=config,
+                ),
+                timeout=budget,
+            )
+        except asyncio.TimeoutError:
+            return MarkdownAlternateVerification(
+                url=link.url,
+                reachable=False,
+                passed=False,
+                error="Timed out while verifying Markdown alternate URL",
+            )
+
+    return list(await asyncio.gather(*(_bounded(link) for link in deduped)))
+
+
 async def check_markdown_delivery(
     client: httpx.AsyncClient,
     final_url: str,
     raw_html: str,
+    *,
+    content_structure: ContentStructureReport | None = None,
+    html_headings: Sequence[tuple[int, str]] | None = None,
+    config: Settings | None = None,
 ) -> MarkdownDeliveryReport:
     alternate_links = extract_markdown_alternates(raw_html, final_url)
     try:
@@ -1421,6 +1833,7 @@ async def check_markdown_delivery(
 
     serves_markdown = media_type in MARKDOWN_MEDIA_TYPES
     valid_markdown = False
+    parity: MarkdownParityReport | None = None
 
     if not serves_markdown:
         if media_type in HTML_MEDIA_TYPES or _looks_like_html(text):
@@ -1443,7 +1856,32 @@ async def check_markdown_delivery(
         if not vary_accept:
             issues.append("Missing Vary: Accept header on Markdown response")
 
-    passed = valid_markdown and vary_accept
+        cs = content_structure
+        headings = html_headings
+        if cs is None and raw_html:
+            snapshot = build_dom_snapshot(raw_html)
+            cs = analyze_content_structure(snapshot, config=config)
+            headings = snapshot.primary_headings
+        if cs is not None:
+            parity = analyze_markdown_parity(
+                text,
+                cs,
+                headings if headings is not None else (),
+                source="negotiated",
+                source_url=probed_final_url,
+                truncated=truncated,
+                config=config,
+            )
+            if not parity.passed:
+                for parity_issue in parity.issues:
+                    if (
+                        parity_issue not in issues
+                        and not (parity.is_empty and any("empty" in i.lower() for i in issues))
+                        and not (parity.is_html_disguised and any("disguised" in i.lower() for i in issues))
+                    ):
+                        issues.append(parity_issue)
+
+    passed = valid_markdown and vary_accept and (parity is None or parity.passed)
     return MarkdownDeliveryReport(
         probed_url=probed_final_url,
         status_code=status_code,
@@ -1455,6 +1893,7 @@ async def check_markdown_delivery(
         byte_length=byte_length,
         truncated=truncated,
         alternate_links=alternate_links,
+        parity=parity,
         passed=passed,
         issues=issues,
     )
@@ -1633,7 +2072,8 @@ async def _fetch_with_redirect_control(
     return response, raw_html, hop_responses, crawl_access
 
 
-async def run_audit(url: str) -> AuditResponse:
+async def run_audit(url: str, *, include_deep_verification: bool = False) -> AuditResponse:
+    audit_start = time.monotonic()
     await validate_public_url(url)
     timeout = httpx.Timeout(settings.request_timeout_seconds)
     async with httpx.AsyncClient(
@@ -1683,11 +2123,18 @@ async def run_audit(url: str) -> AuditResponse:
             return robots_report, discovery_report, robots_text
 
         raw_snapshot = build_dom_snapshot(raw_html)
+        content_structure = analyze_content_structure(raw_snapshot)
         robots_discovery_task = _robots_and_discovery()
         llms_tasks = [check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt")]
         javascript_task = check_javascript(final_url, raw_html, raw_snapshot=raw_snapshot)
         tdmrep_task = fetch_tdmrep_file(client, root, final_url)
-        markdown_task = check_markdown_delivery(client, final_url, raw_html)
+        markdown_task = check_markdown_delivery(
+            client,
+            final_url,
+            raw_html,
+            content_structure=content_structure,
+            html_headings=raw_snapshot.primary_headings,
+        )
         (
             (robots, discovery, robots_text),
             llms_txt,
@@ -1703,15 +2150,74 @@ async def run_audit(url: str) -> AuditResponse:
             markdown_task,
         )
 
+        ai_policy = build_ai_policy_report(
+            final_url=final_url,
+            response_headers=raw_response.headers,
+            html=raw_html,
+            robots_text=robots_text,
+            robots_report=robots,
+            tdmrep_file=tdmrep_file,
+        )
+
+        if include_deep_verification:
+            remaining_budget = max(0.1, settings.request_timeout_seconds - (time.monotonic() - audit_start))
+            declared_policy_urls: list[str] = []
+            if ai_policy.tdm_policy_url:
+                declared_policy_urls.append(ai_policy.tdm_policy_url)
+            for sig in ai_policy.tdm_signals:
+                if sig.policy_url and sig.policy_url not in declared_policy_urls:
+                    declared_policy_urls.append(sig.policy_url)
+
+            policy_verifications, alternate_verifications = await asyncio.gather(
+                verify_tdm_policy_urls(
+                    client,
+                    declared_policy_urls,
+                    timeout=remaining_budget,
+                ),
+                verify_markdown_alternates(
+                    client,
+                    markdown_delivery.alternate_links,
+                    content_structure,
+                    raw_snapshot.primary_headings,
+                    timeout=remaining_budget,
+                ),
+            )
+
+            ai_policy_issues = list(ai_policy.issues)
+            for pv in policy_verifications:
+                if not pv.passed:
+                    detail = pv.error or "; ".join(pv.issues) or "verification failed"
+                    ai_policy_issues.append(f"TDM-Policy URL '{pv.url}' failed verification: {detail}")
+            ai_policy = ai_policy.model_copy(
+                update={
+                    "policy_verifications": policy_verifications,
+                    "deep_verification_performed": True,
+                    "issues": ai_policy_issues,
+                    "passed": ai_policy.passed and all(pv.passed for pv in policy_verifications),
+                }
+            )
+
+            md_issues = list(markdown_delivery.issues)
+            for av in alternate_verifications:
+                if not av.passed:
+                    detail = av.error or "; ".join(av.issues) or "verification failed"
+                    md_issues.append(f"Markdown alternate '{av.url}' failed verification: {detail}")
+            md_parity = markdown_delivery.parity
+            if md_parity is None:
+                for av in alternate_verifications:
+                    if av.parity is not None:
+                        md_parity = av.parity
+                        break
+            markdown_delivery = markdown_delivery.model_copy(
+                update={
+                    "parity": md_parity,
+                    "alternate_verifications": alternate_verifications,
+                    "deep_verification_performed": True,
+                    "issues": md_issues,
+                }
+            )
+
     llms_files = [llms_txt, llms_full_txt]
-    ai_policy = build_ai_policy_report(
-        final_url=final_url,
-        response_headers=raw_response.headers,
-        html=raw_html,
-        robots_text=robots_text,
-        robots_report=robots,
-        tdmrep_file=tdmrep_file,
-    )
     schema_report, provenance_report = _analyze_page_metadata(
         raw_html,
         base_url=final_url,
@@ -1726,7 +2232,7 @@ async def run_audit(url: str) -> AuditResponse:
         llms=LLMsReport(passed=any(item.valid_markdown for item in llms_files), files=llms_files),
         javascript=javascript,
         schema=schema_report,
-        content_structure=analyze_content_structure(raw_snapshot),
+        content_structure=content_structure,
         provenance=provenance_report,
         discovery=discovery,
         ai_policy=ai_policy,

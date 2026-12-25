@@ -5,6 +5,7 @@ from pydantic import AnyHttpUrl, BaseModel, Field
 
 class AuditRequest(BaseModel):
     url: AnyHttpUrl
+    include_deep_verification: bool = False
 
 
 class AgentRule(BaseModel):
@@ -235,6 +236,31 @@ class PolicyConflict(BaseModel):
     message: str
 
 
+class AgentEffectivePolicy(BaseModel):
+    agent: str
+    category: Literal["search", "training"]
+    crawl: Literal["allowed", "blocked", "unknown"]
+    search: Literal["allowed", "blocked", "unknown"]
+    ai_train: Literal["allowed", "blocked", "unknown"]
+    ai_input: Literal["allowed", "blocked", "unknown"]
+    sources: list[str] = Field(default_factory=list)
+    conflicts: list[str] = Field(default_factory=list)
+
+
+class TDMPolicyVerification(BaseModel):
+    url: str
+    final_url: str | None = None
+    reachable: bool = False
+    status_code: int | None = None
+    content_type: str | None = None
+    valid_media_type: bool = False
+    byte_length: int | None = None
+    truncated: bool = False
+    passed: bool = False
+    issues: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
 class AIPolicyReport(BaseModel):
     content_signals: list[ContentSignalDirective] = Field(default_factory=list)
     malformed_content_signals: list[str] = Field(default_factory=list)
@@ -243,10 +269,47 @@ class AIPolicyReport(BaseModel):
     tdm_reservation_source: Literal["http_header", "html_meta", "tdmrep_json"] | None = None
     tdm_policy_url: str | None = None
     tdmrep_file: TDMRepFileReport
+    effective_policies: list[AgentEffectivePolicy] = Field(default_factory=list)
+    policy_verifications: list[TDMPolicyVerification] = Field(default_factory=list)
+    deep_verification_performed: bool = False
     conflicts: list[PolicyConflict] = Field(default_factory=list)
     has_policy_declarations: bool = False
     passed: bool = True
     issues: list[str] = Field(default_factory=list)
+
+
+class MarkdownParityReport(BaseModel):
+    source: Literal["negotiated", "alternate"]
+    source_url: str
+    html_word_count: int = 0
+    markdown_word_count: int = 0
+    word_count_ratio: float | None = None
+    html_heading_count: int = 0
+    markdown_heading_count: int = 0
+    matched_heading_count: int = 0
+    heading_overlap_ratio: float | None = None
+    missing_headings: list[str] = Field(default_factory=list)
+    is_empty: bool = False
+    is_html_disguised: bool = False
+    severely_truncated: bool = False
+    passed: bool = False
+    issues: list[str] = Field(default_factory=list)
+
+
+class MarkdownAlternateVerification(BaseModel):
+    url: str
+    final_url: str | None = None
+    reachable: bool = False
+    status_code: int | None = None
+    content_type: str | None = None
+    serves_markdown: bool = False
+    valid_markdown: bool = False
+    byte_length: int | None = None
+    truncated: bool = False
+    parity: MarkdownParityReport | None = None
+    passed: bool = False
+    issues: list[str] = Field(default_factory=list)
+    error: str | None = None
 
 
 class MarkdownDeliveryReport(BaseModel):
@@ -260,6 +323,9 @@ class MarkdownDeliveryReport(BaseModel):
     byte_length: int | None = None
     truncated: bool = False
     alternate_links: list[MarkdownAlternateLink] = Field(default_factory=list)
+    parity: MarkdownParityReport | None = None
+    alternate_verifications: list[MarkdownAlternateVerification] = Field(default_factory=list)
+    deep_verification_performed: bool = False
     passed: bool = False
     issues: list[str] = Field(default_factory=list)
     error: str | None = None
