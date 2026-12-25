@@ -49,6 +49,23 @@ class SchemaReport(BaseModel):
     invalid_script_count: int
 
 
+class ContentStructureReport(BaseModel):
+    landmarks: dict[str, int]
+    has_primary_landmark: bool
+    heading_counts: dict[str, int]
+    h1_count: int
+    skipped_heading_levels: list[str]
+    heading_hierarchy_valid: bool
+    list_count: int
+    data_table_count: int
+    faq_count: int
+    total_word_count: int
+    main_content_word_count: int
+    content_density: float
+    passed: bool
+    issues: list[str]
+
+
 class AuditResponse(BaseModel):
     requested_url: str
     final_url: str
@@ -56,5 +73,6 @@ class AuditResponse(BaseModel):
     llms: LLMsReport
     javascript: JavaScriptReport
     schema_org: SchemaReport = Field(alias="schema")
+    content_structure: ContentStructureReport
 
     model_config = {"populate_by_name": True}

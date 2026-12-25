@@ -193,6 +193,7 @@ h2 { margin: 0; font-size: 1.25rem; }
 
 .check-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; margin-top: 18px; }
 .check-card { padding: 20px; border: 1px solid #e0e5dd; border-radius: 14px; background: #fff; }
+.check-grid .check-card:last-child:nth-child(odd) { grid-column: 1 / -1; }
 .check-card-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .check-card-title { display: flex; align-items: center; gap: 10px; }
 .check-icon { display: grid; width: 34px; height: 34px; place-items: center; border-radius: 10px; color: #326542; background: #eaf3e7; font-size: 1rem; }

@@ -13,6 +13,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
 from .config import settings
+from .content_structure import analyze_content_structure
 from .models import (
     AgentRule,
     AuditResponse,
@@ -175,4 +176,5 @@ async def run_audit(url: str) -> AuditResponse:
         llms=LLMsReport(passed=any(item.valid_markdown for item in llms_files), files=llms_files),
         javascript=javascript,
         schema=extract_schema(raw_html),
+        content_structure=analyze_content_structure(raw_html),
     )

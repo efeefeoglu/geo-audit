@@ -46,7 +46,9 @@ function renderReport(data) {
   const jsKnown = data.javascript.rendering_available !== false && data.javascript.js_reliant !== null;
   const jsPass = jsKnown && !data.javascript.js_reliant;
   const schemaPass = data.schema.script_count > 0 && data.schema.invalid_script_count === 0;
-  const results = [robotsPass, llmsPass, jsKnown ? jsPass : null, schemaPass];
+  const structure = data.content_structure;
+  const structurePass = Boolean(structure && structure.passed);
+  const results = [robotsPass, llmsPass, jsKnown ? jsPass : null, schemaPass, structurePass];
   const evaluated = results.filter((value) => value !== null);
   const passed = evaluated.filter(Boolean).length;
   const attention = evaluated.length - passed;
@@ -68,6 +70,20 @@ function renderReport(data) {
 
   const allowedAgents = data.robots.agents.filter((agent) => agent.status === "allowed").map((agent) => agent.agent);
   const detectedTypes = data.schema.types.length ? data.schema.types : ["No schema types found"];
+  const detectedLandmarks = structure
+    ? Object.entries(structure.landmarks || {})
+        .filter(([, count]) => count > 0)
+        .map(([tag, count]) => `<${tag}> (${count})`)
+    : [];
+  const structureState = structurePass
+    ? "pass"
+    : (!structure || !structure.has_primary_landmark || structure.h1_count === 0 ? "fail" : "warn");
+  const structureLabel = structurePass ? "Passed" : structureState === "fail" ? "Needs work" : "Improve";
+  const structureIssues = structure && Array.isArray(structure.issues) ? structure.issues : [];
+  const structureDensityPct = structure ? Math.round((structure.content_density || 0) * 100) : 0;
+  const structureItems = structurePass
+    ? [...detectedLandmarks, "Valid heading order"]
+    : structureIssues;
   const cards = [
     {
       icon: "◎", title: "AI crawler access", state: robotsPass ? "pass" : "fail", label: robotsPass ? "Passed" : "Blocked",
@@ -90,6 +106,16 @@ function renderReport(data) {
       summary: schemaPass ? `${data.schema.script_count} valid schema block${data.schema.script_count === 1 ? "" : "s"} found` : "Add or fix Schema.org markup",
       detail: schemaPass ? "Structured data helps machines identify the entities on your page." : data.schema.invalid_script_count ? `${data.schema.invalid_script_count} invalid JSON-LD block(s) need attention.` : "No JSON-LD structured data was detected.",
       items: detectedTypes,
+    },
+    {
+      icon: "▤", title: "Content structure", state: structureState, label: structureLabel,
+      summary: structurePass
+        ? "Semantic HTML structure is clear"
+        : `${structureIssues.length} structural issue${structureIssues.length === 1 ? "" : "s"} found`,
+      detail: structure
+        ? `${structureDensityPct}% main-content density · ${structure.h1_count} H1 · ${structure.list_count} list${structure.list_count === 1 ? "" : "s"} · ${structure.data_table_count} table${structure.data_table_count === 1 ? "" : "s"} · ${structure.faq_count} FAQ${structure.faq_count === 1 ? "" : "s"}.`
+        : "Content structure metrics were not returned.",
+      items: structureItems,
     },
   ];
   checkGrid.innerHTML = cards.map(renderCard).join("");

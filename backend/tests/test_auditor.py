@@ -52,3 +52,50 @@ def test_javascript_check_compares_rendered_content(monkeypatch):
     assert report.error is None
     assert report.raw_to_rendered_ratio == 0.167
     assert report.js_reliant is True
+
+
+def test_run_audit_returns_content_structure_when_rendering_unavailable(monkeypatch):
+    semantic_html = """
+    <html>
+      <body>
+        <main>
+          <h1>Structured Page</h1>
+          <h2>Overview</h2>
+          <p>This page has clear semantic landmarks and readable content.</p>
+          <ul><li>Item one</li><li>Item two</li></ul>
+        </main>
+      </body>
+    </html>
+    """
+
+    class DummyResponse:
+        def __init__(self, url: str):
+            self.url = url
+
+    async def fake_validate_public_url(url: str) -> None:
+        return None
+
+    async def fake_get_text(client, url: str):
+        if url.endswith("robots.txt"):
+            return DummyResponse(url), "User-agent: *\nAllow: /\n"
+        if url.endswith("llms.txt"):
+            return DummyResponse(url), "# Example\n"
+        if url.endswith("llms-full.txt"):
+            return DummyResponse(url), "# Example Full\n"
+        return DummyResponse(url), semantic_html
+
+    async def unavailable_browser(url: str) -> str:
+        raise PlaywrightError("Executable doesn't exist")
+
+    monkeypatch.setattr(auditor, "validate_public_url", fake_validate_public_url)
+    monkeypatch.setattr(auditor, "_get_text", fake_get_text)
+    monkeypatch.setattr(auditor, "render_html", unavailable_browser)
+
+    result = asyncio.run(auditor.run_audit("https://example.com/docs"))
+
+    assert result.javascript.rendering_available is False
+    assert result.content_structure.passed is True
+    assert result.content_structure.has_primary_landmark is True
+    assert result.content_structure.h1_count == 1
+    assert result.content_structure.list_count == 1
+    assert result.content_structure.issues == []
