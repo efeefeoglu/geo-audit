@@ -36,6 +36,12 @@ from .discovery import (
     parse_sitemap_xml,
 )
 from .dom_snapshot import DOMSnapshot, WORD_RE, build_dom_snapshot
+from .metadata_extractor import (
+    ENTITY_LINK_FIELDS,
+    ENTITY_REQUIRED_PROPERTIES,
+    KEY_ENTITIES,
+    extract_page_metadata,
+)
 from .models import (
     AIPolicyReport,
     AgentRule,
@@ -77,35 +83,6 @@ TRACKED_PAGE_DIRECTIVES = frozenset({"noindex", "noai", "noimageai", "nosnippet"
 BLOCKING_SEARCH_DIRECTIVES = frozenset({"noindex", "noai", "none"})
 BLOCKING_TRAINING_DIRECTIVES = frozenset({"noindex", "noai", "noimageai", "none"})
 _DIRECTIVE_PARAM_PREFIXES = frozenset({"max-snippet", "max-image-preview", "max-video-preview", "unavailable_after"})
-KEY_ENTITIES = (
-    "Organization",
-    "WebSite",
-    "Article",
-    "NewsArticle",
-    "TechArticle",
-    "BlogPosting",
-    "Product",
-    "FAQPage",
-    "HowTo",
-    "Person",
-    "SoftwareApplication",
-    "BreadcrumbList",
-)
-ENTITY_REQUIRED_PROPERTIES: dict[str, tuple[str, ...]] = {
-    "Organization": ("name", "url"),
-    "WebSite": ("name", "url"),
-    "Article": ("headline", "author", "datePublished"),
-    "NewsArticle": ("headline", "author", "datePublished"),
-    "TechArticle": ("headline", "author", "datePublished"),
-    "BlogPosting": ("headline", "author", "datePublished"),
-    "Product": ("name", "offers"),
-    "FAQPage": ("mainEntity",),
-    "HowTo": ("name", "step"),
-    "Person": ("name",),
-    "SoftwareApplication": ("name", "applicationCategory"),
-    "BreadcrumbList": ("itemListElement",),
-}
-ENTITY_LINK_FIELDS = ("@id", "sameAs", "publisher", "author")
 ALLOWED_LLMS_MEDIA_TYPES = frozenset(
     {"text/plain", "text/markdown", "text/x-markdown", "application/octet-stream"}
 )
@@ -652,91 +629,6 @@ async def check_llms_file(client: httpx.AsyncClient, url: str) -> LLMsFileReport
         return LLMsFileReport(url=url, found=False, valid_markdown=False, has_h1=False, error=str(exc))
 
 
-def _is_jsonld_script_type(value: object) -> bool:
-    return isinstance(value, str) and value.split(";", 1)[0].strip().lower() == "application/ld+json"
-
-
-def _is_schema_org_url(value: str) -> bool:
-    candidate = value.strip()
-    if not candidate:
-        return False
-    parts = urlsplit(candidate)
-    valid_scheme = parts.scheme.lower() in ("http", "https") or (parts.scheme == "" and candidate.startswith("//"))
-    return valid_scheme and parts.netloc.lower() in ("schema.org", "www.schema.org")
-
-
-def _has_valid_schema_context(context: object) -> bool:
-    if isinstance(context, str):
-        return _is_schema_org_url(context)
-    if isinstance(context, list):
-        return any(_has_valid_schema_context(item) for item in context)
-    if isinstance(context, dict):
-        vocab = context.get("@vocab")
-        if isinstance(vocab, str) and _is_schema_org_url(vocab):
-            return True
-        for val in context.values():
-            if isinstance(val, str) and _is_schema_org_url(val):
-                return True
-            if isinstance(val, dict):
-                nested_id = val.get("@id")
-                if isinstance(nested_id, str) and _is_schema_org_url(nested_id):
-                    return True
-    return False
-
-
-def _block_has_valid_context(data: object) -> bool:
-    if isinstance(data, dict):
-        return _has_valid_schema_context(data.get("@context"))
-    if isinstance(data, list):
-        return bool(data) and all(isinstance(item, dict) and _has_valid_schema_context(item.get("@context")) for item in data)
-    return False
-
-
-def _has_non_empty_value(value: object) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, str):
-        return bool(value.strip())
-    if isinstance(value, (list, dict)):
-        return len(value) > 0
-    return True
-
-
-def _node_types(node: dict[str, object]) -> list[str]:
-    item_type = node.get("@type")
-    if isinstance(item_type, str):
-        return [item_type]
-    if isinstance(item_type, list):
-        return [item for item in item_type if isinstance(item, str)]
-    return []
-
-
-def _walk_nodes(value: object) -> Iterable[dict[str, object]]:
-    if isinstance(value, dict):
-        yield value
-        for child in value.values():
-            yield from _walk_nodes(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from _walk_nodes(child)
-
-
-def _walk_types(value: object) -> Iterable[str]:
-    for node in _walk_nodes(value):
-        yield from _node_types(node)
-
-
-def _extract_types_from_html(html: str) -> set[str]:
-    scripts = BeautifulSoup(html, "html.parser").find_all("script", type=_is_jsonld_script_type)
-    types: set[str] = set()
-    for script in scripts:
-        try:
-            types.update(_walk_types(json.loads(script.string or script.get_text())))
-        except (json.JSONDecodeError, TypeError):
-            continue
-    return types
-
-
 def _get_header(headers: Mapping[str, str] | None, name: str) -> str | None:
     if not headers:
         return None
@@ -769,94 +661,24 @@ def _analyze_page_metadata_with_profiles(
     rendered_html: str | None = None,
 ) -> tuple[SchemaReport, ProvenanceReport, list[str]]:
     soup = BeautifulSoup(html, "html.parser")
-    types: set[str] = set()
-    script_count = 0
-    invalid = 0
-    valid_context_count = 0
-    entity_checks: list[EntityCheck] = []
-    has_entity_links = False
-    issues: list[str] = []
-
-    for tag in soup.find_all("script"):
-        if _is_jsonld_script_type(tag.get("type")):
-            script_count += 1
-            try:
-                parsed = json.loads(tag.string or tag.get_text())
-            except (json.JSONDecodeError, TypeError):
-                invalid += 1
-                issues.append(f"JSON-LD block #{script_count} contains invalid JSON.")
-                continue
-
-            if _block_has_valid_context(parsed):
-                valid_context_count += 1
-            else:
-                issues.append(f"JSON-LD block #{script_count} is missing a valid schema.org @context.")
-
-            for node in _walk_nodes(parsed):
-                node_has_links = any(_has_non_empty_value(node.get(field)) for field in ENTITY_LINK_FIELDS)
-                if node_has_links:
-                    has_entity_links = True
-
-                for entity_type in _node_types(node):
-                    types.add(entity_type)
-                    required_fields = ENTITY_REQUIRED_PROPERTIES.get(entity_type)
-                    if required_fields is not None:
-                        missing = [field for field in required_fields if not _has_non_empty_value(node.get(field))]
-                        entity_checks.append(
-                            EntityCheck(
-                                entity_type=entity_type,
-                                complete=len(missing) == 0,
-                                missing_properties=missing,
-                                has_entity_links=node_has_links,
-                            )
-                        )
-                        if missing:
-                            issues.append(f"{entity_type} is missing required properties: {', '.join(missing)}.")
-
-    if script_count == 0:
-        issues.append("No JSON-LD structured data blocks were found in raw HTML.")
-    elif not entity_checks:
-        issues.append("No supported Schema.org entity types were found in JSON-LD markup.")
-
-    rendered_only_types: list[str] | None = None
-    if rendered_html is not None:
-        rendered_types = _extract_types_from_html(rendered_html)
-        rendered_only_types = sorted(rendered_types - types)
-        if rendered_only_types:
-            issues.append(
-                f"Rendered-only JSON-LD types detected after JavaScript execution: {', '.join(rendered_only_types)}."
-            )
-
-    schema_passed = (
-        script_count > 0
-        and invalid == 0
-        and valid_context_count == script_count
-        and any(check.complete for check in entity_checks)
-    )
-
-    schema_report = SchemaReport(
-        script_count=script_count,
-        types=sorted(types),
-        key_entities={entity: entity in types for entity in KEY_ENTITIES},
-        invalid_script_count=invalid,
-        passed=schema_passed,
-        valid_context_count=valid_context_count,
-        entity_checks=entity_checks,
-        has_entity_links=has_entity_links,
-        rendered_only_types=rendered_only_types,
-        issues=issues,
+    extracted = extract_page_metadata(
+        html,
+        base_url=base_url,
+        rendered_html=rendered_html,
+        soup=soup,
     )
     provenance_report, author_profile_urls = analyze_provenance(
         html,
         base_url=base_url,
         headers=headers,
         soup=soup,
+        extracted_metadata=extracted,
     )
-    return schema_report, provenance_report, author_profile_urls
+    return extracted.schema_report, provenance_report, author_profile_urls
 
 
-def extract_schema(html: str, rendered_html: str | None = None) -> SchemaReport:
-    schema_report, _ = _analyze_page_metadata(html, rendered_html=rendered_html)
+def extract_schema(html: str, rendered_html: str | None = None, base_url: str = "") -> SchemaReport:
+    schema_report, _ = _analyze_page_metadata(html, base_url=base_url, rendered_html=rendered_html)
     return schema_report
 
 
