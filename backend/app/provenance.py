@@ -5,7 +5,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -14,6 +14,9 @@ from bs4 import BeautifulSoup
 from .config import Settings, settings
 from .models import HreflangLink, ProvenanceReport, ValidationFinding
 from .security import validate_public_url
+
+if TYPE_CHECKING:
+    from .metadata_extractor import ExtractedMetadata
 
 UrlValidator = Callable[[str], Awaitable[None]]
 
@@ -527,8 +530,17 @@ def analyze_provenance(
     headers: Mapping[str, str] | None = None,
     *,
     soup: BeautifulSoup | None = None,
+    extracted_metadata: "ExtractedMetadata | None" = None,
 ) -> tuple[ProvenanceReport, list[str]]:
     parsed_soup = soup if soup is not None else BeautifulSoup(html, "html.parser")
+    if extracted_metadata is None:
+        from .metadata_extractor import extract_page_metadata
+
+        extracted_metadata = extract_page_metadata(
+            html,
+            base_url=base_url,
+            soup=parsed_soup,
+        )
 
     canonical_url: str | None = None
     html_lang: str | None = None
@@ -665,12 +677,36 @@ def analyze_provenance(
                 )
 
     authors: list[str] = []
-    for author in (*jsonld_authors, *html_authors):
+    for author in (
+        *jsonld_authors,
+        *extracted_metadata.structured_authors,
+        *html_authors,
+        *extracted_metadata.meta_authors,
+    ):
         _append_unique(authors, author)
 
     grounded_authors: list[str] = []
-    for author in (*jsonld_grounded_authors, *html_grounded_authors):
+    for author in (
+        *jsonld_grounded_authors,
+        *extracted_metadata.structured_grounded_authors,
+        *html_grounded_authors,
+    ):
         _append_unique(grounded_authors, author)
+
+    for profile_url in extracted_metadata.structured_author_profile_urls:
+        _append_unique(author_profile_urls, profile_url)
+
+    for publisher in (
+        *extracted_metadata.structured_publishers,
+        *extracted_metadata.meta_publishers,
+    ):
+        _append_unique(publishers, publisher)
+
+    for url in extracted_metadata.structured_same_as:
+        _append_unique(same_as, url)
+
+    for eid in extracted_metadata.structured_entity_ids:
+        _append_unique(entity_ids, eid)
 
     for author in authors:
         if author.strip().lower() in _GENERIC_AUTHOR_NAMES:
@@ -779,8 +815,19 @@ def analyze_provenance(
                 target=base_url or canonical_url,
             )
 
-    published_date = jsonld_dates["published"] or meta_published_date or time_date
-    modified_date = jsonld_dates["modified"] or meta_modified_date
+    published_date = (
+        jsonld_dates["published"]
+        or extracted_metadata.structured_published_date
+        or meta_published_date
+        or extracted_metadata.meta_published_date
+        or time_date
+    )
+    modified_date = (
+        jsonld_dates["modified"]
+        or extracted_metadata.structured_modified_date
+        or meta_modified_date
+        or extracted_metadata.meta_modified_date
+    )
     last_modified = parse_http_date(_get_header(headers, "last-modified"))
 
     dates_valid = True
@@ -837,6 +884,7 @@ def analyze_provenance(
         dates_valid=dates_valid,
         same_as=same_as,
         entity_ids=entity_ids,
+        detected_formats=list(extracted_metadata.detected_formats),
         issues=provenance_issues,
         findings=findings,
     )

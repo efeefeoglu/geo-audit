@@ -150,11 +150,13 @@ def test_extract_schema_tracks_all_twelve_key_entities_and_required_properties()
         "NewsArticle",
         "TechArticle",
         "BlogPosting",
+        "ScholarlyArticle",
         "Product",
         "FAQPage",
         "HowTo",
         "Person",
         "SoftwareApplication",
+        "Dataset",
         "BreadcrumbList",
     }
     assert set(KEY_ENTITIES) == expected_entities

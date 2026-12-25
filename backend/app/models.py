@@ -137,6 +137,9 @@ class EntityCheck(BaseModel):
     complete: bool
     missing_properties: list[str] = Field(default_factory=list)
     has_entity_links: bool = False
+    is_primary: bool = True
+    source_format: Literal["json-ld", "microdata", "rdfa"] = "json-ld"
+    entity_id: str | None = None
 
 
 class SchemaReport(BaseModel):
@@ -150,6 +153,10 @@ class SchemaReport(BaseModel):
     has_entity_links: bool = False
     rendered_only_types: list[str] | None = None
     issues: list[str] = Field(default_factory=list)
+    detected_formats: list[str] = Field(default_factory=list)
+    opengraph: dict[str, str] = Field(default_factory=dict)
+    twitter_cards: dict[str, str] = Field(default_factory=dict)
+    scholarly_citation: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class ContentStructureFinding(BaseModel):
@@ -219,6 +226,7 @@ class ProvenanceReport(BaseModel):
     dates_valid: bool = True
     same_as: list[str] = Field(default_factory=list)
     entity_ids: list[str] = Field(default_factory=list)
+    detected_formats: list[str] = Field(default_factory=list)
     issues: list[str] = Field(default_factory=list)
     findings: list[ValidationFinding] = Field(default_factory=list)
 
