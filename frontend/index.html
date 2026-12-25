@@ -19,7 +19,8 @@
         <h1 id="page-title">See how your website looks to AI.</h1>
         <p class="lede">
           Enter a public URL to check its robots rules, LLM guidance, JavaScript reliance,
-          structured data, content structure, and provenance and freshness.
+          structured data, content structure, provenance and freshness, and sitemap and feed
+          discovery.
         </p>
 
         <form id="audit-form" class="audit-form">
@@ -56,7 +57,7 @@
         <p id="status-message" class="status-message" role="status" aria-live="polite"></p>
 
         <div id="report-content" class="report-content" hidden>
-          <section class="score-card" aria-label="Audit overview">
+          <section id="score-card" class="score-card" aria-label="Audit overview">
             <div
               id="score-ring"
               class="score-ring"
@@ -82,7 +83,7 @@
 
           <div id="check-grid" class="check-grid"></div>
 
-          <details class="technical-details">
+          <details id="technical-details" class="technical-details">
             <summary>View technical details <span>Raw JSON response</span></summary>
             <pre id="response-output" tabindex="0"></pre>
           </details>
