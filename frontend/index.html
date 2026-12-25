@@ -32,6 +32,7 @@
               inputmode="url"
               autocomplete="url"
               placeholder="https://example.com"
+              aria-describedby="website-url-hint"
               required
             />
             <button id="submit-button" type="submit">
@@ -39,7 +40,7 @@
               <span class="spinner" aria-hidden="true"></span>
             </button>
           </div>
-          <p class="hint">The audit can take a few seconds while the page is rendered.</p>
+          <p id="website-url-hint" class="hint">The audit can take a few seconds while the page is rendered.</p>
         </form>
       </section>
 
@@ -56,7 +57,16 @@
 
         <div id="report-content" class="report-content" hidden>
           <section class="score-card" aria-label="Audit overview">
-            <div id="score-ring" class="score-ring" aria-label="0 out of 100">
+            <div
+              id="score-ring"
+              class="score-ring"
+              role="meter"
+              aria-label="Overall visibility score"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="0"
+              aria-valuetext="0 out of 100"
+            >
               <div><strong id="score-value">0</strong><span>/100</span></div>
             </div>
             <div class="score-copy">
