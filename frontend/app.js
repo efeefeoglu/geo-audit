@@ -26,7 +26,12 @@ function escapeHtml(value) {
   return element.innerHTML;
 }
 
-function renderCard({ icon, title, state, label, summary, detail, items = [], bodyHtml = "" }) {
+function renderCard({ icon, title, state, label, summary, detail, notes = [], items = [] }) {
+  const noteList = notes.length
+    ? `<ul class="check-notes">${notes
+        .map((note) => `<li class="check-note ${escapeHtml(note.tone || "info")}">${escapeHtml(note.text)}</li>`)
+        .join("")}</ul>`
+    : "";
   const itemList = items.length
     ? `<ul class="agent-list">${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`
     : "";
@@ -36,84 +41,78 @@ function renderCard({ icon, title, state, label, summary, detail, items = [], bo
       <span class="badge ${state}">${escapeHtml(label)}</span>
     </div>
     <p class="check-summary">${escapeHtml(summary)}</p>
-    <p class="check-detail">${escapeHtml(detail)}</p>${bodyHtml}${itemList}
+    <p class="check-detail">${escapeHtml(detail)}</p>${noteList}${itemList}
   </article>`;
 }
 
-const STATUS_META = {
-  allowed: { symbol: "✓", label: "Allowed", order: 2 },
-  blocked: { symbol: "✕", label: "Blocked", order: 0 },
-  unknown: { symbol: "?", label: "Unknown", order: 1 },
-};
+function buildSchemaCard(schema) {
+  const schemaPass =
+    typeof schema.passed === "boolean"
+      ? schema.passed
+      : schema.script_count > 0 && schema.invalid_script_count === 0;
+  const entityChecks = Array.isArray(schema.entity_checks) ? schema.entity_checks : [];
+  const incompleteChecks = entityChecks.filter((check) => !check.complete && check.missing_properties?.length);
+  const renderedOnlyTypes = Array.isArray(schema.rendered_only_types) ? schema.rendered_only_types : [];
+  const issues = Array.isArray(schema.issues) ? schema.issues : [];
+  const detectedTypes = schema.types.length ? schema.types : ["No schema types found"];
 
-function formatDirective(item) {
-  const sourceLabel = item.source === "x-robots-tag" ? "X-Robots-Tag" : "<meta>";
-  const targetPrefix = item.target ? `${item.target}: ` : "";
-  return `${targetPrefix}${item.directive} (${sourceLabel})`;
-}
-
-function renderAgentPills(agents) {
-  const sorted = [...agents].sort((a, b) => {
-    const aOrder = (STATUS_META[a.status] || STATUS_META.unknown).order;
-    const bOrder = (STATUS_META[b.status] || STATUS_META.unknown).order;
-    return aOrder - bOrder;
-  });
-  return `<ul class="agent-list">${sorted.map((agent) => {
-    const status = STATUS_META[agent.status] ? agent.status : "unknown";
-    const meta = STATUS_META[status];
-    return `<li class="agent-pill status-${status}" title="${escapeHtml(`${agent.agent}: ${meta.label}`)}"><span class="status-symbol" aria-hidden="true">${meta.symbol}</span><span>${escapeHtml(agent.agent)}</span><span class="sr-only"> (${escapeHtml(meta.label)})</span></li>`;
-  }).join("")}</ul>`;
-}
-
-function renderRobotsBody(robots) {
-  const sections = [];
-  const directives = Array.isArray(robots.page_directives) ? robots.page_directives : [];
-  if (directives.length) {
-    const directiveItems = directives
-      .map((item) => `<li class="directive-pill">${escapeHtml(formatDirective(item))}</li>`)
-      .join("");
-    sections.push(
-      `<div class="directive-notice" role="note"><p class="crawler-group-label">Page directives detected</p><ul class="agent-list">${directiveItems}</ul></div>`
-    );
+  let summary;
+  if (schemaPass) {
+    summary = `${schema.script_count} valid schema block${schema.script_count === 1 ? "" : "s"} found`;
+  } else if (schema.script_count === 0 && renderedOnlyTypes.length > 0) {
+    summary = "Structured data only appears after JavaScript rendering";
+  } else {
+    summary = "Add or fix Schema.org markup";
   }
 
-  const agents = Array.isArray(robots.agents) ? robots.agents : [];
-  const hasCategories = agents.some((agent) => agent.category === "search" || agent.category === "training");
-  if (hasCategories) {
-    const groups = [
-      { key: "search", title: "AI search" },
-      { key: "training", title: "AI training" },
-    ];
-    for (const group of groups) {
-      const groupAgents = agents.filter((agent) => agent.category === group.key);
-      if (!groupAgents.length) continue;
-      const blockedCount = groupAgents.filter((agent) => agent.status === "blocked").length;
-      const unknownCount = groupAgents.filter((agent) => agent.status === "unknown").length;
-      const allowedCount = groupAgents.filter((agent) => agent.status === "allowed").length;
-      const statusSummary = unknownCount
-        ? `${unknownCount} unknown`
-        : blockedCount
-          ? `${blockedCount} blocked · ${allowedCount} allowed`
-          : `${allowedCount}/${groupAgents.length} allowed`;
-      sections.push(
-        `<div class="crawler-group"><p class="crawler-group-label">${escapeHtml(group.title)} <span>${escapeHtml(statusSummary)}</span></p>${renderAgentPills(groupAgents)}</div>`
-      );
-    }
-  } else if (agents.length) {
-    sections.push(renderAgentPills(agents));
+  let detail;
+  if (schemaPass) {
+    detail = "Structured data declares a valid Schema.org context and required entity properties.";
+  } else if (schema.invalid_script_count) {
+    detail = `${schema.invalid_script_count} invalid JSON-LD block(s) need attention.`;
+  } else if (issues.length) {
+    detail = issues[0];
+  } else {
+    detail = "No JSON-LD structured data was detected.";
   }
 
-  return sections.join("");
-}
-
-function describeEvaluatedTarget(evaluatedUrl) {
-  if (!evaluatedUrl) return "this page";
-  try {
-    const parsed = new URL(evaluatedUrl);
-    return parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "the site root";
-  } catch {
-    return evaluatedUrl;
+  const notes = [];
+  if (schema.script_count > 0) {
+    notes.push({
+      tone: schema.has_entity_links ? "ok" : "warn",
+      text: schema.has_entity_links
+        ? "Entity links found (@id, sameAs, publisher, or author)."
+        : "No entity provenance links (@id, sameAs, publisher, or author) detected.",
+    });
   }
+  for (const check of incompleteChecks) {
+    notes.push({
+      tone: "warn",
+      text: `${check.entity_type} missing required properties: ${check.missing_properties.join(", ")}.`,
+    });
+  }
+  if (renderedOnlyTypes.length > 0) {
+    notes.push({
+      tone: "warn",
+      text: `Rendered-only markup warning: ${renderedOnlyTypes.join(", ")} appeared only after JavaScript execution.`,
+    });
+  } else if (schema.rendered_only_types === null) {
+    notes.push({
+      tone: "info",
+      text: "Rendered-DOM JSON-LD comparison was unavailable.",
+    });
+  }
+
+  return {
+    icon: "◇",
+    title: "Structured data",
+    state: schemaPass ? "pass" : "warn",
+    label: schemaPass ? "Passed" : "Improve",
+    summary,
+    detail,
+    notes,
+    items: detectedTypes,
+  };
 }
 
 function renderReport(data) {
@@ -125,9 +124,10 @@ function renderReport(data) {
   const llmsItems = buildLlmsItems(llmsFiles);
   const jsKnown = data.javascript.rendering_available !== false && data.javascript.js_reliant !== null;
   const jsPass = jsKnown && !data.javascript.js_reliant;
-  const schemaPass = data.schema.script_count > 0 && data.schema.invalid_script_count === 0;
-  const structure = data.content_structure;
-  const structurePass = Boolean(structure && structure.passed);
+  const schemaPass =
+    typeof data.schema.passed === "boolean"
+      ? data.schema.passed
+      : data.schema.script_count > 0 && data.schema.invalid_script_count === 0;
   const provenance = data.provenance || {};
   const provenancePass = Boolean(provenance.passed);
   const results = [robotsPass, llmsPass, jsKnown ? jsPass : null, schemaPass, structurePass, provenancePass];
@@ -150,44 +150,7 @@ function renderReport(data) {
   document.querySelector("#score-title").textContent = scoreTitle;
   document.querySelector("#score-description").textContent = scoreDescription;
 
-  const robotsAgents = Array.isArray(data.robots.agents) ? data.robots.agents : [];
-  const blockedSearch = robotsAgents.filter((agent) => agent.status === "blocked" && agent.category !== "training");
-  const trainingRestricted = data.robots.training_passed === false;
-  const directives = Array.isArray(data.robots.page_directives) ? data.robots.page_directives : [];
-  const robotsLabel = !robotsPass
-    ? (data.robots.error ? "Unavailable" : "Blocked")
-    : (trainingRestricted ? "Search allowed" : "Passed");
-  const robotsSummary = data.robots.error
-    ? "Could not verify robots.txt rules"
-    : !robotsPass
-      ? (blockedSearch.length && directives.length
-        ? "AI search crawlers and page directives restrict access"
-        : blockedSearch.length
-          ? "One or more AI search crawlers are blocked"
-          : "Page-level directives restrict AI indexing")
-      : trainingRestricted
-        ? "AI search crawlers allowed; training crawlers restricted"
-        : "AI crawlers can access this page";
-  const robotsDetail = data.robots.error
-    ? `Could not fetch robots.txt (${data.robots.error}). Crawler access is unknown.`
-    : data.robots.found
-      ? `Evaluated against ${describeEvaluatedTarget(data.robots.evaluated_url)} using robots.txt rules.`
-      : "No robots.txt was found, so crawlers are allowed by default.";
-  const detectedTypes = data.schema.types.length ? data.schema.types : ["No schema types found"];
-  const detectedLandmarks = structure
-    ? Object.entries(structure.landmarks || {})
-        .filter(([, count]) => count > 0)
-        .map(([tag, count]) => `<${tag}> (${count})`)
-    : [];
-  const structureState = structurePass
-    ? "pass"
-    : (!structure || !structure.has_primary_landmark || structure.h1_count === 0 ? "fail" : "warn");
-  const structureLabel = structurePass ? "Passed" : structureState === "fail" ? "Needs work" : "Improve";
-  const structureIssues = structure && Array.isArray(structure.issues) ? structure.issues : [];
-  const structureDensityPct = structure ? Math.round((structure.content_density || 0) * 100) : 0;
-  const structureItems = structurePass
-    ? [...detectedLandmarks, "Valid heading order"]
-    : structureIssues;
+  const allowedAgents = data.robots.agents.filter((agent) => agent.status === "allowed").map((agent) => agent.agent);
   const provenanceAuthors = Array.isArray(provenance.authors) ? provenance.authors : [];
   const provenancePublishers = Array.isArray(provenance.publishers) ? provenance.publishers : [];
   const provenanceSameAs = Array.isArray(provenance.same_as) ? provenance.same_as : [];
@@ -224,12 +187,7 @@ function renderReport(data) {
       summary: !jsKnown ? "Rendering was unavailable" : jsPass ? "Key content is available without JavaScript" : "Important content may require JavaScript",
       detail: !jsKnown ? "This check could not run in the current environment." : `${data.javascript.raw_word_count} words in source HTML · ${data.javascript.rendered_word_count} after rendering.`,
     },
-    {
-      icon: "◇", title: "Structured data", state: schemaPass ? "pass" : "warn", label: schemaPass ? "Passed" : "Improve",
-      summary: schemaPass ? `${data.schema.script_count} valid schema block${data.schema.script_count === 1 ? "" : "s"} found` : "Add or fix Schema.org markup",
-      detail: schemaPass ? "Structured data helps machines identify the entities on your page." : data.schema.invalid_script_count ? `${data.schema.invalid_script_count} invalid JSON-LD block(s) need attention.` : "No JSON-LD structured data was detected.",
-      items: detectedTypes,
-    },
+    buildSchemaCard(data.schema),
     {
       icon: "▤", title: "Content structure", state: structureState, label: structureLabel,
       summary: structurePass
