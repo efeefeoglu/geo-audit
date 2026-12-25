@@ -2232,4 +2232,400 @@ def test_api_audit_crawl_access_exposes_waf_barriers_for_403_503_and_200_interst
         )
 
 
+def test_check_robots_parses_content_signal_valid_missing_and_malformed():
+    robots_valid = (
+        "User-agent: *\n"
+        "Content-Signal: ai-train=no, search=yes\n"
+        "Allow: /\n\n"
+        "User-agent: GPTBot\n"
+        "Content-Signal: ai-input=no\n"
+        "Allow: /\n"
+    )
+    robots_malformed = (
+        "Content-Signal: ai-train=no\n"
+        "User-agent: *\n"
+        "Content-Signal: ai-train=maybe, badtoken, search=yes,\n"
+        "Allow: /\n"
+    )
+
+    def make_handler(body: str):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=body)
+
+        return handler
+
+    async def _run():
+        async with _mock_client(make_handler(robots_valid)) as client:
+            valid = await check_robots(
+                client,
+                "https://example.com/article",
+                response_headers=httpx.Headers([("Content-Signal", "ai-train=no, ai-input=yes")]),
+            )
+            missing = await check_robots(
+                client,
+                "https://example.com/article",
+                response_headers={},
+            )
+        async with _mock_client(make_handler("User-agent: *\nAllow: /\n")) as plain_client:
+            no_signals = await check_robots(plain_client, "https://example.com/article")
+        async with _mock_client(make_handler(robots_malformed)) as bad_client:
+            malformed = await check_robots(
+                bad_client,
+                "https://example.com/article",
+                response_headers={"Content-Signal": "unknown=yes, search=invalid"},
+            )
+        return valid, missing, no_signals, malformed
+
+    valid, missing, no_signals, malformed = asyncio.run(_run())
+
+    # Valid header + robots.txt directives
+    assert valid.passed is True
+    assert valid.search_passed is True
+    assert valid.training_passed is True
+    assert valid.malformed_content_signals == []
+    assert len(valid.content_signals) == 3
+    header_directives = [d for d in valid.content_signals if d.source == "http_header"]
+    robots_directives = {d.user_agent: d for d in valid.content_signals if d.source == "robots.txt"}
+    assert len(header_directives) == 1
+    assert header_directives[0].signals == {"ai-train": "no", "ai-input": "yes"}
+    assert robots_directives["*"].signals == {"ai-train": "no", "search": "yes"}
+    assert robots_directives["GPTBot"].signals == {"ai-input": "no"}
+
+    # Robots-only when header is absent
+    assert len(missing.content_signals) == 2
+    assert all(d.source == "robots.txt" for d in missing.content_signals)
+
+    # Completely missing
+    assert no_signals.content_signals == []
+    assert no_signals.malformed_content_signals == []
+
+    # Malformed directives recorded without crashing or altering robots pass status
+    assert malformed.passed is True
+    assert malformed.search_passed is True
+    assert malformed.training_passed is True
+    assert len(malformed.content_signals) == 1
+    assert malformed.content_signals[0].source == "robots.txt"
+    assert malformed.content_signals[0].signals == {"search": "yes"}
+    assert "unknown=yes" in malformed.malformed_content_signals
+    assert "search=invalid" in malformed.malformed_content_signals
+    assert "ai-train=maybe" in malformed.malformed_content_signals
+    assert "badtoken" in malformed.malformed_content_signals
+    assert any("Orphan Content-Signal" in item for item in malformed.malformed_content_signals)
+
+
+def test_check_robots_parses_tdm_headers_and_meta_valid_missing_and_malformed():
+    def handler_200(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+
+    def handler_404(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, text="Not found")
+
+    html_reserved = (
+        '<html><head>'
+        '<meta name="tdm-reservation" content="1" />'
+        '<meta name="tdm-policy" content="/policies/meta-tdm.json" />'
+        "</head><body><p>Hello</p></body></html>"
+    )
+    html_malformed = (
+        '<html><head>'
+        '<meta name="tdm-reservation" content="maybe" />'
+        '<meta name="tdm-policy" content="javascript:alert(1)" />'
+        "</head><body><p>Hello</p></body></html>"
+    )
+
+    async def _run():
+        async with _mock_client(handler_200) as client:
+            header_precedence = await check_robots(
+                client,
+                "https://example.com/posts/1",
+                response_headers={
+                    "TDM-Reservation": "0",
+                    "TDM-Policy": "https://example.com/policies/header-tdm.json",
+                },
+                html=html_reserved,
+            )
+            meta_only = await check_robots(
+                client,
+                "https://example.com/posts/1",
+                html=html_reserved,
+            )
+            missing = await check_robots(
+                client,
+                "https://example.com/posts/1",
+                html="<html><head><title>Plain</title></head><body>Hi</body></html>",
+            )
+            malformed = await check_robots(
+                client,
+                "https://example.com/posts/1",
+                response_headers={"TDM-Reservation": "2", "TDM-Policy": "ftp://example.com/policy"},
+                html=html_malformed,
+            )
+        async with _mock_client(handler_404) as client_404:
+            on_404 = await check_robots(
+                client_404,
+                "https://example.com/posts/1",
+                response_headers={
+                    "Content-Signal": "ai-train=no",
+                    "TDM-Reservation": "1",
+                    "TDM-Policy": "/legal/tdm.json",
+                },
+                html=html_reserved,
+            )
+        return header_precedence, meta_only, missing, malformed, on_404
+
+    header_precedence, meta_only, missing, malformed, on_404 = asyncio.run(_run())
+
+    # Header takes precedence over HTML meta; both signals preserved
+    assert header_precedence.passed is True
+    assert header_precedence.search_passed is True
+    assert header_precedence.training_passed is True
+    assert header_precedence.tdm_reservation == "not_reserved"
+    assert header_precedence.tdm_policy_url is None
+    assert [s.source for s in header_precedence.tdm_signals] == ["http_header", "html_meta"]
+
+    # Meta-only reservation resolves relative policy URL
+    assert meta_only.tdm_reservation == "reserved"
+    assert meta_only.tdm_policy_url == "https://example.com/policies/meta-tdm.json"
+    assert len(meta_only.tdm_signals) == 1
+    assert meta_only.tdm_signals[0].source == "html_meta"
+
+    # Missing TDM
+    assert missing.tdm_signals == []
+    assert missing.tdm_reservation == "not_declared"
+    assert missing.tdm_policy_url is None
+
+    # Malformed TDM ignored safely
+    assert malformed.tdm_signals == []
+    assert malformed.tdm_reservation == "not_declared"
+    assert malformed.tdm_policy_url is None
+    assert malformed.passed is True
+
+    # Passive header/meta signals preserved even when robots.txt is 404
+    assert on_404.found is False
+    assert on_404.passed is True
+    assert len(on_404.content_signals) == 1
+    assert on_404.content_signals[0].source == "http_header"
+    assert on_404.tdm_reservation == "reserved"
+    assert on_404.tdm_policy_url == "https://example.com/legal/tdm.json"
+
+
+def test_check_discovery_extracts_markdown_alternates_and_vary_accept_without_altering_feeds(monkeypatch):
+    async def allow_url(url: str) -> None:
+        return None
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+
+    sitemap_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        "<url><loc>https://example.com/docs</loc></url>"
+        "</urlset>"
+    )
+    html = """
+    <html>
+      <head>
+        <link rel="alternate" type="application/rss+xml" title="Blog RSS" href="/rss.xml" />
+        <link rel="alternate" type="application/atom+xml" title="Atom" href="/atom.xml" />
+        <link rel="alternate" type="text/markdown" title="Markdown Guide" href="/docs/guide.md" />
+        <link rel="alternate" type="text/markdown" title="Duplicate" href="https://example.com/docs/guide.md" />
+        <link rel="alternate" type="text/x-markdown; charset=utf-8" href="raw.md" />
+        <link rel="alternate" type="text/markdown" href="   " />
+        <link rel="stylesheet" type="text/markdown" href="/ignored.md" />
+      </head>
+      <body><p>Guide</p></body>
+    </html>
+    """
+
+    def handler_ok(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=sitemap_xml)
+
+    def handler_404(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, text="Not found")
+
+    async def _run():
+        async with _mock_client(handler_ok) as client:
+            with_vary = await check_discovery(
+                client,
+                "https://example.com/",
+                "https://example.com/docs/guide",
+                html,
+                [],
+                response_headers={"Vary": "Accept-Encoding, Accept"},
+            )
+            multi_vary = await check_discovery(
+                client,
+                "https://example.com/",
+                "https://example.com/docs/guide",
+                html,
+                [],
+                response_headers=httpx.Headers([("Vary", "User-Agent"), ("Vary", "accept")]),
+            )
+            non_matching_vary = await check_discovery(
+                client,
+                "https://example.com/",
+                "https://example.com/docs/guide",
+                html,
+                [],
+                response_headers={"Vary": "Accept-Encoding, Origin"},
+            )
+            star_vary = await check_discovery(
+                client,
+                "https://example.com/",
+                "https://example.com/docs/guide",
+                html,
+                [],
+                response_headers={"Vary": "*"},
+            )
+            missing_vary = await check_discovery(
+                client,
+                "https://example.com/",
+                "https://example.com/docs/guide",
+                "<html><head></head><body>Plain</body></html>",
+                [],
+            )
+        async with _mock_client(handler_404) as client_404:
+            on_404 = await check_discovery(
+                client_404,
+                "https://example.com/",
+                "https://example.com/docs/guide",
+                html,
+                [],
+                response_headers={"Vary": "Accept"},
+            )
+        return with_vary, multi_vary, non_matching_vary, star_vary, missing_vary, on_404
+
+    with_vary, multi_vary, non_matching_vary, star_vary, missing_vary, on_404 = asyncio.run(_run())
+
+    # RSS and Atom feeds are unchanged and exclude Markdown alternates
+    assert [(f.url, f.type, f.title) for f in with_vary.feeds] == [
+        ("https://example.com/rss.xml", "application/rss+xml", "Blog RSS"),
+        ("https://example.com/atom.xml", "application/atom+xml", "Atom"),
+    ]
+    # Markdown alternates collected separately, deduplicated, and resolved
+    assert [(m.url, m.type, m.title) for m in with_vary.markdown_alternates] == [
+        ("https://example.com/docs/guide.md", "text/markdown", "Markdown Guide"),
+        ("https://example.com/docs/raw.md", "text/x-markdown", None),
+    ]
+    assert with_vary.vary_accept is True
+    assert multi_vary.vary_accept is True
+    assert non_matching_vary.vary_accept is False
+    assert star_vary.vary_accept is False
+    assert missing_vary.vary_accept is False
+    assert missing_vary.markdown_alternates == []
+
+    # Preserved even when sitemap.xml is 404
+    assert on_404.sitemap_found is False
+    assert on_404.vary_accept is True
+    assert len(on_404.markdown_alternates) == 2
+
+
+def test_api_audit_populates_passive_signals_on_robots_and_discovery_without_extra_requests(monkeypatch):
+    page_html = """
+    <html>
+      <head>
+        <title>Docs</title>
+        <meta name="tdm-reservation" content="1" />
+        <meta name="tdm-policy" content="/legal/tdm-policy.json" />
+        <link rel="alternate" type="application/rss+xml" title="Updates" href="/feed.xml" />
+        <link rel="alternate" type="text/markdown" title="Markdown" href="/docs/page.md" />
+      </head>
+      <body><main><h1>Docs</h1><p>Passive policy and Markdown discovery test.</p></main></body>
+    </html>
+    """
+    requests_made: list[tuple[str, str]] = []
+
+    async def allow_url(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return page_html
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        accept = request.headers.get("accept", "")
+        requests_made.append((url, accept))
+        if url == "https://example.com/docs/page":
+            if accept == "text/markdown":
+                return httpx.Response(200, text=page_html, headers={"Content-Type": "text/html"})
+            return httpx.Response(
+                200,
+                text=page_html,
+                headers={
+                    "Content-Type": "text/html",
+                    "Content-Signal": "ai-train=no, search=yes",
+                    "Vary": "Accept-Encoding, Accept",
+                },
+            )
+        if url == "https://example.com/robots.txt":
+            return httpx.Response(
+                200,
+                text="User-agent: *\nContent-Signal: ai-input=yes\nAllow: /\n",
+            )
+        if url == "https://example.com/sitemap.xml":
+            return httpx.Response(
+                200,
+                text=(
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                    "<url><loc>https://example.com/docs/page</loc></url>"
+                    "</urlset>"
+                ),
+            )
+        return httpx.Response(404, text="Not Found")
+
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_async_client)
+
+    client = TestClient(app)
+    response = client.post("/api/audit", json={"url": "https://example.com/docs/page"})
+    assert response.status_code == 200
+    payload = response.json()
+
+    robots = payload["robots"]
+    assert robots["passed"] is True
+    assert robots["search_passed"] is True
+    assert robots["training_passed"] is True
+    assert robots["tdm_reservation"] == "reserved"
+    assert robots["tdm_policy_url"] == "https://example.com/legal/tdm-policy.json"
+    assert len(robots["tdm_signals"]) == 1
+    assert robots["tdm_signals"][0]["source"] == "html_meta"
+    assert {cs["source"] for cs in robots["content_signals"]} == {"http_header", "robots.txt"}
+    assert robots["malformed_content_signals"] == []
+
+    discovery = payload["discovery"]
+    assert discovery["vary_accept"] is True
+    assert discovery["feeds"] == [
+        {
+            "url": "https://example.com/feed.xml",
+            "type": "application/rss+xml",
+            "title": "Updates",
+        }
+    ]
+    assert discovery["markdown_alternates"] == [
+        {
+            "url": "https://example.com/docs/page.md",
+            "type": "text/markdown",
+            "title": "Markdown",
+        }
+    ]
+
+    # Exact same outbound requests as baseline run_audit (zero extra HTTP requests for passive parsing)
+    requested_urls = [url for url, _ in requests_made]
+    assert len(requests_made) == 7
+    assert requested_urls.count("https://example.com/robots.txt") == 1
+    assert requested_urls.count("https://example.com/sitemap.xml") == 1
+    assert requested_urls.count("https://example.com/llms.txt") == 1
+    assert requested_urls.count("https://example.com/llms-full.txt") == 1
+    assert requested_urls.count("https://example.com/.well-known/tdmrep.json") == 1
+    assert requested_urls.count("https://example.com/docs/page") == 2
+
+
+
 
