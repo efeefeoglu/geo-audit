@@ -1683,3 +1683,261 @@ def test_run_audit_parses_raw_and_rendered_html_once_into_dom_snapshots(monkeypa
     assert report.content_structure.passed is True
     assert report.content_structure.chunkability_score == 95
 
+
+def test_check_robots_rfc9309_specificity_and_matched_rule_reporting():
+    robots_txt = (
+        "User-agent: *\n"
+        "Disallow: /\n"
+        "Allow: /docs/\n"
+        "Disallow: /*.pdf$\n\n"
+        "User-agent: GPTBot\n"
+        "Disallow: /docs/\n"
+        "Allow: /docs/\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=robots_txt)
+
+    async def _run():
+        async with _mock_client(handler) as client:
+            docs = await check_robots(client, "https://example.com/docs/guide")
+            pdf = await check_robots(client, "https://example.com/files/spec.pdf")
+            return docs, pdf
+
+    docs_report, pdf_report = asyncio.run(_run())
+
+    docs_by_agent = {rule.agent: rule for rule in docs_report.agents}
+    assert docs_by_agent["OAI-SearchBot"].status == "allowed"
+    assert docs_by_agent["OAI-SearchBot"].matched_rule == "Allow: /docs/"
+    assert docs_by_agent["OAI-SearchBot"].matched_group == "*"
+    # Equal-length Allow vs Disallow resolves in favor of Allow
+    assert docs_by_agent["GPTBot"].status == "allowed"
+    assert docs_by_agent["GPTBot"].matched_rule == "Allow: /docs/"
+    assert docs_by_agent["GPTBot"].matched_group == "GPTBot"
+    assert docs_report.passed is True
+
+    pdf_by_agent = {rule.agent: rule for rule in pdf_report.agents}
+    assert pdf_by_agent["OAI-SearchBot"].status == "blocked"
+    assert pdf_by_agent["OAI-SearchBot"].matched_rule == "Disallow: /*.pdf$"
+    assert pdf_by_agent["OAI-SearchBot"].matched_group == "*"
+    assert pdf_report.passed is False
+
+
+def test_run_audit_records_multihop_redirects_and_intermediate_x_robots_tag(monkeypatch):
+    requested_urls: list[str] = []
+
+    async def allow_url(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return "<body><main><h1>Docs Guide</h1><p>Final documentation page.</p></main></body>"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if url == "https://example.com/old":
+            return httpx.Response(
+                301,
+                headers={"Location": "https://example.com/intermediate"},
+            )
+        if url == "https://example.com/intermediate":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://example.com/docs/guide",
+                    "X-Robots-Tag": "noindex",
+                },
+            )
+        if url == "https://example.com/docs/guide":
+            return httpx.Response(
+                200,
+                text="<html><body><main><h1>Docs Guide</h1><p>Final documentation page.</p></main></body></html>",
+            )
+        if url == "https://example.com/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        return httpx.Response(404, text="Not found")
+
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_async_client)
+
+    report = asyncio.run(run_audit("https://example.com/old"))
+
+    assert report.final_url == "https://example.com/docs/guide"
+    assert report.robots.redirect_count == 2
+    assert len(report.robots.redirect_hops) == 2
+    assert report.robots.redirect_hops[0].url == "https://example.com/old"
+    assert report.robots.redirect_hops[0].status_code == 301
+    assert report.robots.redirect_hops[0].x_robots_tag == []
+    assert report.robots.redirect_hops[1].url == "https://example.com/intermediate"
+    assert report.robots.redirect_hops[1].status_code == 302
+    assert report.robots.redirect_hops[1].x_robots_tag == ["noindex"]
+
+    # Intermediate X-Robots-Tag: noindex must be surfaced and fail RobotsReport.passed
+    assert any(
+        d.source == "x-robots-tag"
+        and d.directive == "noindex"
+        and d.hop_url == "https://example.com/intermediate"
+        for d in report.robots.page_directives
+    )
+    assert report.robots.search_passed is False
+    assert report.robots.passed is False
+    # No duplicate fetches of redirected URLs
+    assert requested_urls.count("https://example.com/old") == 1
+    assert requested_urls.count("https://example.com/intermediate") == 1
+    assert requested_urls.count("https://example.com/docs/guide") == 1
+
+
+def test_run_audit_and_api_detect_waf_header_challenges_without_502(monkeypatch):
+    async def allow_url(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return "<body>Just a moment...</body>"
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    real_async_client = httpx.AsyncClient
+
+    for status_code, headers, expected_provider in [
+        (403, {"cf-mitigated": "challenge", "server": "cloudflare"}, "cloudflare"),
+        (503, {"cf-mitigated": "challenge", "server": "cloudflare"}, "cloudflare"),
+        (403, {"x-datadome": "protected"}, "datadome"),
+        (403, {"x-amzn-waf-action": "challenge"}, "aws-waf"),
+    ]:
+        def make_handler(sc: int, hdrs: dict[str, str]):
+            def handler(request: httpx.Request) -> httpx.Response:
+                url = str(request.url)
+                if url == "https://protected.example/page":
+                    return httpx.Response(sc, headers=hdrs, text="<html><body>Blocked</body></html>")
+                if url == "https://protected.example/robots.txt":
+                    return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+                return httpx.Response(404, text="Not found")
+
+            return handler
+
+        def patched_async_client(*args, _h=make_handler(status_code, headers), **kwargs):
+            kwargs["transport"] = httpx.MockTransport(_h)
+            return real_async_client(*args, **kwargs)
+
+        monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_async_client)
+
+        client = TestClient(app)
+        resp = client.post("/api/audit", json={"url": "https://protected.example/page"})
+        assert resp.status_code == 200, f"Expected 200 for {expected_provider} HTTP {status_code}, got {resp.status_code}"
+        payload = resp.json()
+        assert payload["robots"]["passed"] is False
+        assert payload["robots"]["search_passed"] is False
+        assert payload["robots"]["waf_detected"] is True
+        assert len(payload["robots"]["waf_barriers"]) >= 1
+        assert payload["robots"]["waf_barriers"][0]["provider"] == expected_provider
+        assert payload["robots"]["waf_barriers"][0]["signal_type"] == "header"
+        assert payload["robots"]["waf_barriers"][0]["status_code"] == status_code
+
+
+def test_run_audit_detects_http_200_html_interstitial_and_meta_refresh_waf(monkeypatch):
+    async def allow_url(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return "<body>Challenge</body>"
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    real_async_client = httpx.AsyncClient
+
+    cf_interstitial = (
+        "<!doctype html><html><head><title>Just a moment...</title></head>"
+        '<body><script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script>'
+        "<p>Enable JavaScript and cookies to continue</p></body></html>"
+    )
+    meta_refresh_gate = (
+        '<html><head><meta http-equiv="refresh" content="0;url=/_Incapsula_Resource?CWUDNSAI=24" /></head>'
+        "<body>Redirecting...</body></html>"
+    )
+
+    for html_body, expected_provider, expected_signal_type in [
+        (cf_interstitial, "cloudflare", "html_interstitial"),
+        (meta_refresh_gate, "imperva", "meta_refresh"),
+    ]:
+        def make_handler(body: str):
+            def handler(request: httpx.Request) -> httpx.Response:
+                url = str(request.url)
+                if url == "https://gated.example/":
+                    return httpx.Response(200, text=body)
+                if url == "https://gated.example/robots.txt":
+                    return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+                return httpx.Response(404, text="Not found")
+
+            return handler
+
+        def patched_async_client(*args, _h=make_handler(html_body), **kwargs):
+            kwargs["transport"] = httpx.MockTransport(_h)
+            return real_async_client(*args, **kwargs)
+
+        monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_async_client)
+
+        report = asyncio.run(run_audit("https://gated.example/"))
+        assert report.robots.waf_detected is True
+        assert report.robots.passed is False
+        assert any(
+            b.provider == expected_provider and b.signal_type == expected_signal_type
+            for b in report.robots.waf_barriers
+        )
+
+
+def test_plain_http_403_still_returns_502_and_normal_page_has_no_waf_false_positives(monkeypatch):
+    async def allow_url(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return "<body><main><h1>Cloudflare Guide</h1><p>How Cloudflare CDN and meta refresh work.</p></main></body>"
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    real_async_client = httpx.AsyncClient
+
+    # 1. Plain 403 without WAF challenge markers still raises HTTP 502 from API
+    def plain_403_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, text="<html><body>Forbidden</body></html>")
+
+    def patched_403(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(plain_403_handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_403)
+    client = TestClient(app)
+    resp = client.post("/api/audit", json={"url": "https://plain403.example/"})
+    assert resp.status_code == 502
+
+    # 2. Normal 200 page mentioning Cloudflare & normal meta-refresh has zero WAF barriers
+    normal_html = (
+        '<html><head><title>Cloudflare Guide</title><meta http-equiv="refresh" content="300"></head>'
+        "<body><main><h1>Cloudflare Guide</h1><p>How Cloudflare CDN works.</p></main></body></html>"
+    )
+
+    def normal_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://normal.example/":
+            return httpx.Response(200, headers={"server": "cloudflare"}, text=normal_html)
+        if url == "https://normal.example/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        return httpx.Response(404, text="Not found")
+
+    def patched_normal(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(normal_handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_normal)
+    report = asyncio.run(run_audit("https://normal.example/"))
+    assert report.robots.waf_detected is False
+    assert report.robots.waf_barriers == []
+    assert report.robots.passed is True
+
+

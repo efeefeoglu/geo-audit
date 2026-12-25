@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Literal
 from urllib.parse import urljoin, urlsplit, urlunsplit
-from urllib.robotparser import RobotFileParser
 
 import httpx
 from bs4 import BeautifulSoup
@@ -30,10 +29,14 @@ from .models import (
     LLMsReport,
     PageDirective,
     ProvenanceReport,
+    RedirectHop,
     RobotsReport,
     SchemaReport,
+    WafBarrier,
 )
+from .robots_parser import RobotsTxtParser
 from .security import validate_public_url
+from .waf import detect_waf_barriers
 
 AI_AGENT_CATEGORIES: dict[str, Literal["search", "training"]] = {
     "OAI-SearchBot": "search",
@@ -116,6 +119,14 @@ def _body_word_count(html: str) -> int:
     return build_dom_snapshot(html).total_word_count
 
 
+def _decode_response_text(response: httpx.Response) -> tuple[str, int, bool]:
+    raw_content = response.content
+    byte_length = len(raw_content)
+    truncated = byte_length > settings.max_response_bytes
+    content = raw_content[: settings.max_response_bytes]
+    return content.decode(response.encoding or "utf-8", errors="replace"), byte_length, truncated
+
+
 async def _get_text(
     client: httpx.AsyncClient,
     url: str,
@@ -141,11 +152,8 @@ async def _get_text(
             response = await client.get(current_url, follow_redirects=False)
 
     response.raise_for_status()
-    raw_content = response.content
-    byte_length = len(raw_content)
-    truncated = byte_length > settings.max_response_bytes
-    content = raw_content[: settings.max_response_bytes]
-    return response, content.decode(response.encoding or "utf-8", errors="replace"), byte_length, truncated
+    text, byte_length, truncated = _decode_response_text(response)
+    return response, text, byte_length, truncated
 
 
 def _extract_x_robots_headers(response_headers: httpx.Headers | Mapping[str, str] | None) -> list[str]:
@@ -156,14 +164,40 @@ def _extract_x_robots_headers(response_headers: httpx.Headers | Mapping[str, str
     return [value for key, value in response_headers.items() if key.lower() == "x-robots-tag"]
 
 
+def _extract_redirect_hops(
+    response_history: Iterable[httpx.Response] | None = None,
+) -> list[RedirectHop]:
+    if not response_history:
+        return []
+    hops: list[RedirectHop] = []
+    for hop in response_history:
+        hop_headers = getattr(hop, "headers", None)
+        location = hop_headers.get("location") if hop_headers and hasattr(hop_headers, "get") else None
+        hops.append(
+            RedirectHop(
+                url=str(hop.url),
+                status_code=int(hop.status_code),
+                location=location,
+                x_robots_tag=_extract_x_robots_headers(hop_headers),
+            )
+        )
+    return hops
+
+
 def _parse_page_directives(
     response_headers: httpx.Headers | Mapping[str, str] | None = None,
     html: str = "",
+    response_history: Iterable[httpx.Response] | None = None,
 ) -> list[PageDirective]:
     directives: list[PageDirective] = []
     seen: set[tuple[str, str, str | None]] = set()
 
-    def _add(source: Literal["x-robots-tag", "meta"], directive: str, target: str | None) -> None:
+    def _add(
+        source: Literal["x-robots-tag", "meta"],
+        directive: str,
+        target: str | None,
+        hop_url: str | None = None,
+    ) -> None:
         normalized_dir = directive.strip().lower()
         if normalized_dir not in TRACKED_PAGE_DIRECTIVES:
             return
@@ -173,24 +207,38 @@ def _parse_page_directives(
         key = (source, normalized_dir, normalized_target)
         if key not in seen:
             seen.add(key)
-            directives.append(PageDirective(source=source, directive=normalized_dir, target=normalized_target))
+            directives.append(
+                PageDirective(
+                    source=source,
+                    directive=normalized_dir,
+                    target=normalized_target,
+                    hop_url=hop_url,
+                )
+            )
 
-    for header_value in _extract_x_robots_headers(response_headers):
-        current_target: str | None = None
-        for part in header_value.split(","):
-            segment = part.strip()
-            if not segment:
-                continue
-            if ":" in segment:
-                left, right = segment.split(":", 1)
-                candidate = left.strip()
-                if candidate and " " not in candidate and candidate.lower() not in _DIRECTIVE_PARAM_PREFIXES:
-                    current_target = candidate
-                    segment = right.strip()
-                else:
+    def _parse_x_robots_values(header_values: Iterable[str], hop_url: str | None = None) -> None:
+        for header_value in header_values:
+            current_target: str | None = None
+            for part in header_value.split(","):
+                segment = part.strip()
+                if not segment:
                     continue
-            for token in segment.split():
-                _add("x-robots-tag", token, current_target)
+                if ":" in segment:
+                    left, right = segment.split(":", 1)
+                    candidate = left.strip()
+                    if candidate and " " not in candidate and candidate.lower() not in _DIRECTIVE_PARAM_PREFIXES:
+                        current_target = candidate
+                        segment = right.strip()
+                    else:
+                        continue
+                for token in segment.split():
+                    _add("x-robots-tag", token, current_target, hop_url=hop_url)
+
+    for hop in response_history or ():
+        hop_headers = getattr(hop, "headers", None)
+        _parse_x_robots_values(_extract_x_robots_headers(hop_headers), hop_url=str(hop.url))
+
+    _parse_x_robots_values(_extract_x_robots_headers(response_headers), hop_url=None)
 
     if html:
         soup = BeautifulSoup(html, "html.parser")
@@ -235,7 +283,10 @@ def _has_blocking_directive(
 def _evaluate_robots_pass(
     agents: list[AgentRule],
     directives: list[PageDirective],
+    waf_barriers: list[WafBarrier] | None = None,
 ) -> tuple[bool, bool, bool]:
+    if waf_barriers:
+        return False, False, False
     search_allowed = all(agent.status == "allowed" for agent in agents if agent.category == "search")
     training_allowed = all(agent.status == "allowed" for agent in agents if agent.category == "training")
     search_passed = search_allowed and not _has_blocking_directive(directives, "search")
@@ -248,25 +299,34 @@ async def check_robots(
     target_url: str,
     response_headers: httpx.Headers | Mapping[str, str] | None = None,
     html: str = "",
+    *,
+    response_history: Iterable[httpx.Response] | None = None,
+    waf_barriers: list[WafBarrier] | None = None,
 ) -> RobotsReport:
     root = _site_root(target_url)
     url = urljoin(root, "robots.txt")
-    page_directives = _parse_page_directives(response_headers, html)
+    history_list = list(response_history) if response_history else []
+    redirect_hops = _extract_redirect_hops(history_list)
+    barriers = list(waf_barriers) if waf_barriers else []
+    waf_detected = bool(barriers)
+    page_directives = _parse_page_directives(response_headers, html, response_history=history_list)
     try:
         _, text, _, _ = await _get_text(client, url)
-        parser = RobotFileParser()
-        parser.set_url(url)
-        parser.parse(text.splitlines())
-        agents = [
-            AgentRule(
-                agent=agent,
-                status="allowed" if parser.can_fetch(agent, target_url) else "blocked",
-                category=AI_AGENT_CATEGORIES[agent],
+        parser = RobotsTxtParser(text)
+        agents: list[AgentRule] = []
+        for agent in AI_AGENTS:
+            match = parser.evaluate(agent, target_url)
+            agents.append(
+                AgentRule(
+                    agent=agent,
+                    status="allowed" if match.allowed else "blocked",
+                    category=AI_AGENT_CATEGORIES[agent],
+                    matched_rule=match.matched_rule,
+                    matched_group=match.matched_group,
+                )
             )
-            for agent in AI_AGENTS
-        ]
-        sitemaps = [entry.strip() for entry in (parser.site_maps() or []) if entry and entry.strip()]
-        passed, search_passed, training_passed = _evaluate_robots_pass(agents, page_directives)
+        sitemaps = [entry.strip() for entry in parser.sitemaps if entry and entry.strip()]
+        passed, search_passed, training_passed = _evaluate_robots_pass(agents, page_directives, barriers)
         return RobotsReport(
             url=url,
             found=True,
@@ -277,6 +337,10 @@ async def check_robots(
             training_passed=training_passed,
             page_directives=page_directives,
             sitemaps=sitemaps,
+            redirect_count=len(redirect_hops),
+            redirect_hops=redirect_hops,
+            waf_detected=waf_detected,
+            waf_barriers=barriers,
         )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
@@ -284,7 +348,7 @@ async def check_robots(
                 AgentRule(agent=agent, status="allowed", category=AI_AGENT_CATEGORIES[agent])
                 for agent in AI_AGENTS
             ]
-            passed, search_passed, training_passed = _evaluate_robots_pass(agents, page_directives)
+            passed, search_passed, training_passed = _evaluate_robots_pass(agents, page_directives, barriers)
             return RobotsReport(
                 url=url,
                 found=False,
@@ -294,6 +358,10 @@ async def check_robots(
                 search_passed=search_passed,
                 training_passed=training_passed,
                 page_directives=page_directives,
+                redirect_count=len(redirect_hops),
+                redirect_hops=redirect_hops,
+                waf_detected=waf_detected,
+                waf_barriers=barriers,
             )
         agents = [
             AgentRule(agent=agent, status="unknown", category=AI_AGENT_CATEGORIES[agent])
@@ -308,6 +376,10 @@ async def check_robots(
             search_passed=False,
             training_passed=False,
             page_directives=page_directives,
+            redirect_count=len(redirect_hops),
+            redirect_hops=redirect_hops,
+            waf_detected=waf_detected,
+            waf_barriers=barriers,
             error=f"HTTP {exc.response.status_code}",
         )
     except httpx.HTTPError as exc:
@@ -324,6 +396,10 @@ async def check_robots(
             search_passed=False,
             training_passed=False,
             page_directives=page_directives,
+            redirect_count=len(redirect_hops),
+            redirect_hops=redirect_hops,
+            waf_detected=waf_detected,
+            waf_barriers=barriers,
             error=str(exc),
         )
 
@@ -1137,13 +1213,38 @@ async def run_audit(url: str) -> AuditResponse:
     await validate_public_url(url)
     timeout = httpx.Timeout(settings.request_timeout_seconds)
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers={"User-Agent": settings.user_agent}) as client:
-        raw_response, raw_html, _, _ = await _get_text(client, url)
+        waf_barriers: list[WafBarrier] = []
+        try:
+            raw_response, raw_html, _, _ = await _get_text(client, url)
+        except httpx.HTTPStatusError as exc:
+            err_response = exc.response
+            err_html, _, _ = _decode_response_text(err_response)
+            detected = detect_waf_barriers(err_response, err_html)
+            if not detected:
+                raise
+            raw_response = err_response
+            raw_html = err_html
+            waf_barriers = detected
+        else:
+            waf_barriers = detect_waf_barriers(raw_response, raw_html)
+
+        response_history = list(getattr(raw_response, "history", []) or [])
+        for hop in response_history:
+            for barrier in detect_waf_barriers(hop):
+                if barrier not in waf_barriers:
+                    waf_barriers.append(barrier)
+
         final_url = str(raw_response.url)
         await validate_public_url(final_url)
         root = _site_root(final_url)
 
         async def _robots_and_discovery() -> tuple[RobotsReport, DiscoveryReport]:
-            robots_report = await check_robots(client, final_url, raw_response.headers, raw_html)
+            robots_kwargs: dict[str, object] = {}
+            if response_history:
+                robots_kwargs["response_history"] = response_history
+            if waf_barriers:
+                robots_kwargs["waf_barriers"] = waf_barriers
+            robots_report = await check_robots(client, final_url, raw_response.headers, raw_html, **robots_kwargs)
             discovery_report = await check_discovery(client, root, final_url, raw_html, robots_report.sitemaps)
             return robots_report, discovery_report
 
