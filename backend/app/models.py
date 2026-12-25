@@ -156,6 +156,7 @@ class SchemaReport(BaseModel):
     detected_formats: list[str] = Field(default_factory=list)
     opengraph: dict[str, str] = Field(default_factory=dict)
     twitter_cards: dict[str, str] = Field(default_factory=dict)
+    dublin_core: dict[str, list[str]] = Field(default_factory=dict)
     scholarly_citation: dict[str, list[str]] = Field(default_factory=dict)
 
 
