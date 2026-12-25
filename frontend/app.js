@@ -26,7 +26,7 @@ function escapeHtml(value) {
   return element.innerHTML;
 }
 
-function renderCard({ icon, title, state, label, summary, detail, items = [] }) {
+function renderCard({ icon, title, state, label, summary, detail, items = [], bodyHtml = "" }) {
   const itemList = items.length
     ? `<ul class="agent-list">${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`
     : "";
@@ -36,53 +36,84 @@ function renderCard({ icon, title, state, label, summary, detail, items = [] }) 
       <span class="badge ${state}">${escapeHtml(label)}</span>
     </div>
     <p class="check-summary">${escapeHtml(summary)}</p>
-    <p class="check-detail">${escapeHtml(detail)}</p>${itemList}
+    <p class="check-detail">${escapeHtml(detail)}</p>${bodyHtml}${itemList}
   </article>`;
 }
 
-function formatLlmsFilePath(url) {
-  try {
-    return new URL(url).pathname || url;
-  } catch {
-    return url;
-  }
+const STATUS_META = {
+  allowed: { symbol: "✓", label: "Allowed", order: 2 },
+  blocked: { symbol: "✕", label: "Blocked", order: 0 },
+  unknown: { symbol: "?", label: "Unknown", order: 1 },
+};
+
+function formatDirective(item) {
+  const sourceLabel = item.source === "x-robots-tag" ? "X-Robots-Tag" : "<meta>";
+  const targetPrefix = item.target ? `${item.target}: ` : "";
+  return `${targetPrefix}${item.directive} (${sourceLabel})`;
 }
 
-function buildLlmsItems(files = []) {
-  const items = [];
-  for (const file of files) {
-    const path = formatLlmsFilePath(file.url);
-    if (!file.found) {
-      items.push(`${path}: ${file.error || "Not found"}`);
-      continue;
-    }
+function renderAgentPills(agents) {
+  const sorted = [...agents].sort((a, b) => {
+    const aOrder = (STATUS_META[a.status] || STATUS_META.unknown).order;
+    const bOrder = (STATUS_META[b.status] || STATUS_META.unknown).order;
+    return aOrder - bOrder;
+  });
+  return `<ul class="agent-list">${sorted.map((agent) => {
+    const status = STATUS_META[agent.status] ? agent.status : "unknown";
+    const meta = STATUS_META[status];
+    return `<li class="agent-pill status-${status}" title="${escapeHtml(`${agent.agent}: ${meta.label}`)}"><span class="status-symbol" aria-hidden="true">${meta.symbol}</span><span>${escapeHtml(agent.agent)}</span><span class="sr-only"> (${escapeHtml(meta.label)})</span></li>`;
+  }).join("")}</ul>`;
+}
 
-    if (file.valid_markdown) {
-      const details = [];
-      if (file.section_count > 0) {
-        details.push(`${file.section_count} section${file.section_count === 1 ? "" : "s"}`);
-      }
-      if (file.link_count > 0) {
-        details.push(`${file.link_count} link${file.link_count === 1 ? "" : "s"}`);
-      }
-      items.push(details.length ? `${path}: Valid (${details.join(", ")})` : `${path}: Valid`);
-    } else if (Array.isArray(file.issues) && file.issues.length) {
-      for (const issue of file.issues) {
-        items.push(`${path}: ${issue}`);
-      }
-    } else {
-      items.push(`${path}: ${file.error || "Invalid Markdown"}`);
-    }
-
-    if (file.truncated) {
-      const sizeLabel =
-        typeof file.byte_length === "number"
-          ? `${file.byte_length.toLocaleString()} bytes total`
-          : "response size limit exceeded";
-      items.push(`${path}: Truncated (${sizeLabel}; parsed partial file)`);
-    }
+function renderRobotsBody(robots) {
+  const sections = [];
+  const directives = Array.isArray(robots.page_directives) ? robots.page_directives : [];
+  if (directives.length) {
+    const directiveItems = directives
+      .map((item) => `<li class="directive-pill">${escapeHtml(formatDirective(item))}</li>`)
+      .join("");
+    sections.push(
+      `<div class="directive-notice" role="note"><p class="crawler-group-label">Page directives detected</p><ul class="agent-list">${directiveItems}</ul></div>`
+    );
   }
-  return items;
+
+  const agents = Array.isArray(robots.agents) ? robots.agents : [];
+  const hasCategories = agents.some((agent) => agent.category === "search" || agent.category === "training");
+  if (hasCategories) {
+    const groups = [
+      { key: "search", title: "AI search" },
+      { key: "training", title: "AI training" },
+    ];
+    for (const group of groups) {
+      const groupAgents = agents.filter((agent) => agent.category === group.key);
+      if (!groupAgents.length) continue;
+      const blockedCount = groupAgents.filter((agent) => agent.status === "blocked").length;
+      const unknownCount = groupAgents.filter((agent) => agent.status === "unknown").length;
+      const allowedCount = groupAgents.filter((agent) => agent.status === "allowed").length;
+      const statusSummary = unknownCount
+        ? `${unknownCount} unknown`
+        : blockedCount
+          ? `${blockedCount} blocked · ${allowedCount} allowed`
+          : `${allowedCount}/${groupAgents.length} allowed`;
+      sections.push(
+        `<div class="crawler-group"><p class="crawler-group-label">${escapeHtml(group.title)} <span>${escapeHtml(statusSummary)}</span></p>${renderAgentPills(groupAgents)}</div>`
+      );
+    }
+  } else if (agents.length) {
+    sections.push(renderAgentPills(agents));
+  }
+
+  return sections.join("");
+}
+
+function describeEvaluatedTarget(evaluatedUrl) {
+  if (!evaluatedUrl) return "this page";
+  try {
+    const parsed = new URL(evaluatedUrl);
+    return parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "the site root";
+  } catch {
+    return evaluatedUrl;
+  }
 }
 
 function renderReport(data) {
@@ -119,7 +150,29 @@ function renderReport(data) {
   document.querySelector("#score-title").textContent = scoreTitle;
   document.querySelector("#score-description").textContent = scoreDescription;
 
-  const allowedAgents = data.robots.agents.filter((agent) => agent.status === "allowed").map((agent) => agent.agent);
+  const robotsAgents = Array.isArray(data.robots.agents) ? data.robots.agents : [];
+  const blockedSearch = robotsAgents.filter((agent) => agent.status === "blocked" && agent.category !== "training");
+  const trainingRestricted = data.robots.training_passed === false;
+  const directives = Array.isArray(data.robots.page_directives) ? data.robots.page_directives : [];
+  const robotsLabel = !robotsPass
+    ? (data.robots.error ? "Unavailable" : "Blocked")
+    : (trainingRestricted ? "Search allowed" : "Passed");
+  const robotsSummary = data.robots.error
+    ? "Could not verify robots.txt rules"
+    : !robotsPass
+      ? (blockedSearch.length && directives.length
+        ? "AI search crawlers and page directives restrict access"
+        : blockedSearch.length
+          ? "One or more AI search crawlers are blocked"
+          : "Page-level directives restrict AI indexing")
+      : trainingRestricted
+        ? "AI search crawlers allowed; training crawlers restricted"
+        : "AI crawlers can access this page";
+  const robotsDetail = data.robots.error
+    ? `Could not fetch robots.txt (${data.robots.error}). Crawler access is unknown.`
+    : data.robots.found
+      ? `Evaluated against ${describeEvaluatedTarget(data.robots.evaluated_url)} using robots.txt rules.`
+      : "No robots.txt was found, so crawlers are allowed by default.";
   const detectedTypes = data.schema.types.length ? data.schema.types : ["No schema types found"];
   const detectedLandmarks = structure
     ? Object.entries(structure.landmarks || {})
@@ -155,10 +208,10 @@ function renderReport(data) {
   if (!provenanceItems.length) provenanceItems.push("No provenance signals found");
   const cards = [
     {
-      icon: "◎", title: "AI crawler access", state: robotsPass ? "pass" : "fail", label: robotsPass ? "Passed" : "Blocked",
-      summary: robotsPass ? "AI crawlers can access your site" : "One or more AI crawlers are restricted",
-      detail: data.robots.found ? "Based on the rules published in your robots.txt file." : "No robots.txt was found, so crawlers are allowed by default.",
-      items: allowedAgents,
+      icon: "◎", title: "AI crawler access", state: robotsPass ? "pass" : "fail", label: robotsLabel,
+      summary: robotsSummary,
+      detail: robotsDetail,
+      bodyHtml: renderRobotsBody(data.robots),
     },
     {
       icon: "≡", title: "LLM guidance", state: llmsPass ? "pass" : "warn", label: llmsPass ? "Passed" : "Improve",
