@@ -16,10 +16,12 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 from protego import Protego
 
+from .ai_policy import build_ai_policy_report, parse_tdmrep_json
 from .config import Settings, settings
 from .content_structure import analyze_content_structure
 from .dom_snapshot import DOMSnapshot, build_dom_snapshot
 from .models import (
+    AIPolicyReport,
     AgentRule,
     AuditResponse,
     CrawlAccessReport,
@@ -29,11 +31,14 @@ from .models import (
     JavaScriptReport,
     LLMsFileReport,
     LLMsReport,
+    MarkdownAlternateLink,
+    MarkdownDeliveryReport,
     PageDirective,
     ProvenanceReport,
     RedirectHop,
     RobotsReport,
     SchemaReport,
+    TDMRepFileReport,
     WafBarrier,
 )
 from .robots_parser import RobotsTxtParser
@@ -94,6 +99,7 @@ ENTITY_LINK_FIELDS = ("@id", "sameAs", "publisher", "author")
 ALLOWED_LLMS_MEDIA_TYPES = frozenset(
     {"text/plain", "text/markdown", "text/x-markdown", "application/octet-stream"}
 )
+MARKDOWN_MEDIA_TYPES = frozenset({"text/markdown", "text/x-markdown"})
 HTML_MEDIA_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 HTML_BODY_PREFIX_RE = re.compile(
     r"^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b|<h1\b|<div\b|<section\b|<main\b|<meta\b|<title\b)",
@@ -136,12 +142,14 @@ async def _get_text(
     url: str,
     *,
     validate_redirects: bool = False,
+    headers: Mapping[str, str] | None = None,
 ) -> tuple[httpx.Response, str, int, bool]:
+    request_kwargs = {"headers": headers} if headers else {}
     if not validate_redirects:
-        response = await client.get(url)
+        response = await client.get(url, **request_kwargs)
     else:
         current_url = url
-        response = await client.get(current_url, follow_redirects=False)
+        response = await client.get(current_url, follow_redirects=False, **request_kwargs)
         redirects = 0
         while response.is_redirect:
             location = response.headers.get("location")
@@ -153,7 +161,7 @@ async def _get_text(
             next_url = urljoin(str(response.url), location)
             await validate_public_url(next_url)
             current_url = next_url
-            response = await client.get(current_url, follow_redirects=False)
+            response = await client.get(current_url, follow_redirects=False, **request_kwargs)
 
     response.raise_for_status()
     text, byte_length, truncated = _decode_response_text(response)
@@ -298,7 +306,7 @@ def _evaluate_robots_pass(
     return search_passed, search_passed, training_passed
 
 
-async def check_robots(
+async def _check_robots_with_text(
     client: httpx.AsyncClient,
     target_url: str,
     response_headers: httpx.Headers | Mapping[str, str] | None = None,
@@ -306,7 +314,7 @@ async def check_robots(
     *,
     response_history: Iterable[httpx.Response] | None = None,
     waf_barriers: list[WafBarrier] | None = None,
-) -> RobotsReport:
+) -> tuple[RobotsReport, str | None]:
     root = _site_root(target_url)
     url = urljoin(root, "robots.txt")
     history_list = list(response_history) if response_history else []
@@ -336,40 +344,46 @@ async def check_robots(
             )
         sitemaps = [entry.strip() for entry in protego_parser.sitemaps if entry and entry.strip()]
         passed, search_passed, training_passed = _evaluate_robots_pass(agents, page_directives, barriers)
-        return RobotsReport(
-            url=url,
-            found=True,
-            passed=passed,
-            agents=agents,
-            evaluated_url=target_url,
-            search_passed=search_passed,
-            training_passed=training_passed,
-            page_directives=page_directives,
-            sitemaps=sitemaps,
-            redirect_count=len(redirect_hops),
-            redirect_hops=redirect_hops,
-            waf_detected=waf_detected,
-            waf_barriers=barriers,
+        return (
+            RobotsReport(
+                url=url,
+                found=True,
+                passed=passed,
+                agents=agents,
+                evaluated_url=target_url,
+                search_passed=search_passed,
+                training_passed=training_passed,
+                page_directives=page_directives,
+                sitemaps=sitemaps,
+                redirect_count=len(redirect_hops),
+                redirect_hops=redirect_hops,
+                waf_detected=waf_detected,
+                waf_barriers=barriers,
+            ),
+            cleaned_text,
         )
     except ValueError as exc:
         agents = [
             AgentRule(agent=agent, status="unknown", category=AI_AGENT_CATEGORIES[agent])
             for agent in AI_AGENTS
         ]
-        return RobotsReport(
-            url=url,
-            found=False,
-            passed=False,
-            agents=agents,
-            evaluated_url=target_url,
-            search_passed=False,
-            training_passed=False,
-            page_directives=page_directives,
-            redirect_count=len(redirect_hops),
-            redirect_hops=redirect_hops,
-            waf_detected=waf_detected,
-            waf_barriers=barriers,
-            error=str(exc),
+        return (
+            RobotsReport(
+                url=url,
+                found=False,
+                passed=False,
+                agents=agents,
+                evaluated_url=target_url,
+                search_passed=False,
+                training_passed=False,
+                page_directives=page_directives,
+                redirect_count=len(redirect_hops),
+                redirect_hops=redirect_hops,
+                waf_detected=waf_detected,
+                waf_barriers=barriers,
+                error=str(exc),
+            ),
+            None,
         )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
@@ -378,59 +392,91 @@ async def check_robots(
                 for agent in AI_AGENTS
             ]
             passed, search_passed, training_passed = _evaluate_robots_pass(agents, page_directives, barriers)
-            return RobotsReport(
-                url=url,
-                found=False,
-                passed=passed,
-                agents=agents,
-                evaluated_url=target_url,
-                search_passed=search_passed,
-                training_passed=training_passed,
-                page_directives=page_directives,
-                redirect_count=len(redirect_hops),
-                redirect_hops=redirect_hops,
-                waf_detected=waf_detected,
-                waf_barriers=barriers,
+            return (
+                RobotsReport(
+                    url=url,
+                    found=False,
+                    passed=passed,
+                    agents=agents,
+                    evaluated_url=target_url,
+                    search_passed=search_passed,
+                    training_passed=training_passed,
+                    page_directives=page_directives,
+                    redirect_count=len(redirect_hops),
+                    redirect_hops=redirect_hops,
+                    waf_detected=waf_detected,
+                    waf_barriers=barriers,
+                ),
+                None,
             )
         agents = [
             AgentRule(agent=agent, status="unknown", category=AI_AGENT_CATEGORIES[agent])
             for agent in AI_AGENTS
         ]
-        return RobotsReport(
-            url=url,
-            found=False,
-            passed=False,
-            agents=agents,
-            evaluated_url=target_url,
-            search_passed=False,
-            training_passed=False,
-            page_directives=page_directives,
-            redirect_count=len(redirect_hops),
-            redirect_hops=redirect_hops,
-            waf_detected=waf_detected,
-            waf_barriers=barriers,
-            error=f"HTTP {exc.response.status_code}",
+        return (
+            RobotsReport(
+                url=url,
+                found=False,
+                passed=False,
+                agents=agents,
+                evaluated_url=target_url,
+                search_passed=False,
+                training_passed=False,
+                page_directives=page_directives,
+                redirect_count=len(redirect_hops),
+                redirect_hops=redirect_hops,
+                waf_detected=waf_detected,
+                waf_barriers=barriers,
+                error=f"HTTP {exc.response.status_code}",
+            ),
+            None,
         )
     except httpx.HTTPError as exc:
         agents = [
             AgentRule(agent=agent, status="unknown", category=AI_AGENT_CATEGORIES[agent])
             for agent in AI_AGENTS
         ]
-        return RobotsReport(
-            url=url,
-            found=False,
-            passed=False,
-            agents=agents,
-            evaluated_url=target_url,
-            search_passed=False,
-            training_passed=False,
-            page_directives=page_directives,
-            redirect_count=len(redirect_hops),
-            redirect_hops=redirect_hops,
-            waf_detected=waf_detected,
-            waf_barriers=barriers,
-            error=str(exc),
+        return (
+            RobotsReport(
+                url=url,
+                found=False,
+                passed=False,
+                agents=agents,
+                evaluated_url=target_url,
+                search_passed=False,
+                training_passed=False,
+                page_directives=page_directives,
+                redirect_count=len(redirect_hops),
+                redirect_hops=redirect_hops,
+                waf_detected=waf_detected,
+                waf_barriers=barriers,
+                error=str(exc),
+            ),
+            None,
         )
+
+
+async def check_robots(
+    client: httpx.AsyncClient,
+    target_url: str,
+    response_headers: httpx.Headers | Mapping[str, str] | None = None,
+    html: str = "",
+    *,
+    response_history: Iterable[httpx.Response] | None = None,
+    waf_barriers: list[WafBarrier] | None = None,
+) -> RobotsReport:
+    report, _ = await _check_robots_with_text(
+        client,
+        target_url,
+        response_headers,
+        html,
+        response_history=response_history,
+        waf_barriers=waf_barriers,
+    )
+    return report
+
+
+_DEFAULT_CHECK_ROBOTS = check_robots
 
 
 def _normalize_media_type(content_type: str | None) -> str | None:
@@ -1172,6 +1218,195 @@ def extract_feeds(html: str, final_url: str) -> list[FeedLink]:
     return feeds
 
 
+def extract_markdown_alternates(html: str, final_url: str) -> list[MarkdownAlternateLink]:
+    head = BeautifulSoup(html, "html.parser").head
+    if head is None:
+        return []
+
+    links: list[MarkdownAlternateLink] = []
+    seen_urls: set[str] = set()
+    for link in head.find_all("link"):
+        rel_tokens = _rel_tokens(link.get("rel"))
+        if "alternate" not in rel_tokens:
+            continue
+
+        raw_type = link.get("type")
+        if not isinstance(raw_type, str):
+            continue
+        media_type = raw_type.split(";", 1)[0].strip().lower()
+        if media_type not in MARKDOWN_MEDIA_TYPES:
+            continue
+
+        raw_href = link.get("href")
+        if not isinstance(raw_href, str) or not raw_href.strip():
+            continue
+        resolved_url = urljoin(final_url, raw_href.strip())
+        if resolved_url in seen_urls:
+            continue
+        seen_urls.add(resolved_url)
+
+        raw_title = link.get("title")
+        title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+        links.append(MarkdownAlternateLink(url=resolved_url, type=media_type, title=title))
+
+    return links
+
+
+def _has_vary_accept(headers: httpx.Headers | Mapping[str, str] | None) -> bool:
+    if not headers:
+        return False
+    if hasattr(headers, "get_list"):
+        values = headers.get_list("vary")
+    else:
+        values = [val for key, val in headers.items() if key.lower() == "vary"]
+    for raw_val in values:
+        if not isinstance(raw_val, str):
+            continue
+        for token in raw_val.split(","):
+            if token.strip().lower() == "accept":
+                return True
+    return False
+
+
+async def fetch_tdmrep_file(
+    client: httpx.AsyncClient,
+    root: str,
+    final_url: str,
+) -> TDMRepFileReport:
+    tdmrep_url = urljoin(root, ".well-known/tdmrep.json")
+    try:
+        await validate_public_url(tdmrep_url)
+        response, text, _, truncated = await _get_text(client, tdmrep_url, validate_redirects=True)
+        final_tdmrep_url = str(response.url)
+        if final_tdmrep_url != tdmrep_url:
+            await validate_public_url(final_tdmrep_url)
+    except ValueError as exc:
+        return TDMRepFileReport(url=tdmrep_url, found=False, valid=False, error=str(exc))
+    except httpx.HTTPStatusError as exc:
+        return TDMRepFileReport(
+            url=tdmrep_url,
+            found=False,
+            valid=False,
+            error=f"HTTP {exc.response.status_code}",
+        )
+    except httpx.HTTPError as exc:
+        return TDMRepFileReport(url=tdmrep_url, found=False, valid=False, error=str(exc))
+
+    if truncated:
+        return TDMRepFileReport(
+            url=final_tdmrep_url,
+            found=True,
+            valid=False,
+            error="tdmrep.json exceeded max_response_bytes",
+        )
+    return parse_tdmrep_json(text, final_url, final_tdmrep_url)
+
+
+async def check_markdown_delivery(
+    client: httpx.AsyncClient,
+    final_url: str,
+    raw_html: str,
+) -> MarkdownDeliveryReport:
+    alternate_links = extract_markdown_alternates(raw_html, final_url)
+    try:
+        await validate_public_url(final_url)
+        try:
+            response, text, byte_length, truncated = await _get_text(
+                client,
+                final_url,
+                validate_redirects=True,
+                headers={"Accept": "text/markdown"},
+            )
+        except TypeError:
+            response, text, byte_length, truncated = await _get_text(
+                client,
+                final_url,
+                validate_redirects=True,
+            )
+        probed_final_url = str(response.url)
+        if probed_final_url != final_url:
+            await validate_public_url(probed_final_url)
+    except ValueError as exc:
+        return MarkdownDeliveryReport(
+            probed_url=final_url,
+            alternate_links=alternate_links,
+            passed=False,
+            error=str(exc),
+        )
+    except httpx.HTTPStatusError as exc:
+        return MarkdownDeliveryReport(
+            probed_url=final_url,
+            status_code=int(exc.response.status_code),
+            alternate_links=alternate_links,
+            passed=False,
+            error=f"HTTP {exc.response.status_code}",
+        )
+    except httpx.HTTPError as exc:
+        return MarkdownDeliveryReport(
+            probed_url=final_url,
+            alternate_links=alternate_links,
+            passed=False,
+            error=str(exc),
+        )
+
+    status_code = int(getattr(response, "status_code", 200))
+    media_type = _normalize_media_type(response.headers.get("content-type"))
+    vary_accept = _has_vary_accept(response.headers)
+    issues: list[str] = []
+
+    markdown_tokens: int | None = None
+    raw_tokens = _get_header(response.headers, "x-markdown-tokens")
+    if raw_tokens is not None and raw_tokens.strip():
+        try:
+            parsed_tokens = int(raw_tokens.strip())
+            if parsed_tokens >= 0:
+                markdown_tokens = parsed_tokens
+            else:
+                issues.append(f"Invalid x-markdown-tokens header value: '{raw_tokens.strip()}'")
+        except ValueError:
+            issues.append(f"Invalid x-markdown-tokens header value: '{raw_tokens.strip()}'")
+
+    serves_markdown = media_type in MARKDOWN_MEDIA_TYPES
+    valid_markdown = False
+
+    if not serves_markdown:
+        if media_type in HTML_MEDIA_TYPES or _looks_like_html(text):
+            issues.append("Server returned HTML fallback instead of Markdown for Accept: text/markdown")
+        else:
+            issues.append(
+                f"Server returned '{media_type or 'unknown'}' instead of text/markdown for Accept: text/markdown"
+            )
+    else:
+        if _looks_like_html(text):
+            issues.append("Returned HTML document disguised as text/markdown")
+        elif not text.strip():
+            issues.append("Returned empty Markdown document")
+        else:
+            tokens = MarkdownIt().parse(text)
+            valid_markdown = bool(tokens)
+            if not valid_markdown:
+                issues.append("Markdown response did not parse into valid Markdown tokens")
+
+        if not vary_accept:
+            issues.append("Missing Vary: Accept header on Markdown response")
+
+    passed = valid_markdown and vary_accept
+    return MarkdownDeliveryReport(
+        probed_url=probed_final_url,
+        status_code=status_code,
+        content_type=media_type,
+        serves_markdown=serves_markdown,
+        valid_markdown=valid_markdown,
+        vary_accept=vary_accept,
+        markdown_tokens=markdown_tokens,
+        byte_length=byte_length,
+        truncated=truncated,
+        alternate_links=alternate_links,
+        passed=passed,
+        issues=issues,
+    )
+
+
 async def check_discovery(
     client: httpx.AsyncClient,
     root: str,
@@ -1350,24 +1585,62 @@ async def run_audit(url: str) -> AuditResponse:
         final_url = crawl_access.final_url
         root = _site_root(final_url)
 
-        async def _robots_and_discovery() -> tuple[RobotsReport, DiscoveryReport]:
+        async def _robots_and_discovery() -> tuple[RobotsReport, DiscoveryReport, str | None]:
             robots_kwargs: dict[str, object] = {}
             if response_history:
                 robots_kwargs["response_history"] = response_history
             if waf_barriers:
                 robots_kwargs["waf_barriers"] = waf_barriers
-            robots_report = await check_robots(client, final_url, raw_response.headers, raw_html, **robots_kwargs)
+            if check_robots is _DEFAULT_CHECK_ROBOTS:
+                robots_report, robots_text = await _check_robots_with_text(
+                    client,
+                    final_url,
+                    raw_response.headers,
+                    raw_html,
+                    **robots_kwargs,
+                )
+            else:
+                robots_report = await check_robots(
+                    client,
+                    final_url,
+                    raw_response.headers,
+                    raw_html,
+                    **robots_kwargs,
+                )
+                robots_text = None
             discovery_report = await check_discovery(client, root, final_url, raw_html, robots_report.sitemaps)
-            return robots_report, discovery_report
+            return robots_report, discovery_report, robots_text
 
         raw_snapshot = build_dom_snapshot(raw_html)
         robots_discovery_task = _robots_and_discovery()
         llms_tasks = [check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt")]
         javascript_task = check_javascript(final_url, raw_html, raw_snapshot=raw_snapshot)
-        (robots, discovery), *rest = await asyncio.gather(robots_discovery_task, *llms_tasks, javascript_task)
+        tdmrep_task = fetch_tdmrep_file(client, root, final_url)
+        markdown_task = check_markdown_delivery(client, final_url, raw_html)
+        (
+            (robots, discovery, robots_text),
+            llms_txt,
+            llms_full_txt,
+            (javascript, rendered_html),
+            tdmrep_file,
+            markdown_delivery,
+        ) = await asyncio.gather(
+            robots_discovery_task,
+            *llms_tasks,
+            javascript_task,
+            tdmrep_task,
+            markdown_task,
+        )
 
-    llms_files = rest[:-1]
-    javascript, rendered_html = rest[-1]
+    llms_files = [llms_txt, llms_full_txt]
+    ai_policy = build_ai_policy_report(
+        final_url=final_url,
+        response_headers=raw_response.headers,
+        html=raw_html,
+        robots_text=robots_text,
+        robots_report=robots,
+        tdmrep_file=tdmrep_file,
+    )
     schema_report, provenance_report = _analyze_page_metadata(
         raw_html,
         base_url=final_url,
@@ -1385,4 +1658,6 @@ async def run_audit(url: str) -> AuditResponse:
         content_structure=analyze_content_structure(raw_snapshot),
         provenance=provenance_report,
         discovery=discovery,
+        ai_policy=ai_policy,
+        markdown_delivery=markdown_delivery,
     )
