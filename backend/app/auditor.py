@@ -21,7 +21,9 @@ from .content_structure import analyze_content_structure
 from .models import (
     AgentRule,
     AuditResponse,
+    DiscoveryReport,
     EntityCheck,
+    FeedLink,
     JavaScriptReport,
     LLMsFileReport,
     LLMsReport,
@@ -32,8 +34,68 @@ from .models import (
 )
 from .security import validate_public_url
 
-AI_AGENTS = ("OAI-SearchBot", "PerplexityBot", "ClaudeBot", "GPTBot", "ChatGPT-User")
-KEY_ENTITIES = ("Organization", "WebSite", "Article", "Product", "Person")
+AI_AGENT_CATEGORIES: dict[str, Literal["search", "training"]] = {
+    "OAI-SearchBot": "search",
+    "ChatGPT-User": "search",
+    "PerplexityBot": "search",
+    "Perplexity-User": "search",
+    "Claude-SearchBot": "search",
+    "Claude-User": "search",
+    "Amazonbot": "search",
+    "GPTBot": "training",
+    "ClaudeBot": "training",
+    "Google-Extended": "training",
+    "Applebot-Extended": "training",
+    "Meta-ExternalAgent": "training",
+    "CCBot": "training",
+}
+AI_AGENTS = tuple(AI_AGENT_CATEGORIES)
+_AI_AGENT_CATEGORY_BY_LOWER = {name.lower(): category for name, category in AI_AGENT_CATEGORIES.items()}
+_EXTRA_ROBOT_META_NAMES = frozenset({"googlebot", "bingbot", "applebot", "duckduckbot", "slurp", "yandex", "baiduspider"})
+TRACKED_PAGE_DIRECTIVES = frozenset({"noindex", "noai", "noimageai", "nosnippet", "none"})
+BLOCKING_SEARCH_DIRECTIVES = frozenset({"noindex", "noai", "none"})
+BLOCKING_TRAINING_DIRECTIVES = frozenset({"noindex", "noai", "noimageai", "none"})
+_DIRECTIVE_PARAM_PREFIXES = frozenset({"max-snippet", "max-image-preview", "max-video-preview", "unavailable_after"})
+KEY_ENTITIES = (
+    "Organization",
+    "WebSite",
+    "Article",
+    "NewsArticle",
+    "TechArticle",
+    "BlogPosting",
+    "Product",
+    "FAQPage",
+    "HowTo",
+    "Person",
+    "SoftwareApplication",
+    "BreadcrumbList",
+)
+ENTITY_REQUIRED_PROPERTIES: dict[str, tuple[str, ...]] = {
+    "Organization": ("name", "url"),
+    "WebSite": ("name", "url"),
+    "Article": ("headline", "author", "datePublished"),
+    "NewsArticle": ("headline", "author", "datePublished"),
+    "TechArticle": ("headline", "author", "datePublished"),
+    "BlogPosting": ("headline", "author", "datePublished"),
+    "Product": ("name", "offers"),
+    "FAQPage": ("mainEntity",),
+    "HowTo": ("name", "step"),
+    "Person": ("name",),
+    "SoftwareApplication": ("name", "applicationCategory"),
+    "BreadcrumbList": ("itemListElement",),
+}
+ENTITY_LINK_FIELDS = ("@id", "sameAs", "publisher", "author")
+ALLOWED_LLMS_MEDIA_TYPES = frozenset(
+    {"text/plain", "text/markdown", "text/x-markdown", "application/octet-stream"}
+)
+HTML_MEDIA_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+HTML_BODY_PREFIX_RE = re.compile(
+    r"^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b|<h1\b|<div\b|<section\b|<main\b|<meta\b|<title\b)",
+    re.IGNORECASE,
+)
+FEED_MEDIA_TYPES = frozenset({"application/rss+xml", "application/atom+xml", "application/feed+json"})
+MAX_SITEMAP_REDIRECTS = 5
+UNSAFE_XML_PATTERN = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 NON_VISIBLE_TAGS = ("script", "style", "noscript", "template", "svg")
 RENDERING_UNAVAILABLE_MESSAGE = (
     "Browser rendering is unavailable in this deployment; "
@@ -57,8 +119,30 @@ def _body_word_count(html: str) -> int:
     return len(re.findall(r"\b[\w'-]+\b", body.get_text(" ", strip=True)))
 
 
-async def _get_text(client: httpx.AsyncClient, url: str) -> tuple[httpx.Response, str, int, bool]:
-    response = await client.get(url)
+async def _get_text(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    validate_redirects: bool = False,
+) -> tuple[httpx.Response, str, int, bool]:
+    if not validate_redirects:
+        response = await client.get(url)
+    else:
+        current_url = url
+        response = await client.get(current_url, follow_redirects=False)
+        redirects = 0
+        while response.is_redirect:
+            location = response.headers.get("location")
+            if not location:
+                break
+            redirects += 1
+            if redirects > MAX_SITEMAP_REDIRECTS:
+                raise httpx.TooManyRedirects("Exceeded maximum sitemap redirects", request=response.request)
+            next_url = urljoin(str(response.url), location)
+            await validate_public_url(next_url)
+            current_url = next_url
+            response = await client.get(current_url, follow_redirects=False)
+
     response.raise_for_status()
     raw_content = response.content
     byte_length = len(raw_content)
@@ -184,6 +268,7 @@ async def check_robots(
             )
             for agent in AI_AGENTS
         ]
+        sitemaps = [entry.strip() for entry in (parser.site_maps() or []) if entry and entry.strip()]
         passed, search_passed, training_passed = _evaluate_robots_pass(agents, page_directives)
         return RobotsReport(
             url=url,
@@ -194,6 +279,7 @@ async def check_robots(
             search_passed=search_passed,
             training_passed=training_passed,
             page_directives=page_directives,
+            sitemaps=sitemaps,
         )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
@@ -961,7 +1047,7 @@ async def check_discovery(
 
     try:
         await validate_public_url(sitemap_url)
-        response, xml_text = await _get_text(client, sitemap_url, validate_redirects=True)
+        response, xml_text, _, _ = await _get_text(client, sitemap_url, validate_redirects=True)
         final_sitemap_url = str(response.url)
         if final_sitemap_url != sitemap_url:
             await validate_public_url(final_sitemap_url)
@@ -1020,7 +1106,13 @@ async def run_audit(url: str) -> AuditResponse:
         final_url = str(raw_response.url)
         await validate_public_url(final_url)
         root = _site_root(final_url)
-        robots_task = check_robots(client, final_url, raw_response.headers, raw_html)
+
+        async def _robots_and_discovery() -> tuple[RobotsReport, DiscoveryReport]:
+            robots_report = await check_robots(client, final_url, raw_response.headers, raw_html)
+            discovery_report = await check_discovery(client, root, final_url, raw_html, robots_report.sitemaps)
+            return robots_report, discovery_report
+
+        robots_discovery_task = _robots_and_discovery()
         llms_tasks = [check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt")]
         javascript_task = check_javascript(final_url, raw_html)
         (robots, discovery), *rest = await asyncio.gather(robots_discovery_task, *llms_tasks, javascript_task)
