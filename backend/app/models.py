@@ -51,6 +51,21 @@ class CrawlAccessReport(BaseModel):
     error: str | None = None
 
 
+class ContentSignalDirective(BaseModel):
+    source: Literal["robots.txt", "http_header"]
+    user_agent: str | None = None
+    signals: dict[str, Literal["yes", "no"]] = Field(default_factory=dict)
+    raw: str
+
+
+class TDMSignal(BaseModel):
+    source: Literal["http_header", "html_meta", "tdmrep_json"]
+    reservation: Literal["reserved", "not_reserved"] | None = None
+    policy_url: str | None = None
+    matched_location: str | None = None
+    raw_reservation: str | None = None
+
+
 class RobotsReport(BaseModel):
     url: str
     found: bool
@@ -60,6 +75,11 @@ class RobotsReport(BaseModel):
     search_passed: bool = True
     training_passed: bool = True
     page_directives: list[PageDirective] = Field(default_factory=list)
+    content_signals: list[ContentSignalDirective] = Field(default_factory=list)
+    malformed_content_signals: list[str] = Field(default_factory=list)
+    tdm_signals: list[TDMSignal] = Field(default_factory=list)
+    tdm_reservation: Literal["reserved", "not_reserved", "not_declared"] = "not_declared"
+    tdm_policy_url: str | None = None
     sitemaps: list[str] = Field(default_factory=list)
     redirect_count: int = 0
     redirect_hops: list[RedirectHop] = Field(default_factory=list)
@@ -178,6 +198,12 @@ class FeedLink(BaseModel):
     title: str | None = None
 
 
+class MarkdownAlternateLink(BaseModel):
+    url: str
+    type: str
+    title: str | None = None
+
+
 class DiscoveryReport(BaseModel):
     sitemap_url: str
     sitemap_source: Literal["robots", "default"]
@@ -187,23 +213,10 @@ class DiscoveryReport(BaseModel):
     url_count: int = 0
     latest_lastmod: str | None = None
     feeds: list[FeedLink] = Field(default_factory=list)
+    markdown_alternates: list[MarkdownAlternateLink] = Field(default_factory=list)
+    vary_accept: bool = False
     passed: bool
     error: str | None = None
-
-
-class ContentSignalDirective(BaseModel):
-    source: Literal["robots.txt", "http_header"]
-    user_agent: str | None = None
-    signals: dict[str, Literal["yes", "no"]] = Field(default_factory=dict)
-    raw: str
-
-
-class TDMSignal(BaseModel):
-    source: Literal["http_header", "html_meta", "tdmrep_json"]
-    reservation: Literal["reserved", "not_reserved"] | None = None
-    policy_url: str | None = None
-    matched_location: str | None = None
-    raw_reservation: str | None = None
 
 
 class TDMRepFileReport(BaseModel):
@@ -234,12 +247,6 @@ class AIPolicyReport(BaseModel):
     has_policy_declarations: bool = False
     passed: bool = True
     issues: list[str] = Field(default_factory=list)
-
-
-class MarkdownAlternateLink(BaseModel):
-    url: str
-    type: str
-    title: str | None = None
 
 
 class MarkdownDeliveryReport(BaseModel):

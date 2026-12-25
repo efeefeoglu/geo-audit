@@ -16,7 +16,14 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 from protego import Protego
 
-from .ai_policy import build_ai_policy_report, parse_tdmrep_json
+from .ai_policy import (
+    build_ai_policy_report,
+    parse_content_signals_from_headers,
+    parse_content_signals_from_robots,
+    parse_tdm_from_headers,
+    parse_tdm_from_html,
+    parse_tdmrep_json,
+)
 from .config import Settings, settings
 from .content_structure import analyze_content_structure
 from .dom_snapshot import DOMSnapshot, build_dom_snapshot
@@ -39,6 +46,7 @@ from .models import (
     RobotsReport,
     SchemaReport,
     TDMRepFileReport,
+    TDMSignal,
     WafBarrier,
 )
 from .robots_parser import RobotsTxtParser
@@ -306,6 +314,18 @@ def _evaluate_robots_pass(
     return search_passed, search_passed, training_passed
 
 
+def _resolve_passive_tdm(
+    tdm_signals: list[TDMSignal],
+) -> tuple[Literal["reserved", "not_reserved", "not_declared"], str | None]:
+    signals_by_source = {sig.source: sig for sig in tdm_signals if sig.reservation is not None}
+    for source in ("http_header", "html_meta"):
+        winning = signals_by_source.get(source)
+        if winning is not None and winning.reservation is not None:
+            policy_url = winning.policy_url if winning.reservation == "reserved" else None
+            return winning.reservation, policy_url
+    return "not_declared", None
+
+
 async def _check_robots_with_text(
     client: httpx.AsyncClient,
     target_url: str,
@@ -322,9 +342,17 @@ async def _check_robots_with_text(
     barriers = list(waf_barriers) if waf_barriers else []
     waf_detected = bool(barriers)
     page_directives = _parse_page_directives(response_headers, html, response_history=history_list)
+    header_content_signals, header_malformed_content_signals = parse_content_signals_from_headers(response_headers)
+    header_tdm, _ = parse_tdm_from_headers(response_headers, base_url=target_url)
+    meta_tdm, _ = parse_tdm_from_html(html, base_url=target_url)
+    tdm_signals = [sig for sig in (header_tdm, meta_tdm) if sig is not None]
+    tdm_reservation, tdm_policy_url = _resolve_passive_tdm(tdm_signals)
     try:
         _, text, _, _ = await _get_text(client, url, validate_redirects=True)
         cleaned_text = text.lstrip("\ufeff")
+        robots_content_signals, robots_malformed_content_signals = parse_content_signals_from_robots(cleaned_text)
+        content_signals = [*header_content_signals, *robots_content_signals]
+        malformed_content_signals = [*header_malformed_content_signals, *robots_malformed_content_signals]
         protego_parser = Protego.parse(cleaned_text)
         rule_inspector = RobotsTxtParser(cleaned_text)
         agents: list[AgentRule] = []
@@ -354,6 +382,11 @@ async def _check_robots_with_text(
                 search_passed=search_passed,
                 training_passed=training_passed,
                 page_directives=page_directives,
+                content_signals=content_signals,
+                malformed_content_signals=malformed_content_signals,
+                tdm_signals=tdm_signals,
+                tdm_reservation=tdm_reservation,
+                tdm_policy_url=tdm_policy_url,
                 sitemaps=sitemaps,
                 redirect_count=len(redirect_hops),
                 redirect_hops=redirect_hops,
@@ -377,6 +410,11 @@ async def _check_robots_with_text(
                 search_passed=False,
                 training_passed=False,
                 page_directives=page_directives,
+                content_signals=header_content_signals,
+                malformed_content_signals=header_malformed_content_signals,
+                tdm_signals=tdm_signals,
+                tdm_reservation=tdm_reservation,
+                tdm_policy_url=tdm_policy_url,
                 redirect_count=len(redirect_hops),
                 redirect_hops=redirect_hops,
                 waf_detected=waf_detected,
@@ -402,6 +440,11 @@ async def _check_robots_with_text(
                     search_passed=search_passed,
                     training_passed=training_passed,
                     page_directives=page_directives,
+                    content_signals=header_content_signals,
+                    malformed_content_signals=header_malformed_content_signals,
+                    tdm_signals=tdm_signals,
+                    tdm_reservation=tdm_reservation,
+                    tdm_policy_url=tdm_policy_url,
                     redirect_count=len(redirect_hops),
                     redirect_hops=redirect_hops,
                     waf_detected=waf_detected,
@@ -423,6 +466,11 @@ async def _check_robots_with_text(
                 search_passed=False,
                 training_passed=False,
                 page_directives=page_directives,
+                content_signals=header_content_signals,
+                malformed_content_signals=header_malformed_content_signals,
+                tdm_signals=tdm_signals,
+                tdm_reservation=tdm_reservation,
+                tdm_policy_url=tdm_policy_url,
                 redirect_count=len(redirect_hops),
                 redirect_hops=redirect_hops,
                 waf_detected=waf_detected,
@@ -446,6 +494,11 @@ async def _check_robots_with_text(
                 search_passed=False,
                 training_passed=False,
                 page_directives=page_directives,
+                content_signals=header_content_signals,
+                malformed_content_signals=header_malformed_content_signals,
+                tdm_signals=tdm_signals,
+                tdm_reservation=tdm_reservation,
+                tdm_policy_url=tdm_policy_url,
                 redirect_count=len(redirect_hops),
                 redirect_hops=redirect_hops,
                 waf_detected=waf_detected,
@@ -1413,8 +1466,11 @@ async def check_discovery(
     final_url: str,
     raw_html: str,
     declared_sitemaps: list[str],
+    response_headers: httpx.Headers | Mapping[str, str] | None = None,
 ) -> DiscoveryReport:
     feeds = extract_feeds(raw_html, final_url)
+    markdown_alternates = extract_markdown_alternates(raw_html, final_url)
+    vary_accept = _has_vary_accept(response_headers)
     if declared_sitemaps:
         sitemap_url = urljoin(root, declared_sitemaps[0])
         sitemap_source = "robots"
@@ -1435,6 +1491,8 @@ async def check_discovery(
             sitemap_found=False,
             sitemap_valid=False,
             feeds=feeds,
+            markdown_alternates=markdown_alternates,
+            vary_accept=vary_accept,
             passed=False,
             error=str(exc),
         )
@@ -1445,6 +1503,8 @@ async def check_discovery(
             sitemap_found=False,
             sitemap_valid=False,
             feeds=feeds,
+            markdown_alternates=markdown_alternates,
+            vary_accept=vary_accept,
             passed=False,
             error=f"HTTP {exc.response.status_code}",
         )
@@ -1455,6 +1515,8 @@ async def check_discovery(
             sitemap_found=False,
             sitemap_valid=False,
             feeds=feeds,
+            markdown_alternates=markdown_alternates,
+            vary_accept=vary_accept,
             passed=False,
             error=str(exc),
         )
@@ -1470,6 +1532,8 @@ async def check_discovery(
         url_count=url_count,
         latest_lastmod=latest_lastmod,
         feeds=feeds,
+        markdown_alternates=markdown_alternates,
+        vary_accept=vary_accept,
         passed=passed,
         error=parse_error,
     )
@@ -1608,7 +1672,14 @@ async def run_audit(url: str) -> AuditResponse:
                     **robots_kwargs,
                 )
                 robots_text = None
-            discovery_report = await check_discovery(client, root, final_url, raw_html, robots_report.sitemaps)
+            discovery_report = await check_discovery(
+                client,
+                root,
+                final_url,
+                raw_html,
+                robots_report.sitemaps,
+                response_headers=raw_response.headers,
+            )
             return robots_report, discovery_report, robots_text
 
         raw_snapshot = build_dom_snapshot(raw_html)
