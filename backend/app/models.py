@@ -11,12 +11,30 @@ class AgentRule(BaseModel):
     agent: str
     status: Literal["allowed", "blocked", "unknown"]
     category: Literal["search", "training"] = "search"
+    matched_rule: str | None = None
+    matched_group: str | None = None
 
 
 class PageDirective(BaseModel):
     source: Literal["x-robots-tag", "meta"]
     directive: Literal["noindex", "noai", "noimageai", "nosnippet", "none"]
     target: str | None = None
+    hop_url: str | None = None
+
+
+class RedirectHop(BaseModel):
+    url: str
+    status_code: int
+    location: str | None = None
+    x_robots_tag: list[str] = Field(default_factory=list)
+
+
+class WafBarrier(BaseModel):
+    provider: str
+    signal_type: Literal["header", "status_code", "html_interstitial", "meta_refresh"]
+    signal: str
+    status_code: int | None = None
+    detail: str | None = None
 
 
 class RobotsReport(BaseModel):
@@ -29,6 +47,10 @@ class RobotsReport(BaseModel):
     training_passed: bool = True
     page_directives: list[PageDirective] = Field(default_factory=list)
     sitemaps: list[str] = Field(default_factory=list)
+    redirect_count: int = 0
+    redirect_hops: list[RedirectHop] = Field(default_factory=list)
+    waf_detected: bool = False
+    waf_barriers: list[WafBarrier] = Field(default_factory=list)
     error: str | None = None
 
 
