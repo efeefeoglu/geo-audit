@@ -13,6 +13,87 @@ const apiBaseUrl = document
   .content.replace(/\/$/, "");
 
 let displayedResponse = "";
+let copyResetTimeoutId = null;
+
+const DEFAULT_ERROR_MESSAGE =
+  "The audit could not be completed. Please check the URL and try again.";
+
+function clearCopyResetTimeout() {
+  if (copyResetTimeoutId !== null) {
+    window.clearTimeout(copyResetTimeoutId);
+    copyResetTimeoutId = null;
+  }
+}
+
+function scheduleCopyButtonReset() {
+  clearCopyResetTimeout();
+  copyResetTimeoutId = window.setTimeout(() => {
+    copyButton.textContent = "Copy JSON";
+    copyResetTimeoutId = null;
+  }, 1600);
+}
+
+function normalizeAuditUrl(rawValue) {
+  const trimmed = String(rawValue ?? "").trim();
+  if (!trimmed) {
+    throw new Error("Please enter a website URL.");
+  }
+
+  let candidate = trimmed;
+  if (trimmed.startsWith("//")) {
+    candidate = `https:${trimmed}`;
+  } else {
+    const hasExplicitScheme =
+      /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ||
+      /^[a-zA-Z][a-zA-Z0-9+.-]*:(?!\d+(?:$|[/?#]))/.test(trimmed);
+    if (!hasExplicitScheme) {
+      candidate = `https://${trimmed}`;
+    }
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error("Please enter a valid http:// or https:// URL (for example, https://example.com).");
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Only http:// and https:// URLs are supported.");
+  }
+
+  return parsed.href;
+}
+
+function formatApiError(data) {
+  if (!data || typeof data !== "object") return DEFAULT_ERROR_MESSAGE;
+
+  const { detail } = data;
+  if (typeof detail === "string" && detail.trim()) {
+    return detail.trim();
+  }
+
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((item) => {
+        if (typeof item === "string") return item.trim();
+        if (item && typeof item === "object") {
+          if (typeof item.msg === "string") return item.msg.trim();
+          if (typeof item.message === "string") return item.message.trim();
+        }
+        return "";
+      })
+      .filter(Boolean);
+    if (messages.length) return messages.join("; ");
+  }
+
+  if (detail && typeof detail === "object") {
+    if (typeof detail.msg === "string" && detail.msg.trim()) return detail.msg.trim();
+    if (typeof detail.message === "string" && detail.message.trim()) return detail.message.trim();
+  }
+
+  return DEFAULT_ERROR_MESSAGE;
+}
 
 function setLoading(isLoading) {
   submitButton.disabled = isLoading;
@@ -96,15 +177,20 @@ function renderReport(data) {
 }
 
 function showResponse(data, isError = false) {
+  clearCopyResetTimeout();
   displayedResponse = JSON.stringify(data, null, 2);
   responseOutput.textContent = displayedResponse;
   resultPanel.hidden = false;
+  reportContent.classList.remove("is-stale");
+  reportContent.setAttribute("aria-busy", "false");
+  copyButton.textContent = "Copy JSON";
   copyButton.hidden = isError;
+  copyButton.disabled = isError;
   reportContent.hidden = isError;
   resultUrl.textContent = isError ? "" : (data.final_url || data.requested_url);
   statusMessage.className = `status-message ${isError ? "error" : "success"}`;
   statusMessage.textContent = isError
-    ? (data.detail || "The audit could not be completed. Please check the URL and try again.")
+    ? formatApiError(data)
     : "Audit complete — here’s how your site performed.";
   if (!isError) renderReport(data);
   resultPanel.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -114,14 +200,29 @@ form.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!form.reportValidity()) return;
 
+  let normalizedUrl;
+  try {
+    normalizedUrl = normalizeAuditUrl(urlInput.value);
+  } catch (error) {
+    showResponse({ detail: error.message }, true);
+    return;
+  }
+
   setLoading(true);
-  statusMessage.className = "status-message";
+  clearCopyResetTimeout();
+  copyButton.textContent = "Copy JSON";
+  copyButton.disabled = true;
+  resultPanel.hidden = false;
+  reportContent.classList.add("is-stale");
+  reportContent.setAttribute("aria-busy", "true");
+  statusMessage.className = "status-message loading";
+  statusMessage.textContent = `Auditing ${normalizedUrl}...`;
 
   try {
     const response = await fetch(`${apiBaseUrl}/api/audit`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: urlInput.value.trim() }),
+      body: JSON.stringify({ url: normalizedUrl }),
     });
 
     let data;
@@ -143,13 +244,21 @@ form.addEventListener("submit", async (event) => {
 });
 
 copyButton.addEventListener("click", async () => {
-  if (!displayedResponse) return;
+  if (copyButton.disabled || !displayedResponse) return;
 
   try {
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+      throw new Error("Clipboard API unavailable");
+    }
     await navigator.clipboard.writeText(displayedResponse);
     copyButton.textContent = "Copied";
-    window.setTimeout(() => { copyButton.textContent = "Copy JSON"; }, 1600);
+    statusMessage.className = "status-message success";
+    statusMessage.textContent = "Audit JSON copied to clipboard.";
   } catch {
     copyButton.textContent = "Copy failed";
+    statusMessage.className = "status-message error";
+    statusMessage.textContent = "Could not copy audit JSON to clipboard.";
+  } finally {
+    scheduleCopyButtonReset();
   }
 });
