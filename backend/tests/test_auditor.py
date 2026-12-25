@@ -1,17 +1,24 @@
 import asyncio
+from types import SimpleNamespace
+
 import httpx
 from fastapi.testclient import TestClient
 from playwright.async_api import Error as PlaywrightError
 
 from app import auditor
 from app.auditor import (
+    KEY_ENTITIES,
     _body_word_count,
+    check_discovery,
     check_javascript,
+    check_robots,
     extract_provenance,
     extract_schema,
+    parse_sitemap_xml,
     run_audit,
 )
 from app.main import app
+from app.models import AgentRule, LLMsFileReport, RobotsReport
 
 
 def test_body_word_count_ignores_head():
@@ -50,6 +57,164 @@ def test_extract_schema_finds_nested_types_and_invalid_scripts():
     assert report.invalid_script_count == 1
     assert report.key_entities["Organization"] is True
     assert report.key_entities["Article"] is False
+    assert report.passed is False
+    assert report.valid_context_count == 0
+    assert report.has_entity_links is False
+    assert report.rendered_only_types is None
+    checks_by_type = {check.entity_type: check for check in report.entity_checks}
+    assert checks_by_type["Organization"].complete is False
+    assert checks_by_type["Organization"].missing_properties == ["name", "url"]
+    assert checks_by_type["WebSite"].complete is False
+    assert checks_by_type["WebSite"].missing_properties == ["name", "url"]
+    assert any("@context" in issue for issue in report.issues)
+
+
+def test_extract_schema_rejects_empty_object_and_bare_stub():
+    empty_report = extract_schema('<script type="application/ld+json">{}</script>')
+    assert empty_report.script_count == 1
+    assert empty_report.invalid_script_count == 0
+    assert empty_report.valid_context_count == 0
+    assert empty_report.passed is False
+    assert any("@context" in issue for issue in empty_report.issues)
+
+    stub_report = extract_schema('<script type="application/ld+json">{"@type": "Organization"}</script>')
+    assert stub_report.script_count == 1
+    assert stub_report.invalid_script_count == 0
+    assert stub_report.valid_context_count == 0
+    assert stub_report.passed is False
+    assert len(stub_report.entity_checks) == 1
+    assert stub_report.entity_checks[0].entity_type == "Organization"
+    assert stub_report.entity_checks[0].complete is False
+    assert stub_report.entity_checks[0].missing_properties == ["name", "url"]
+    assert any("@context" in issue for issue in stub_report.issues)
+    assert any("name, url" in issue for issue in stub_report.issues)
+
+
+def test_extract_schema_validates_context_forms():
+    valid_contexts = [
+        '"https://schema.org"',
+        '"http://schema.org/"',
+        '["https://schema.org", {"@language": "en"}]',
+        '{"@vocab": "https://schema.org/"}',
+    ]
+    for ctx in valid_contexts:
+        html = (
+            '<script type="application/ld+json">'
+            f'{{"@context": {ctx}, "@type": "Organization", "name": "Acme", "url": "https://acme.example"}}'
+            "</script>"
+        )
+        report = extract_schema(html)
+        assert report.valid_context_count == 1, f"Expected valid context for {ctx}"
+        assert report.passed is True, f"Expected passed=True for {ctx}"
+
+    invalid_contexts = [
+        '"https://example.com"',
+        '"https://schema.org.evil.com"',
+        '{"@vocab": "https://example.com/vocab"}',
+    ]
+    for ctx in invalid_contexts:
+        html = (
+            '<script type="application/ld+json">'
+            f'{{"@context": {ctx}, "@type": "Organization", "name": "Acme", "url": "https://acme.example"}}'
+            "</script>"
+        )
+        report = extract_schema(html)
+        assert report.valid_context_count == 0, f"Expected invalid context for {ctx}"
+        assert report.passed is False, f"Expected passed=False for {ctx}"
+
+
+def test_extract_schema_tracks_all_twelve_key_entities_and_required_properties():
+    expected_entities = {
+        "Organization",
+        "WebSite",
+        "Article",
+        "NewsArticle",
+        "TechArticle",
+        "BlogPosting",
+        "Product",
+        "FAQPage",
+        "HowTo",
+        "Person",
+        "SoftwareApplication",
+        "BreadcrumbList",
+    }
+    assert set(KEY_ENTITIES) == expected_entities
+
+    html = '''
+      <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {"@type": "Article", "headline": "GEO Guide", "author": {"@type": "Person", "name": "Ada"}, "datePublished": "2026-01-01"},
+          {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "What is GEO?"}]},
+          {"@type": "Product", "name": "Widget"}
+        ]
+      }
+      </script>
+    '''
+    report = extract_schema(html)
+    assert set(report.key_entities.keys()) == expected_entities
+    assert report.key_entities["Article"] is True
+    assert report.key_entities["Person"] is True
+    assert report.key_entities["FAQPage"] is True
+    assert report.key_entities["Product"] is True
+    assert report.key_entities["HowTo"] is False
+    assert report.passed is True
+
+    checks = {check.entity_type: check for check in report.entity_checks}
+    assert checks["Article"].complete is True
+    assert checks["Article"].missing_properties == []
+    assert checks["Person"].complete is True
+    assert checks["FAQPage"].complete is True
+    assert checks["Product"].complete is False
+    assert checks["Product"].missing_properties == ["offers"]
+
+
+def test_extract_schema_detects_entity_links():
+    without_links = extract_schema(
+        '<script type="application/ld+json">'
+        '{"@context": "https://schema.org", "@type": "Organization", "name": "Acme", "url": "https://acme.example", "sameAs": []}'
+        "</script>"
+    )
+    assert without_links.passed is True
+    assert without_links.has_entity_links is False
+
+    for field, value in [
+        ("@id", '"https://acme.example/#org"'),
+        ("sameAs", '["https://en.wikipedia.org/wiki/Acme"]'),
+        ("publisher", '{"@type": "Organization", "name": "Acme", "url": "https://acme.example"}'),
+        ("author", '{"@type": "Person", "name": "Ada"}'),
+    ]:
+        with_links = extract_schema(
+            '<script type="application/ld+json">'
+            f'{{"@context": "https://schema.org", "@type": "Organization", "name": "Acme", "url": "https://acme.example", "{field}": {value}}}'
+            "</script>"
+        )
+        assert with_links.has_entity_links is True, f"Expected has_entity_links=True for {field}"
+
+
+def test_extract_schema_diffs_rendered_only_types():
+    raw_html = "<html><body><h1>SPA</h1></body></html>"
+    rendered_html = '''
+      <html><body>
+        <script type="application/ld+json">
+          {"@context": "https://schema.org", "@type": "Product", "name": "Widget", "offers": {"@type": "Offer", "price": "10"}}
+        </script>
+      </body></html>
+    '''
+    report = extract_schema(raw_html, rendered_html=rendered_html)
+    assert report.passed is False
+    assert report.types == []
+    assert report.rendered_only_types == ["Offer", "Product"]
+    assert any("Rendered-only" in issue for issue in report.issues)
+
+    same_report = extract_schema(rendered_html, rendered_html=rendered_html)
+    assert same_report.passed is True
+    assert same_report.rendered_only_types == []
+
+    unavailable_report = extract_schema(rendered_html, rendered_html=None)
+    assert unavailable_report.passed is True
+    assert unavailable_report.rendered_only_types is None
 
 
 def test_javascript_check_reports_unavailable_browser(monkeypatch):
@@ -58,8 +223,9 @@ def test_javascript_check_reports_unavailable_browser(monkeypatch):
 
     monkeypatch.setattr(auditor, "render_html", unavailable_browser)
 
-    report = asyncio.run(check_javascript("https://example.com", "<body>Raw content</body>"))
+    report, rendered_html = asyncio.run(check_javascript("https://example.com", "<body>Raw content</body>"))
 
+    assert rendered_html is None
     assert report.rendering_available is False
     assert report.error == (
         "Browser rendering is unavailable in this deployment; "
@@ -77,8 +243,9 @@ def test_javascript_check_compares_rendered_content(monkeypatch):
 
     monkeypatch.setattr(auditor, "render_html", rendered_page)
 
-    report = asyncio.run(check_javascript("https://example.com", "<body>one</body>"))
+    report, rendered_html = asyncio.run(check_javascript("https://example.com", "<body>one</body>"))
 
+    assert rendered_html == "<body>one two three four five six</body>"
     assert report.rendering_available is True
     assert report.error is None
     assert report.raw_to_rendered_ratio == 0.167
@@ -377,13 +544,19 @@ def test_run_audit_and_api_endpoint_serialize_provenance_without_extra_requests(
     assert report.provenance.same_as == ["https://en.wikipedia.org/wiki/Example"]
     assert report.provenance.entity_ids == ["https://example.com/article#main"]
     assert report.schema_org.key_entities["Person"] is True
-    assert len(requested_urls) == 4
+    assert set(requested_urls) == {
+        "https://example.com/article",
+        "https://example.com/robots.txt",
+        "https://example.com/sitemap.xml",
+        "https://example.com/llms.txt",
+        "https://example.com/llms-full.txt",
+    }
 
     client = TestClient(app)
     response = client.post("/api/audit", json={"url": "https://example.com/article"})
     assert response.status_code == 200
     payload = response.json()
-    for key in ("requested_url", "final_url", "robots", "llms", "javascript", "schema", "provenance"):
+    for key in ("requested_url", "final_url", "robots", "llms", "javascript", "schema", "provenance", "discovery"):
         assert key in payload
     assert payload["provenance"]["passed"] is True
     assert payload["provenance"]["canonical_url"] == "https://example.com/article"
