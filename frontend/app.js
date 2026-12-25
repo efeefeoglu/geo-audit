@@ -1,6 +1,7 @@
 const form = document.querySelector("#audit-form");
 const urlInput = document.querySelector("#website-url");
 const submitButton = document.querySelector("#submit-button");
+const submitLabel = submitButton.querySelector(".button-label");
 const resultPanel = document.querySelector("#result-panel");
 const responseOutput = document.querySelector("#response-output");
 const statusMessage = document.querySelector("#status-message");
@@ -18,6 +19,8 @@ function setLoading(isLoading) {
   submitButton.disabled = isLoading;
   submitButton.classList.toggle("loading", isLoading);
   submitButton.setAttribute("aria-busy", String(isLoading));
+  submitLabel.classList.toggle("sr-only", isLoading);
+  submitLabel.textContent = isLoading ? "Auditing…" : "Run audit";
 }
 
 function escapeHtml(value) {
@@ -55,7 +58,8 @@ function renderReport(data) {
   document.querySelector("#score-value").textContent = score;
   const scoreRing = document.querySelector("#score-ring");
   scoreRing.style.setProperty("--score", `${score}%`);
-  scoreRing.setAttribute("aria-label", `${score} out of 100`);
+  scoreRing.setAttribute("aria-valuenow", String(score));
+  scoreRing.setAttribute("aria-valuetext", `${score} out of 100`);
   document.querySelector("#passed-count").textContent = passed;
   document.querySelector("#attention-count").textContent = attention;
 
