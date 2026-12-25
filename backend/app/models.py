@@ -181,22 +181,47 @@ class ContentStructureReport(BaseModel):
     cite_count: int = 0
 
 
+class HreflangLink(BaseModel):
+    hreflang: str
+    url: str
+    valid_tag: bool = True
+
+
 class ProvenanceReport(BaseModel):
     passed: bool
     canonical_url: str | None = None
+    canonical_status: Literal[
+        "match",
+        "normalized_match",
+        "same_origin_mismatch",
+        "cross_origin_mismatch",
+        "missing",
+    ] | None = None
+    canonical_matches_final_url: bool | None = None
+    html_lang: str | None = None
+    content_language: str | None = None
+    og_locale: str | None = None
+    hreflang_links: list[HreflangLink] = Field(default_factory=list)
     authors: list[str] = Field(default_factory=list)
+    grounded_authors: list[str] = Field(default_factory=list)
     publishers: list[str] = Field(default_factory=list)
     published_date: str | None = None
     modified_date: str | None = None
     last_modified: str | None = None
+    dates_valid: bool = True
     same_as: list[str] = Field(default_factory=list)
     entity_ids: list[str] = Field(default_factory=list)
+    issues: list[str] = Field(default_factory=list)
 
 
 class FeedLink(BaseModel):
     url: str
     type: str
     title: str | None = None
+    reachable: bool | None = None
+    status_code: int | None = None
+    content_type: str | None = None
+    error: str | None = None
 
 
 class MarkdownAlternateLink(BaseModel):
@@ -213,10 +238,14 @@ class DiscoveryReport(BaseModel):
     sitemap_type: Literal["urlset", "sitemapindex"] | None = None
     url_count: int = 0
     latest_lastmod: str | None = None
+    sitemaps_checked: int = 0
+    final_url_in_sitemap: bool | None = None
     feeds: list[FeedLink] = Field(default_factory=list)
+    reachable_feed_count: int = 0
     markdown_alternates: list[MarkdownAlternateLink] = Field(default_factory=list)
     vary_accept: bool = False
     passed: bool
+    issues: list[str] = Field(default_factory=list)
     error: str | None = None
 
 
