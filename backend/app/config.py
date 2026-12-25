@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     max_deep_verification_urls: int = 3
     min_markdown_word_ratio: float = 0.35
     min_markdown_heading_overlap: float = 0.5
+    max_sitemaps_to_check: int = 5
+    max_sitemap_index_children: int = 5
+    max_feeds_to_check: int = 5
 
     model_config = SettingsConfigDict(env_prefix="GEO_AUDIT_", env_file=".env")
 

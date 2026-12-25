@@ -639,7 +639,7 @@ def test_run_audit_discovery_scenarios(monkeypatch):
         result = asyncio.run(run_audit("https://example.com/"))
         return result, requested
 
-    # 1. Valid declared urlset + RSS feed (at most one sitemap fetch even with two directives)
+    # 1. Valid declared urlset + RSS feed (inspects multiple declared sitemaps and probes feed)
     html_with_feed = (
         '<html><head><link rel="alternate" type="application/rss+xml" title="Blog" href="/feed.xml"></head>'
         "<body>hello world from raw page</body></html>"
@@ -658,6 +658,7 @@ def test_run_audit_discovery_scenarios(monkeypatch):
                 "User-agent: *\nAllow: /\nSitemap: https://example.com/custom.xml\nSitemap: https://example.com/second.xml\n",
             ),
             "https://example.com/custom.xml": (200, urlset_xml),
+            "https://example.com/feed.xml": (200, "<rss></rss>"),
         }
     )
     assert report.robots.sitemaps == ["https://example.com/custom.xml", "https://example.com/second.xml"]
@@ -668,13 +669,18 @@ def test_run_audit_discovery_scenarios(monkeypatch):
     assert report.discovery.sitemap_type == "urlset"
     assert report.discovery.url_count == 1
     assert report.discovery.latest_lastmod == "2026-05-01"
+    assert report.discovery.sitemaps_checked == 2
+    assert report.discovery.final_url_in_sitemap is True
     assert report.discovery.passed is True
     assert len(report.discovery.feeds) == 1
     assert report.discovery.feeds[0].url == "https://example.com/feed.xml"
-    assert "https://example.com/second.xml" not in requested
-    assert "https://example.com/feed.xml" not in requested
+    assert report.discovery.feeds[0].reachable is True
+    assert report.discovery.feeds[0].status_code == 200
+    assert report.discovery.reachable_feed_count == 1
+    assert "https://example.com/second.xml" in requested
+    assert "https://example.com/feed.xml" in requested
 
-    # 2. Fallback to /sitemap.xml returning valid sitemapindex
+    # 2. Fallback to /sitemap.xml returning valid sitemapindex (follows bounded child sitemaps)
     sitemapindex_xml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
@@ -693,7 +699,7 @@ def test_run_audit_discovery_scenarios(monkeypatch):
     assert report.discovery.url_count == 1
     assert report.discovery.latest_lastmod == "2026-06-10"
     assert report.discovery.passed is True
-    assert "https://example.com/part1.xml" not in requested
+    assert "https://example.com/part1.xml" in requested
 
     # 3. Missing /sitemap.xml
     report, _ = run_with_responses(
@@ -2606,6 +2612,10 @@ def test_api_audit_populates_passive_signals_on_robots_and_discovery_without_ext
             "url": "https://example.com/feed.xml",
             "type": "application/rss+xml",
             "title": "Updates",
+            "reachable": False,
+            "status_code": 404,
+            "content_type": "text/plain",
+            "error": "HTTP 404",
         }
     ]
     assert discovery["markdown_alternates"] == [
@@ -2616,15 +2626,414 @@ def test_api_audit_populates_passive_signals_on_robots_and_discovery_without_ext
         }
     ]
 
-    # Exact same outbound requests as baseline run_audit (zero extra HTTP requests for passive parsing)
+    # Exact outbound requests including bounded feed reachability probe
     requested_urls = [url for url, _ in requests_made]
-    assert len(requests_made) == 7
+    assert len(requests_made) == 8
     assert requested_urls.count("https://example.com/robots.txt") == 1
     assert requested_urls.count("https://example.com/sitemap.xml") == 1
     assert requested_urls.count("https://example.com/llms.txt") == 1
     assert requested_urls.count("https://example.com/llms-full.txt") == 1
     assert requested_urls.count("https://example.com/.well-known/tdmrep.json") == 1
+    assert requested_urls.count("https://example.com/feed.xml") == 1
     assert requested_urls.count("https://example.com/docs/page") == 2
+
+
+def test_provenance_canonical_alignment_classification():
+    base_body = '<meta name="author" content="Ada Lovelace" /><time datetime="2025-05-01">May 1</time>'
+
+    exact = extract_provenance(
+        f'<html lang="en"><head><link rel="canonical" href="https://example.com/articles/geo" />{base_body}</head></html>',
+        base_url="https://example.com/articles/geo",
+    )
+    assert exact.canonical_status == "match"
+    assert exact.canonical_matches_final_url is True
+    assert exact.passed is True
+    assert exact.issues == []
+
+    normalized = extract_provenance(
+        f'<html lang="en"><head><link rel="canonical" href="HTTPS://EXAMPLE.COM:443/articles/geo/" />{base_body}</head></html>',
+        base_url="https://example.com/articles/geo?utm_source=newsletter&fbclid=abc&gclid=xyz#top",
+    )
+    assert normalized.canonical_status == "normalized_match"
+    assert normalized.canonical_matches_final_url is True
+    assert normalized.passed is True
+    assert normalized.issues == []
+
+    same_origin = extract_provenance(
+        f'<html lang="en"><head><link rel="canonical" href="https://example.com/articles/original" />{base_body}</head></html>',
+        base_url="https://example.com/articles/copy",
+    )
+    assert same_origin.canonical_status == "same_origin_mismatch"
+    assert same_origin.canonical_matches_final_url is False
+    assert same_origin.passed is True
+    assert any("same origin" in issue for issue in same_origin.issues)
+
+    cross_origin = extract_provenance(
+        f'<html lang="en"><head><link rel="canonical" href="https://other.example/articles/geo" />{base_body}</head></html>',
+        base_url="https://example.com/articles/geo",
+    )
+    assert cross_origin.canonical_status == "cross_origin_mismatch"
+    assert cross_origin.canonical_matches_final_url is False
+    assert cross_origin.passed is False
+    assert any("different origin" in issue for issue in cross_origin.issues)
+
+    missing = extract_provenance(
+        f'<html lang="en"><head>{base_body}</head></html>',
+        base_url="https://example.com/articles/geo",
+    )
+    assert missing.canonical_status == "missing"
+    assert missing.canonical_matches_final_url is False
+    assert missing.passed is False
+    assert any("Missing canonical" in issue for issue in missing.issues)
+
+
+def test_provenance_locale_and_hreflang_validation():
+    html = """
+    <html lang="en-US">
+      <head>
+        <link rel="canonical" href="https://example.com/en/guide" />
+        <meta property="og:locale" content="en_US" />
+        <link rel="alternate" hreflang="es" href="https://example.com/es/guide" />
+        <link rel="alternate" hreflang="not_a_tag!!" href="https://example.com/bad/guide" />
+        <meta name="author" content="Ada Lovelace" />
+        <time datetime="2025-05-01">May 1</time>
+      </head>
+    </html>
+    """
+    report = extract_provenance(
+        html,
+        base_url="https://example.com/en/guide",
+        headers={"Content-Language": "fr-FR"},
+    )
+    assert report.html_lang == "en-US"
+    assert report.content_language == "fr-FR"
+    assert report.og_locale == "en_US"
+    assert len(report.hreflang_links) == 2
+    assert report.hreflang_links[0].hreflang == "es"
+    assert report.hreflang_links[0].valid_tag is True
+    assert report.hreflang_links[1].hreflang == "not_a_tag!!"
+    assert report.hreflang_links[1].valid_tag is False
+    assert any("Language mismatch" in issue for issue in report.issues)
+    assert any("Invalid BCP-47 hreflang tag" in issue for issue in report.issues)
+    assert any("self-referencing" in issue for issue in report.issues)
+
+    valid_html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/en/guide" />
+        <meta property="og:locale" content="en_US" />
+        <link rel="alternate" hreflang="en" href="https://example.com/en/guide" />
+        <link rel="alternate" hreflang="x-default" href="https://example.com/" />
+        <meta name="author" content="Ada Lovelace" />
+        <time datetime="2025-05-01">May 1</time>
+      </head>
+    </html>
+    """
+    valid_report = extract_provenance(
+        valid_html,
+        base_url="https://example.com/en/guide",
+        headers={"Content-Language": "en-GB"},
+    )
+    assert valid_report.issues == []
+    assert all(link.valid_tag for link in valid_report.hreflang_links)
+
+    missing_lang = extract_provenance(
+        '<html><head><link rel="canonical" href="https://example.com/" /><meta name="author" content="Ada" /><time datetime="2025-05-01"></time></head></html>',
+        base_url="https://example.com/",
+    )
+    assert missing_lang.html_lang is None
+    assert any("Missing <html lang>" in issue for issue in missing_lang.issues)
+
+
+def test_provenance_date_ordering_and_future_date_validation():
+    from datetime import datetime, timedelta, timezone
+
+    inverted_html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/post" />
+        <meta name="author" content="Ada Lovelace" />
+        <meta property="article:published_time" content="2025-06-10T12:00:00Z" />
+        <meta property="article:modified_time" content="2025-06-09T12:00:00Z" />
+      </head>
+    </html>
+    """
+    inverted = extract_provenance(inverted_html, base_url="https://example.com/post")
+    assert inverted.dates_valid is False
+    assert inverted.passed is False
+    assert any("precedes published_date" in issue for issue in inverted.issues)
+
+    future_ts = (datetime.now(timezone.utc) + timedelta(hours=48)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    future_html = f"""
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/post" />
+        <meta name="author" content="Ada Lovelace" />
+        <meta property="article:published_time" content="{future_ts}" />
+      </head>
+    </html>
+    """
+    future = extract_provenance(future_html, base_url="https://example.com/post")
+    assert future.dates_valid is False
+    assert future.passed is False
+    assert any("more than 24 hours in the future" in issue for issue in future.issues)
+
+    near_future_ts = (datetime.now(timezone.utc) + timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    near_future_html = f"""
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/post" />
+        <meta name="author" content="Ada Lovelace" />
+        <meta property="article:published_time" content="{near_future_ts}" />
+      </head>
+    </html>
+    """
+    near_future = extract_provenance(near_future_html, base_url="https://example.com/post")
+    assert near_future.dates_valid is True
+    assert near_future.passed is True
+
+
+def test_provenance_author_grounding_and_generic_placeholder_warnings():
+    html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/post" />
+        <meta name="author" content="Admin" />
+        <time datetime="2025-05-01">May 1</time>
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "Article",
+            "author": [
+              {"@type": "Person", "name": "Jane Doe", "url": "https://example.com/authors/jane"},
+              {"@type": "Person", "name": "Staff"},
+              {"@type": "Person", "name": "Alan Turing", "sameAs": "https://en.wikipedia.org/wiki/Alan_Turing"}
+            ],
+            "datePublished": "2025-05-01"
+          }
+        </script>
+      </head>
+      <body>
+        <a rel="author" href="/team/grace">Grace Hopper</a>
+        <a rel="author" href="javascript:alert(1)">Ungrounded Link</a>
+      </body>
+    </html>
+    """
+    report = extract_provenance(html, base_url="https://example.com/post")
+    assert report.passed is True
+    assert report.grounded_authors == ["Jane Doe", "Alan Turing", "Grace Hopper"]
+    assert "Staff" not in report.grounded_authors
+    assert "Admin" not in report.grounded_authors
+    assert "Ungrounded Link" not in report.grounded_authors
+    assert any("Generic placeholder author" in issue and "Admin" in issue for issue in report.issues)
+    assert any("Generic placeholder author" in issue and "Staff" in issue for issue in report.issues)
+
+
+def test_check_discovery_multi_sitemap_and_caps(monkeypatch):
+    from app.config import Settings
+
+    async def allow_all(url: str) -> None:
+        return None
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_all)
+
+    s1 = '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://example.com/other</loc></url></urlset>'
+    s2 = '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://example.com/blog/post/</loc></url></urlset>'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://example.com/s1.xml":
+            return httpx.Response(200, text=s1)
+        if url == "https://example.com/s2.xml":
+            return httpx.Response(200, text=s2)
+        return httpx.Response(200, text=s1)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            found_in_second = await check_discovery(
+                client,
+                "https://example.com/",
+                "https://example.com/blog/post?utm_source=x",
+                "<html><head></head><body></body></html>",
+                ["https://example.com/s1.xml", "https://example.com/s2.xml"],
+            )
+            not_found = await check_discovery(
+                client,
+                "https://example.com/",
+                "https://example.com/missing-page",
+                "<html><head></head><body></body></html>",
+                ["https://example.com/s1.xml", "https://example.com/s2.xml"],
+            )
+            capped = await check_discovery(
+                client,
+                "https://example.com/",
+                "https://example.com/blog/post",
+                "<html><head></head><body></body></html>",
+                ["https://example.com/s1.xml", "https://example.com/s3.xml", "https://example.com/s2.xml"],
+                config=Settings(max_sitemaps_to_check=2),
+            )
+            return found_in_second, not_found, capped
+
+    found_in_second, not_found, capped = asyncio.run(_run())
+    assert found_in_second.sitemaps_checked == 2
+    assert found_in_second.final_url_in_sitemap is True
+    assert found_in_second.url_count == 2
+
+    assert not_found.sitemaps_checked == 2
+    assert not_found.final_url_in_sitemap is False
+    assert any("was not found" in issue for issue in not_found.issues)
+
+    assert capped.sitemaps_checked == 2
+    assert capped.final_url_in_sitemap is None
+
+
+def test_check_discovery_sitemapindex_prioritization_caps_and_ssrf(monkeypatch):
+    from app.config import Settings
+
+    fetched: list[str] = []
+
+    async def fake_validate(url: str) -> None:
+        if "127.0.0.1" in url:
+            raise ValueError("Private, loopback, or reserved network addresses are not allowed")
+
+    monkeypatch.setattr(auditor, "validate_public_url", fake_validate)
+
+    index_xml = """
+    <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <sitemap><loc>https://other.example/sitemap-1.xml</loc></sitemap>
+      <sitemap><loc>https://example.com/products-sitemap.xml</loc></sitemap>
+      <sitemap><loc>http://127.0.0.1/private-sitemap.xml</loc></sitemap>
+      <sitemap><loc>https://example.com/blog/sitemap.xml</loc></sitemap>
+    </sitemapindex>
+    """
+    blog_xml = '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://example.com/blog/geo</loc></url></urlset>'
+    products_xml = '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://example.com/products/1</loc></url></urlset>'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        fetched.append(url)
+        if url == "https://example.com/sitemap.xml":
+            return httpx.Response(200, text=index_xml)
+        if url == "https://example.com/blog/sitemap.xml":
+            return httpx.Response(200, text=blog_xml)
+        if url == "https://example.com/products-sitemap.xml":
+            return httpx.Response(200, text=products_xml)
+        return httpx.Response(404)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            prioritized = await check_discovery(
+                client,
+                "https://example.com/",
+                "https://example.com/blog/geo",
+                "<html><head></head><body></body></html>",
+                [],
+                config=Settings(max_sitemap_index_children=1),
+            )
+            fetched.clear()
+            capped_miss = await check_discovery(
+                client,
+                "https://example.com/",
+                "https://example.com/unlisted",
+                "<html><head></head><body></body></html>",
+                [],
+                config=Settings(max_sitemap_index_children=2),
+            )
+            return prioritized, capped_miss
+
+    prioritized, capped_miss = asyncio.run(_run())
+    assert prioritized.final_url_in_sitemap is True
+    assert prioritized.sitemaps_checked == 2
+
+    assert capped_miss.final_url_in_sitemap is None
+    assert "http://127.0.0.1/private-sitemap.xml" not in fetched
+
+
+def test_check_discovery_feed_reachability_fallback_ssrf_and_cap(monkeypatch):
+    from app.config import Settings
+
+    methods_seen: list[tuple[str, str]] = []
+
+    async def fake_validate(url: str) -> None:
+        if "127.0.0.1" in url:
+            raise ValueError("Private, loopback, or reserved network addresses are not allowed")
+
+    monkeypatch.setattr(auditor, "validate_public_url", fake_validate)
+
+    html = """
+    <html>
+      <head>
+        <link rel="alternate" type="application/rss+xml" title="OK" href="/feed-ok.xml" />
+        <link rel="alternate" type="application/atom+xml" title="Fallback405" href="/feed-405.xml" />
+        <link rel="alternate" type="application/feed+json" title="Broken" href="/feed-404.json" />
+        <link rel="alternate" type="application/rss+xml" title="SSRFRedirect" href="/feed-redirect.xml" />
+        <link rel="alternate" type="application/rss+xml" title="Uncapped" href="/feed-extra.xml" />
+      </head>
+      <body></body>
+    </html>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        methods_seen.append((request.method, url))
+        if url == "https://example.com/sitemap.xml":
+            return httpx.Response(
+                200,
+                text='<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://example.com/</loc></url></urlset>',
+            )
+        if url == "https://example.com/feed-ok.xml":
+            return httpx.Response(200, headers={"Content-Type": "application/rss+xml; charset=utf-8"})
+        if url == "https://example.com/feed-405.xml":
+            if request.method == "HEAD":
+                return httpx.Response(405)
+            return httpx.Response(200, text="<feed/>", headers={"Content-Type": "application/atom+xml"})
+        if url == "https://example.com/feed-404.json":
+            return httpx.Response(404, text="Not Found")
+        if url == "https://example.com/feed-redirect.xml":
+            return httpx.Response(302, headers={"location": "http://127.0.0.1/secret.xml"})
+        return httpx.Response(200, text="<rss/>")
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await check_discovery(
+                client,
+                "https://example.com/",
+                "https://example.com/",
+                html,
+                [],
+                config=Settings(max_feeds_to_check=4),
+            )
+
+    report = asyncio.run(_run())
+    assert len(report.feeds) == 5
+    by_title = {feed.title: feed for feed in report.feeds}
+
+    assert by_title["OK"].reachable is True
+    assert by_title["OK"].status_code == 200
+    assert by_title["OK"].content_type == "application/rss+xml"
+    assert by_title["OK"].error is None
+
+    assert by_title["Fallback405"].reachable is True
+    assert by_title["Fallback405"].status_code == 200
+    assert by_title["Fallback405"].content_type == "application/atom+xml"
+    assert ("HEAD", "https://example.com/feed-405.xml") in methods_seen
+    assert ("GET", "https://example.com/feed-405.xml") in methods_seen
+
+    assert by_title["Broken"].reachable is False
+    assert by_title["Broken"].status_code == 404
+    assert by_title["Broken"].error == "HTTP 404"
+
+    assert by_title["SSRFRedirect"].reachable is False
+    assert "Private, loopback" in (by_title["SSRFRedirect"].error or "")
+    assert all("127.0.0.1" not in u for _, u in methods_seen)
+
+    assert by_title["Uncapped"].reachable is None
+    assert all("feed-extra.xml" not in u for _, u in methods_seen)
+
+    assert report.reachable_feed_count == 2
+    assert any("feed-404.json" in issue for issue in report.issues)
+    assert any("feed-redirect.xml" in issue for issue in report.issues)
+
 
 
 
