@@ -57,23 +57,21 @@ class SchemaReport(BaseModel):
     invalid_script_count: int
 
 
-class FeedLink(BaseModel):
-    url: str
-    type: str
-    title: str | None = None
-
-
-class DiscoveryReport(BaseModel):
-    sitemap_url: str
-    sitemap_source: Literal["robots", "default"]
-    sitemap_found: bool
-    sitemap_valid: bool
-    sitemap_type: Literal["urlset", "sitemapindex"] | None = None
-    url_count: int = 0
-    latest_lastmod: str | None = None
-    feeds: list[FeedLink] = Field(default_factory=list)
+class ContentStructureReport(BaseModel):
+    landmarks: dict[str, int]
+    has_primary_landmark: bool
+    heading_counts: dict[str, int]
+    h1_count: int
+    skipped_heading_levels: list[str]
+    heading_hierarchy_valid: bool
+    list_count: int
+    data_table_count: int
+    faq_count: int
+    total_word_count: int
+    main_content_word_count: int
+    content_density: float
     passed: bool
-    error: str | None = None
+    issues: list[str]
 
 
 class ProvenanceReport(BaseModel):
@@ -95,6 +93,7 @@ class AuditResponse(BaseModel):
     llms: LLMsReport
     javascript: JavaScriptReport
     schema_org: SchemaReport = Field(alias="schema")
+    content_structure: ContentStructureReport
     provenance: ProvenanceReport
     discovery: DiscoveryReport
 
