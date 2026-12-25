@@ -59,6 +59,9 @@ class JavaScriptReport(BaseModel):
     js_reliant: bool | None
     rendering_available: bool = True
     error: str | None = None
+    raw_primary_word_count: int | None = None
+    rendered_primary_word_count: int | None = None
+    primary_raw_to_rendered_ratio: float | None = None
 
 
 class EntityCheck(BaseModel):
@@ -96,6 +99,17 @@ class ContentStructureReport(BaseModel):
     content_density: float
     passed: bool
     issues: list[str]
+    paragraph_count: int = 0
+    max_paragraph_word_count: int = 0
+    oversized_paragraph_count: int = 0
+    words_per_heading: float | None = None
+    has_title: bool = False
+    has_meta_description: bool = False
+    image_count: int = 0
+    images_with_alt_count: int = 0
+    image_alt_coverage: float | None = None
+    blockquote_count: int = 0
+    cite_count: int = 0
 
 
 class ProvenanceReport(BaseModel):
