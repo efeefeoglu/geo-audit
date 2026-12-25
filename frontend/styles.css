@@ -203,6 +203,11 @@ h2 { margin: 0; font-size: 1.25rem; }
 .badge.fail { color: #973a35; background: #fbe5e2; }
 .check-summary { margin: 15px 0 0; color: #34443a; font-weight: 700; }
 .check-detail { margin: 6px 0 0; color: #718078; font-size: 0.86rem; line-height: 1.5; }
+.check-notes { display: flex; flex-direction: column; gap: 6px; margin: 12px 0 0; padding: 0; list-style: none; }
+.check-note { padding: 7px 10px; border-radius: 8px; font-size: 0.8rem; line-height: 1.4; }
+.check-note.ok { color: #23603a; background: #edf7ec; }
+.check-note.warn { color: #8a5b12; background: #fff6df; }
+.check-note.info { color: #526158; background: #f3f6f1; }
 .agent-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 14px 0 0; padding: 0; list-style: none; }
 .agent-list li { padding: 4px 8px; border-radius: 6px; color: #59665e; background: #f1f4ef; font-size: 0.72rem; }
 

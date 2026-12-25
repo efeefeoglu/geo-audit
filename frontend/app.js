@@ -26,7 +26,12 @@ function escapeHtml(value) {
   return element.innerHTML;
 }
 
-function renderCard({ icon, title, state, label, summary, detail, items = [] }) {
+function renderCard({ icon, title, state, label, summary, detail, notes = [], items = [] }) {
+  const noteList = notes.length
+    ? `<ul class="check-notes">${notes
+        .map((note) => `<li class="check-note ${escapeHtml(note.tone || "info")}">${escapeHtml(note.text)}</li>`)
+        .join("")}</ul>`
+    : "";
   const itemList = items.length
     ? `<ul class="agent-list">${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`
     : "";
@@ -36,8 +41,78 @@ function renderCard({ icon, title, state, label, summary, detail, items = [] }) 
       <span class="badge ${state}">${escapeHtml(label)}</span>
     </div>
     <p class="check-summary">${escapeHtml(summary)}</p>
-    <p class="check-detail">${escapeHtml(detail)}</p>${itemList}
+    <p class="check-detail">${escapeHtml(detail)}</p>${noteList}${itemList}
   </article>`;
+}
+
+function buildSchemaCard(schema) {
+  const schemaPass =
+    typeof schema.passed === "boolean"
+      ? schema.passed
+      : schema.script_count > 0 && schema.invalid_script_count === 0;
+  const entityChecks = Array.isArray(schema.entity_checks) ? schema.entity_checks : [];
+  const incompleteChecks = entityChecks.filter((check) => !check.complete && check.missing_properties?.length);
+  const renderedOnlyTypes = Array.isArray(schema.rendered_only_types) ? schema.rendered_only_types : [];
+  const issues = Array.isArray(schema.issues) ? schema.issues : [];
+  const detectedTypes = schema.types.length ? schema.types : ["No schema types found"];
+
+  let summary;
+  if (schemaPass) {
+    summary = `${schema.script_count} valid schema block${schema.script_count === 1 ? "" : "s"} found`;
+  } else if (schema.script_count === 0 && renderedOnlyTypes.length > 0) {
+    summary = "Structured data only appears after JavaScript rendering";
+  } else {
+    summary = "Add or fix Schema.org markup";
+  }
+
+  let detail;
+  if (schemaPass) {
+    detail = "Structured data declares a valid Schema.org context and required entity properties.";
+  } else if (schema.invalid_script_count) {
+    detail = `${schema.invalid_script_count} invalid JSON-LD block(s) need attention.`;
+  } else if (issues.length) {
+    detail = issues[0];
+  } else {
+    detail = "No JSON-LD structured data was detected.";
+  }
+
+  const notes = [];
+  if (schema.script_count > 0) {
+    notes.push({
+      tone: schema.has_entity_links ? "ok" : "warn",
+      text: schema.has_entity_links
+        ? "Entity links found (@id, sameAs, publisher, or author)."
+        : "No entity provenance links (@id, sameAs, publisher, or author) detected.",
+    });
+  }
+  for (const check of incompleteChecks) {
+    notes.push({
+      tone: "warn",
+      text: `${check.entity_type} missing required properties: ${check.missing_properties.join(", ")}.`,
+    });
+  }
+  if (renderedOnlyTypes.length > 0) {
+    notes.push({
+      tone: "warn",
+      text: `Rendered-only markup warning: ${renderedOnlyTypes.join(", ")} appeared only after JavaScript execution.`,
+    });
+  } else if (schema.rendered_only_types === null) {
+    notes.push({
+      tone: "info",
+      text: "Rendered-DOM JSON-LD comparison was unavailable.",
+    });
+  }
+
+  return {
+    icon: "◇",
+    title: "Structured data",
+    state: schemaPass ? "pass" : "warn",
+    label: schemaPass ? "Passed" : "Improve",
+    summary,
+    detail,
+    notes,
+    items: detectedTypes,
+  };
 }
 
 function renderReport(data) {
@@ -45,7 +120,10 @@ function renderReport(data) {
   const llmsPass = data.llms.passed;
   const jsKnown = data.javascript.rendering_available !== false && data.javascript.js_reliant !== null;
   const jsPass = jsKnown && !data.javascript.js_reliant;
-  const schemaPass = data.schema.script_count > 0 && data.schema.invalid_script_count === 0;
+  const schemaPass =
+    typeof data.schema.passed === "boolean"
+      ? data.schema.passed
+      : data.schema.script_count > 0 && data.schema.invalid_script_count === 0;
   const results = [robotsPass, llmsPass, jsKnown ? jsPass : null, schemaPass];
   const evaluated = results.filter((value) => value !== null);
   const passed = evaluated.filter(Boolean).length;
@@ -67,7 +145,6 @@ function renderReport(data) {
   document.querySelector("#score-description").textContent = scoreDescription;
 
   const allowedAgents = data.robots.agents.filter((agent) => agent.status === "allowed").map((agent) => agent.agent);
-  const detectedTypes = data.schema.types.length ? data.schema.types : ["No schema types found"];
   const cards = [
     {
       icon: "◎", title: "AI crawler access", state: robotsPass ? "pass" : "fail", label: robotsPass ? "Passed" : "Blocked",
@@ -85,12 +162,7 @@ function renderReport(data) {
       summary: !jsKnown ? "Rendering was unavailable" : jsPass ? "Key content is available without JavaScript" : "Important content may require JavaScript",
       detail: !jsKnown ? "This check could not run in the current environment." : `${data.javascript.raw_word_count} words in source HTML · ${data.javascript.rendered_word_count} after rendering.`,
     },
-    {
-      icon: "◇", title: "Structured data", state: schemaPass ? "pass" : "warn", label: schemaPass ? "Passed" : "Improve",
-      summary: schemaPass ? `${data.schema.script_count} valid schema block${data.schema.script_count === 1 ? "" : "s"} found` : "Add or fix Schema.org markup",
-      detail: schemaPass ? "Structured data helps machines identify the entities on your page." : data.schema.invalid_script_count ? `${data.schema.invalid_script_count} invalid JSON-LD block(s) need attention.` : "No JSON-LD structured data was detected.",
-      items: detectedTypes,
-    },
+    buildSchemaCard(data.schema),
   ];
   checkGrid.innerHTML = cards.map(renderCard).join("");
 }
