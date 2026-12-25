@@ -849,3 +849,121 @@ test("single malformed null sub-report degrades only that card instead of failin
     console.error = origConsoleError;
   }
 });
+
+test("buildJavaScriptCard displays primary-content metrics and heading parity", () => {
+  const card = buildJavaScriptCard(
+    {
+      raw_word_count: 150,
+      rendered_word_count: 180,
+      raw_to_rendered_ratio: 0.833,
+      js_reliant: true,
+      rendering_available: true,
+      error: null,
+      raw_primary_word_count: 60,
+      rendered_primary_word_count: 90,
+      primary_raw_to_rendered_ratio: 0.667,
+      raw_primary_heading_count: 0,
+      rendered_primary_heading_count: 3,
+      primary_heading_parity: false,
+    },
+    true,
+    false,
+  );
+
+  assert.equal(card.state, "fail");
+  assert.match(card.detail, /60 primary words in raw HTML/);
+  assert.ok(card.items.some((i) => i.text === "67% primary ratio" && i.tone === "neutral"));
+  assert.ok(card.items.some((i) => i.text === "0/3 headings" && i.tone === "fail"));
+  assert.ok(
+    card.diagnostics.some(
+      (d) => d.label === "Primary headings" && d.value === "0/3 · Missing in raw HTML" && d.tone === "fail",
+    ),
+  );
+  assert.ok(
+    card.diagnostics.some((d) => d.label === "Primary content (raw)" && d.value === "60 words"),
+  );
+});
+
+test("buildContentStructureCard renders chunkability score and error/warning severity chips", () => {
+  const failingCard = buildContentStructureCard({
+    landmarks: { main: 1, article: 0 },
+    has_primary_landmark: true,
+    heading_counts: { h1: 0, h2: 0 },
+    h1_count: 0,
+    skipped_heading_levels: [],
+    heading_hierarchy_valid: false,
+    list_count: 0,
+    data_table_count: 0,
+    faq_count: 0,
+    total_word_count: 50,
+    main_content_word_count: 0,
+    content_density: 0.0,
+    passed: false,
+    chunkability_score: 25,
+    findings: [
+      { code: "missing_title", severity: "error", message: "Missing a non-empty <title> element in <head>." },
+      { code: "empty_primary_content", severity: "error", message: "Primary content scope (<main>/<article>) contains no readable text." },
+      { code: "missing_meta_description", severity: "warning", message: 'Missing a non-empty <meta name="description"> tag in <head>.' },
+    ],
+    issues: [
+      "Missing a non-empty <title> element in <head>.",
+      "Primary content scope (<main>/<article>) contains no readable text.",
+      'Missing a non-empty <meta name="description"> tag in <head>.',
+    ],
+    has_title: false,
+    has_meta_description: false,
+  });
+
+  assert.equal(failingCard.state, "fail");
+  assert.equal(failingCard.label, "Needs fixes");
+  assert.ok(failingCard.items.some((i) => i.text === "Score 25/100" && i.tone === "fail"));
+  assert.ok(failingCard.items.some((i) => i.text === "2 errors" && i.tone === "fail"));
+  assert.ok(failingCard.items.some((i) => i.text === "1 warning" && i.tone === "warn"));
+  assert.ok(
+    failingCard.diagnostics.some(
+      (d) => d.text === "[Error] Missing a non-empty <title> element in <head>." && d.tone === "fail",
+    ),
+  );
+  assert.ok(
+    failingCard.diagnostics.some(
+      (d) => d.text === '[Warning] Missing a non-empty <meta name="description"> tag in <head>.' && d.tone === "warn",
+    ),
+  );
+
+  const passingWithWarningCard = buildContentStructureCard({
+    landmarks: { main: 1 },
+    has_primary_landmark: true,
+    heading_counts: { h1: 1, h2: 1 },
+    h1_count: 1,
+    skipped_heading_levels: [],
+    heading_hierarchy_valid: true,
+    list_count: 1,
+    data_table_count: 0,
+    faq_count: 0,
+    total_word_count: 250,
+    main_content_word_count: 220,
+    content_density: 0.88,
+    passed: true,
+    chunkability_score: 87,
+    findings: [
+      {
+        code: "oversized_paragraphs",
+        severity: "warning",
+        message: "Found 1 oversized paragraph(s) exceeding 150 words (max 170 words).",
+      },
+    ],
+    issues: ["Found 1 oversized paragraph(s) exceeding 150 words (max 170 words)."],
+    paragraph_count: 2,
+    max_paragraph_word_count: 170,
+    oversized_paragraph_count: 1,
+    has_title: true,
+    has_meta_description: true,
+  });
+
+  assert.equal(passingWithWarningCard.state, "pass");
+  assert.equal(passingWithWarningCard.label, "Passed");
+  assert.match(passingWithWarningCard.summary, /passed with 1 warning/i);
+  assert.ok(passingWithWarningCard.items.some((i) => i.text === "Score 87/100" && i.tone === "pass"));
+  assert.ok(passingWithWarningCard.items.some((i) => i.text === "1 warning" && i.tone === "warn"));
+});
+

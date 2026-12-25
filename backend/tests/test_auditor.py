@@ -1561,3 +1561,125 @@ def test_run_audit_marks_unattributed_undated_page_as_failed_provenance(monkeypa
     assert report.provenance.published_date is None
     assert report.provenance.modified_date is None
     assert report.provenance.last_modified is None
+
+
+def test_javascript_check_flags_partial_hydration_missing_primary_headings(monkeypatch):
+    wrapper_text = " ".join(f"intro{i}" for i in range(60))
+    extra_text = " ".join(f"detail{i}" for i in range(20))
+
+    raw_html = f"""
+    <html>
+      <body>
+        <main>
+          <p>{wrapper_text}</p>
+        </main>
+      </body>
+    </html>
+    """
+    rendered_html = f"""
+    <html>
+      <body>
+        <main>
+          <h1>Hydrated Article Title</h1>
+          <h2>Hydrated Section One</h2>
+          <p>{wrapper_text} {extra_text}</p>
+        </main>
+      </body>
+    </html>
+    """
+
+    async def rendered_page(url: str) -> str:
+        return rendered_html
+
+    monkeypatch.setattr(auditor, "render_html", rendered_page)
+
+    report, _ = asyncio.run(check_javascript("https://example.com", raw_html))
+
+    assert report.primary_raw_to_rendered_ratio >= 0.5
+    assert report.raw_primary_heading_count == 0
+    assert report.rendered_primary_heading_count == 2
+    assert report.primary_heading_parity is False
+    assert report.js_reliant is True
+
+
+def test_javascript_check_respects_env_configured_primary_js_word_ratio(monkeypatch):
+    from app.config import Settings
+
+    raw_html = "<body><main><h1>Title</h1><p>one two three four</p></main></body>"
+    rendered_html = "<body><main><h1>Title</h1><p>one two three four five six seven</p></main></body>"
+
+    async def rendered_page(url: str) -> str:
+        return rendered_html
+
+    monkeypatch.setattr(auditor, "render_html", rendered_page)
+    monkeypatch.setenv("GEO_AUDIT_PRIMARY_JS_WORD_RATIO", "0.8")
+    strict_settings = Settings()
+
+    default_report, _ = asyncio.run(check_javascript("https://example.com", raw_html))
+    strict_report, _ = asyncio.run(
+        check_javascript("https://example.com", raw_html, config=strict_settings)
+    )
+
+    assert default_report.primary_heading_parity is True
+    assert default_report.js_reliant is False
+    assert strict_report.js_reliant is True
+
+
+def test_run_audit_parses_raw_and_rendered_html_once_into_dom_snapshots(monkeypatch):
+    raw_html = """
+    <html>
+      <head>
+        <title>Unified Pipeline</title>
+        <meta name="description" content="Single-pass DOM snapshot audit.">
+      </head>
+      <body>
+        <main>
+          <h1>Unified Pipeline</h1>
+          <p>Server rendered primary content for deterministic auditing.</p>
+        </main>
+      </body>
+    </html>
+    """
+    rendered_html = raw_html + "<footer>Client footer</footer>"
+
+    async def allow_url(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return rendered_html
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://example.com/page":
+            return httpx.Response(200, text=raw_html)
+        if url == "https://example.com/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        return httpx.Response(404, text="Not found")
+
+    transport = httpx.MockTransport(handler)
+    original_async_client = httpx.AsyncClient
+
+    def mock_async_client(*args, **kwargs):
+        kwargs["transport"] = transport
+        return original_async_client(*args, **kwargs)
+
+    parse_calls: list[str] = []
+    original_build = auditor.build_dom_snapshot
+
+    def spy_build_dom_snapshot(html: str):
+        parse_calls.append(html)
+        return original_build(html)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", mock_async_client)
+    monkeypatch.setattr(auditor, "build_dom_snapshot", spy_build_dom_snapshot)
+
+    report = asyncio.run(run_audit("https://example.com/page"))
+
+    assert parse_calls == [raw_html, rendered_html]
+    assert report.javascript.primary_heading_parity is True
+    assert report.javascript.js_reliant is False
+    assert report.content_structure.passed is True
+    assert report.content_structure.chunkability_score == 95
+

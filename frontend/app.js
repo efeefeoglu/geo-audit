@@ -461,9 +461,57 @@ function buildLlmsCard(llms) {
 
 function buildJavaScriptCard(javascript, jsKnown, jsPass) {
   const rawWords = javascript.raw_word_count ?? 0;
+  const hasPrimaryRaw =
+    javascript.raw_primary_word_count !== null && javascript.raw_primary_word_count !== undefined;
+  const rawPrimaryWords = hasPrimaryRaw ? Number(javascript.raw_primary_word_count) : null;
+  const hasPrimaryRendered =
+    javascript.rendered_primary_word_count !== null &&
+    javascript.rendered_primary_word_count !== undefined;
+  const renderedPrimaryWords = hasPrimaryRendered
+    ? Number(javascript.rendered_primary_word_count)
+    : null;
+  const hasPrimaryRatio =
+    javascript.primary_raw_to_rendered_ratio !== null &&
+    javascript.primary_raw_to_rendered_ratio !== undefined;
+  const primaryRatioPercent = hasPrimaryRatio
+    ? Math.round(Number(javascript.primary_raw_to_rendered_ratio) * 100)
+    : null;
+  const hasRawPrimaryHeadings =
+    javascript.raw_primary_heading_count !== null &&
+    javascript.raw_primary_heading_count !== undefined;
+  const rawPrimaryHeadings = hasRawPrimaryHeadings
+    ? Number(javascript.raw_primary_heading_count)
+    : null;
+  const hasRenderedPrimaryHeadings =
+    javascript.rendered_primary_heading_count !== null &&
+    javascript.rendered_primary_heading_count !== undefined;
+  const renderedPrimaryHeadings = hasRenderedPrimaryHeadings
+    ? Number(javascript.rendered_primary_heading_count)
+    : null;
+  const hasHeadingParity =
+    javascript.primary_heading_parity !== null && javascript.primary_heading_parity !== undefined;
+  const headingParity = hasHeadingParity ? Boolean(javascript.primary_heading_parity) : null;
 
   if (!jsKnown) {
     const errorDetail = javascript.error || "This check could not run in the current environment.";
+    const diagnostics = [
+      { label: "Source HTML", value: pluralize(rawWords, "word"), tone: "neutral" },
+    ];
+    if (hasPrimaryRaw) {
+      diagnostics.push({
+        label: "Primary content (raw)",
+        value: pluralize(rawPrimaryWords, "word"),
+        tone: "neutral",
+      });
+    }
+    if (hasRawPrimaryHeadings) {
+      diagnostics.push({
+        label: "Primary headings (raw)",
+        value: pluralize(rawPrimaryHeadings, "heading"),
+        tone: "neutral",
+      });
+    }
+    diagnostics.push({ label: "Browser rendering", value: errorDetail, tone: "warn" });
     return {
       icon: "⌁",
       title: "JavaScript reliance",
@@ -472,10 +520,7 @@ function buildJavaScriptCard(javascript, jsKnown, jsPass) {
       summary: "Rendering was unavailable",
       detail: errorDetail,
       items: [{ text: "Browser rendering unavailable", tone: "warn" }],
-      diagnostics: [
-        { label: "Source HTML", value: pluralize(rawWords, "word"), tone: "neutral" },
-        { label: "Browser rendering", value: errorDetail, tone: "warn" },
-      ],
+      diagnostics,
     };
   }
 
@@ -489,28 +534,90 @@ function buildJavaScriptCard(javascript, jsKnown, jsPass) {
     renderedWords === 0
       ? "No rendered words"
       : jsPass
-        ? "Above 20% threshold"
-        : "Below 20% threshold";
+        ? "Meets threshold"
+        : "Below threshold";
+
+  const headingOnlyFailure =
+    !jsPass &&
+    headingParity === false &&
+    primaryRatioPercent !== null &&
+    primaryRatioPercent >= 50 &&
+    (rawPrimaryWords === null || rawPrimaryWords > 0);
 
   const items = [];
-  if (ratioPercent !== null) {
+  if (primaryRatioPercent !== null) {
+    items.push({
+      text: `${primaryRatioPercent}% primary ratio`,
+      tone: jsPass ? "pass" : headingOnlyFailure ? "neutral" : "fail",
+    });
+  } else if (ratioPercent !== null) {
     items.push({
       text: `${ratioPercent}% raw ratio`,
       tone: jsPass ? "pass" : "fail",
     });
   }
+  if (hasHeadingParity) {
+    const headingText =
+      hasRawPrimaryHeadings && hasRenderedPrimaryHeadings
+        ? `${rawPrimaryHeadings}/${renderedPrimaryHeadings} headings`
+        : headingParity
+          ? "Headings match"
+          : "Headings JS-only";
+    items.push({
+      text: headingText,
+      tone: headingParity ? "pass" : "fail",
+    });
+  }
 
-  const diagnostics = [
+  const diagnostics = [];
+  if (hasPrimaryRaw && hasPrimaryRendered) {
+    diagnostics.push({
+      label: "Primary content (raw)",
+      value: pluralize(rawPrimaryWords, "word"),
+      tone: "neutral",
+    });
+    diagnostics.push({
+      label: "Primary content (rendered)",
+      value: pluralize(renderedPrimaryWords, "word"),
+      tone: "neutral",
+    });
+  }
+  if (primaryRatioPercent !== null) {
+    diagnostics.push({
+      label: "Primary-content ratio",
+      value: headingOnlyFailure
+        ? `${primaryRatioPercent}%`
+        : `${primaryRatioPercent}% · ${jsPass ? "Meets threshold" : "Below threshold"}`,
+      tone: jsPass ? "pass" : headingOnlyFailure ? "neutral" : "fail",
+    });
+  }
+  if (hasHeadingParity) {
+    const countsPrefix =
+      hasRawPrimaryHeadings && hasRenderedPrimaryHeadings
+        ? `${rawPrimaryHeadings}/${renderedPrimaryHeadings} · `
+        : "";
+    diagnostics.push({
+      label: "Primary headings",
+      value: `${countsPrefix}${headingParity ? "Parity" : "Missing in raw HTML"}`,
+      tone: headingParity ? "pass" : "fail",
+    });
+  }
+  diagnostics.push(
     { label: "Source HTML", value: pluralize(rawWords, "word"), tone: "neutral" },
     { label: "Rendered DOM", value: pluralize(renderedWords, "word"), tone: "neutral" },
-  ];
+  );
   if (ratioPercent !== null) {
     diagnostics.push({
       label: "Raw-to-rendered ratio",
-      value: `${ratioPercent}% · ${thresholdNote}`,
-      tone: jsPass ? "pass" : "fail",
+      value: primaryRatioPercent !== null ? `${ratioPercent}%` : `${ratioPercent}% · ${thresholdNote}`,
+      tone: primaryRatioPercent !== null ? "neutral" : jsPass ? "pass" : "fail",
     });
   }
+
+  const detail =
+    hasPrimaryRaw && hasPrimaryRendered
+      ? `${pluralize(rawPrimaryWords, "primary word")} in raw HTML · ${renderedPrimaryWords} after rendering${primaryRatioPercent !== null ? ` (${primaryRatioPercent}% primary coverage)` : ""}.`
+      : `${pluralize(rawWords, "word")} in source HTML · ${renderedWords} after rendering${ratioSuffix}.`;
 
   return {
     icon: "⌁",
@@ -520,7 +627,7 @@ function buildJavaScriptCard(javascript, jsKnown, jsPass) {
     summary: jsPass
       ? "Key content is available without JavaScript"
       : "Important content may require JavaScript",
-    detail: `${pluralize(rawWords, "word")} in source HTML · ${renderedWords} after rendering${ratioSuffix}.`,
+    detail,
     items,
     diagnostics,
   };
@@ -676,6 +783,11 @@ function buildSchemaCard(schema, schemaPass) {
 function buildContentStructureCard(structure) {
   const passed = Boolean(structure.passed);
   const issues = Array.isArray(structure.issues) ? structure.issues : [];
+  const findings = Array.isArray(structure.findings) ? structure.findings : [];
+  const hasScore = typeof structure.chunkability_score === "number";
+  const chunkabilityScore = hasScore ? Math.round(structure.chunkability_score) : null;
+  const errorFindings = findings.filter((f) => f && f.severity === "error");
+  const warningFindings = findings.filter((f) => f && f.severity === "warning");
   const skippedLevels = Array.isArray(structure.skipped_heading_levels)
     ? structure.skipped_heading_levels
     : [];
@@ -690,7 +802,26 @@ function buildContentStructureCard(structure) {
   const totalWords = Number(structure.total_word_count) || 0;
   const mainWords = Number(structure.main_content_word_count) || 0;
 
-  const items = [
+  const items = [];
+  if (chunkabilityScore !== null) {
+    items.push({
+      text: `Score ${chunkabilityScore}/100`,
+      tone: passed ? "pass" : errorFindings.length > 0 ? "fail" : "warn",
+    });
+  }
+  if (errorFindings.length > 0) {
+    items.push({
+      text: pluralize(errorFindings.length, "error"),
+      tone: "fail",
+    });
+  }
+  if (warningFindings.length > 0) {
+    items.push({
+      text: pluralize(warningFindings.length, "warning"),
+      tone: "warn",
+    });
+  }
+  items.push(
     {
       text: `${densityPct}% density`,
       tone: densityPct >= 30 && totalWords > 0 ? "pass" : "warn",
@@ -703,7 +834,7 @@ function buildContentStructureCard(structure) {
       text: structure.has_primary_landmark ? "Primary landmark" : "Missing <main>/<article>",
       tone: structure.has_primary_landmark ? "pass" : "fail",
     },
-  ];
+  );
 
   if (faqCount > 0) {
     items.push({ text: pluralize(faqCount, "FAQ"), tone: "pass" });
@@ -713,7 +844,15 @@ function buildContentStructureCard(structure) {
     .filter(([, count]) => Number(count) > 0)
     .map(([name]) => name);
 
-  const diagnostics = [
+  const diagnostics = [];
+  if (chunkabilityScore !== null) {
+    diagnostics.push({
+      label: "Chunkability score",
+      value: `${chunkabilityScore}/100`,
+      tone: passed ? "pass" : errorFindings.length > 0 ? "fail" : "warn",
+    });
+  }
+  diagnostics.push(
     {
       label: "Heading hierarchy",
       value: structure.heading_hierarchy_valid ? "Valid" : "Needs review",
@@ -734,7 +873,64 @@ function buildContentStructureCard(structure) {
       value: `${pluralize(listCount, "list")} · ${pluralize(tableCount, "table")} · ${pluralize(faqCount, "FAQ")}`,
       tone: "neutral",
     },
-  ];
+  );
+
+  if (typeof structure.paragraph_count === "number" && structure.paragraph_count > 0) {
+    const oversized = Number(structure.oversized_paragraph_count) || 0;
+    const maxWords = Number(structure.max_paragraph_word_count) || 0;
+    diagnostics.push({
+      label: "Paragraphs",
+      value: `${structure.paragraph_count} · max ${maxWords} words${oversized > 0 ? ` (${oversized} oversized)` : ""}`,
+      tone: oversized === 0 ? "pass" : "warn",
+    });
+  }
+  if (structure.words_per_heading !== null && structure.words_per_heading !== undefined) {
+    diagnostics.push({
+      label: "Words per heading",
+      value: `${structure.words_per_heading}`,
+      tone: "neutral",
+    });
+  }
+  if (typeof structure.has_title === "boolean" || typeof structure.has_meta_description === "boolean") {
+    const metaParts = [];
+    if (typeof structure.has_title === "boolean") {
+      metaParts.push(structure.has_title ? "<title> present" : "Missing <title>");
+    }
+    if (typeof structure.has_meta_description === "boolean") {
+      metaParts.push(
+        structure.has_meta_description ? "meta description present" : "Missing meta description",
+      );
+    }
+    diagnostics.push({
+      label: "Page metadata",
+      value: metaParts.join(" · "),
+      tone:
+        structure.has_title === false
+          ? "fail"
+          : structure.has_meta_description === false
+            ? "warn"
+            : "pass",
+    });
+  }
+  if (typeof structure.image_count === "number" && structure.image_count > 0) {
+    const withAlt = Number(structure.images_with_alt_count) || 0;
+    const altPct = Math.round((Number(structure.image_alt_coverage) || 0) * 100);
+    diagnostics.push({
+      label: "Image alt coverage",
+      value: `${withAlt}/${structure.image_count} (${altPct}%)`,
+      tone: withAlt === structure.image_count ? "pass" : "warn",
+    });
+  }
+  if (
+    (typeof structure.blockquote_count === "number" && structure.blockquote_count > 0) ||
+    (typeof structure.cite_count === "number" && structure.cite_count > 0)
+  ) {
+    diagnostics.push({
+      label: "Citations",
+      value: `${pluralize(Number(structure.blockquote_count) || 0, "blockquote")} · ${pluralize(Number(structure.cite_count) || 0, "cite")}`,
+      tone: "pass",
+    });
+  }
 
   if (skippedLevels.length > 0) {
     diagnostics.push({
@@ -744,23 +940,40 @@ function buildContentStructureCard(structure) {
     });
   }
 
-  for (const issue of issues) {
-    diagnostics.push({ text: issue, tone: "warn" });
+  if (findings.length > 0) {
+    for (const finding of findings) {
+      const isError = finding.severity === "error";
+      diagnostics.push({
+        text: `[${isError ? "Error" : "Warning"}] ${finding.message}`,
+        tone: isError ? "fail" : "warn",
+      });
+    }
+  } else {
+    for (const issue of issues) {
+      diagnostics.push({ text: issue, tone: "warn" });
+    }
   }
 
-  const metricsSummary = `${densityPct}% main-content density (${mainWords}/${totalWords} words) · ${h1Count} H1 · ${pluralize(listCount, "list")} · ${pluralize(tableCount, "table")}.`;
-  const detail = passed || issues.length === 0
-    ? metricsSummary
-    : `${issues[0]} ${metricsSummary}`;
+  const scorePrefix = chunkabilityScore !== null ? `Score ${chunkabilityScore}/100 · ` : "";
+  const metricsSummary = `${scorePrefix}${densityPct}% main-content density (${mainWords}/${totalWords} words) · ${h1Count} H1 · ${pluralize(listCount, "list")} · ${pluralize(tableCount, "table")}.`;
+  const primaryIssue =
+    errorFindings[0]?.message || warningFindings[0]?.message || issues[0] || "";
+  const detail = passed || !primaryIssue ? metricsSummary : `${primaryIssue} ${metricsSummary}`;
+
+  const cardState = passed ? "pass" : errorFindings.length > 0 ? "fail" : "warn";
+  const cardLabel = passed ? "Passed" : errorFindings.length > 0 ? "Needs fixes" : "Improve";
+  const findingCount = findings.length || issues.length;
 
   return {
     icon: "▤",
     title: "Content structure",
-    state: passed ? "pass" : "warn",
-    label: passed ? "Passed" : "Improve",
+    state: cardState,
+    label: cardLabel,
     summary: passed
-      ? "Semantic HTML structure is clear"
-      : `${pluralize(issues.length || 1, "structural issue")} found`,
+      ? warningFindings.length > 0
+        ? `Semantic structure passed with ${pluralize(warningFindings.length, "warning")}`
+        : "Semantic HTML structure is clear"
+      : `${pluralize(findingCount || 1, "structural issue")} found`,
     detail,
     items,
     diagnostics,
