@@ -1,7 +1,8 @@
 import asyncio
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from typing import Literal
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
@@ -19,12 +20,34 @@ from .models import (
     JavaScriptReport,
     LLMsFileReport,
     LLMsReport,
+    PageDirective,
     RobotsReport,
     SchemaReport,
 )
 from .security import validate_public_url
 
-AI_AGENTS = ("OAI-SearchBot", "PerplexityBot", "ClaudeBot", "GPTBot", "ChatGPT-User")
+AI_AGENT_CATEGORIES: dict[str, Literal["search", "training"]] = {
+    "OAI-SearchBot": "search",
+    "ChatGPT-User": "search",
+    "PerplexityBot": "search",
+    "Perplexity-User": "search",
+    "Claude-SearchBot": "search",
+    "Claude-User": "search",
+    "Amazonbot": "search",
+    "GPTBot": "training",
+    "ClaudeBot": "training",
+    "Google-Extended": "training",
+    "Applebot-Extended": "training",
+    "Meta-ExternalAgent": "training",
+    "CCBot": "training",
+}
+AI_AGENTS = tuple(AI_AGENT_CATEGORIES)
+_AI_AGENT_CATEGORY_BY_LOWER = {name.lower(): category for name, category in AI_AGENT_CATEGORIES.items()}
+_EXTRA_ROBOT_META_NAMES = frozenset({"googlebot", "bingbot", "applebot", "duckduckbot", "slurp", "yandex", "baiduspider"})
+TRACKED_PAGE_DIRECTIVES = frozenset({"noindex", "noai", "noimageai", "nosnippet", "none"})
+BLOCKING_SEARCH_DIRECTIVES = frozenset({"noindex", "noai", "none"})
+BLOCKING_TRAINING_DIRECTIVES = frozenset({"noindex", "noai", "noimageai", "none"})
+_DIRECTIVE_PARAM_PREFIXES = frozenset({"max-snippet", "max-image-preview", "max-video-preview", "unavailable_after"})
 KEY_ENTITIES = ("Organization", "WebSite", "Article", "Product")
 RENDERING_UNAVAILABLE_MESSAGE = (
     "Browser rendering is unavailable in this deployment; "
@@ -49,25 +72,182 @@ async def _get_text(client: httpx.AsyncClient, url: str) -> tuple[httpx.Response
     return response, content.decode(response.encoding or "utf-8", errors="replace")
 
 
-async def check_robots(client: httpx.AsyncClient, root: str) -> RobotsReport:
+def _extract_x_robots_headers(response_headers: httpx.Headers | Mapping[str, str] | None) -> list[str]:
+    if not response_headers:
+        return []
+    if hasattr(response_headers, "get_list"):
+        return list(response_headers.get_list("x-robots-tag"))
+    return [value for key, value in response_headers.items() if key.lower() == "x-robots-tag"]
+
+
+def _parse_page_directives(
+    response_headers: httpx.Headers | Mapping[str, str] | None = None,
+    html: str = "",
+) -> list[PageDirective]:
+    directives: list[PageDirective] = []
+    seen: set[tuple[str, str, str | None]] = set()
+
+    def _add(source: Literal["x-robots-tag", "meta"], directive: str, target: str | None) -> None:
+        normalized_dir = directive.strip().lower()
+        if normalized_dir not in TRACKED_PAGE_DIRECTIVES:
+            return
+        normalized_target = target.strip() if target else None
+        if normalized_target and normalized_target.lower() in {"*", "all", "robots"}:
+            normalized_target = None
+        key = (source, normalized_dir, normalized_target)
+        if key not in seen:
+            seen.add(key)
+            directives.append(PageDirective(source=source, directive=normalized_dir, target=normalized_target))
+
+    for header_value in _extract_x_robots_headers(response_headers):
+        current_target: str | None = None
+        for part in header_value.split(","):
+            segment = part.strip()
+            if not segment:
+                continue
+            if ":" in segment:
+                left, right = segment.split(":", 1)
+                candidate = left.strip()
+                if candidate and " " not in candidate and candidate.lower() not in _DIRECTIVE_PARAM_PREFIXES:
+                    current_target = candidate
+                    segment = right.strip()
+                else:
+                    continue
+            for token in segment.split():
+                _add("x-robots-tag", token, current_target)
+
+    if html:
+        soup = BeautifulSoup(html, "html.parser")
+        for meta in soup.find_all("meta"):
+            name = meta.get("name")
+            content = meta.get("content")
+            if not isinstance(name, str) or not isinstance(content, str):
+                continue
+            name_stripped = name.strip()
+            name_lower = name_stripped.lower()
+            is_robot_meta = (
+                name_lower == "robots"
+                or name_lower in _AI_AGENT_CATEGORY_BY_LOWER
+                or name_lower in _EXTRA_ROBOT_META_NAMES
+                or name_lower.endswith("bot")
+            )
+            if not is_robot_meta:
+                continue
+            target = None if name_lower == "robots" else name_stripped
+            for token in re.split(r"[\s,]+", content):
+                if token:
+                    _add("meta", token, target)
+
+    return directives
+
+
+def _has_blocking_directive(
+    directives: list[PageDirective],
+    category: Literal["search", "training"],
+) -> bool:
+    blocking = BLOCKING_SEARCH_DIRECTIVES if category == "search" else BLOCKING_TRAINING_DIRECTIVES
+    for item in directives:
+        if item.directive not in blocking:
+            continue
+        if item.target is None:
+            return True
+        if _AI_AGENT_CATEGORY_BY_LOWER.get(item.target.lower()) == category:
+            return True
+    return False
+
+
+def _evaluate_robots_pass(
+    agents: list[AgentRule],
+    directives: list[PageDirective],
+) -> tuple[bool, bool, bool]:
+    search_allowed = all(agent.status == "allowed" for agent in agents if agent.category == "search")
+    training_allowed = all(agent.status == "allowed" for agent in agents if agent.category == "training")
+    search_passed = search_allowed and not _has_blocking_directive(directives, "search")
+    training_passed = training_allowed and not _has_blocking_directive(directives, "training")
+    return search_passed, search_passed, training_passed
+
+
+async def check_robots(
+    client: httpx.AsyncClient,
+    target_url: str,
+    response_headers: httpx.Headers | Mapping[str, str] | None = None,
+    html: str = "",
+) -> RobotsReport:
+    root = _site_root(target_url)
     url = urljoin(root, "robots.txt")
+    page_directives = _parse_page_directives(response_headers, html)
     try:
         _, text = await _get_text(client, url)
         parser = RobotFileParser()
         parser.set_url(url)
         parser.parse(text.splitlines())
         agents = [
-            AgentRule(agent=agent, status="allowed" if parser.can_fetch(agent, root) else "blocked")
+            AgentRule(
+                agent=agent,
+                status="allowed" if parser.can_fetch(agent, target_url) else "blocked",
+                category=AI_AGENT_CATEGORIES[agent],
+            )
             for agent in AI_AGENTS
         ]
-        return RobotsReport(url=url, found=True, passed=all(a.status == "allowed" for a in agents), agents=agents)
+        passed, search_passed, training_passed = _evaluate_robots_pass(agents, page_directives)
+        return RobotsReport(
+            url=url,
+            found=True,
+            passed=passed,
+            agents=agents,
+            evaluated_url=target_url,
+            search_passed=search_passed,
+            training_passed=training_passed,
+            page_directives=page_directives,
+        )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
-            agents = [AgentRule(agent=agent, status="allowed") for agent in AI_AGENTS]
-            return RobotsReport(url=url, found=False, passed=True, agents=agents)
-        return RobotsReport(url=url, found=False, passed=False, agents=[AgentRule(agent=a, status="unknown") for a in AI_AGENTS], error=f"HTTP {exc.response.status_code}")
+            agents = [
+                AgentRule(agent=agent, status="allowed", category=AI_AGENT_CATEGORIES[agent])
+                for agent in AI_AGENTS
+            ]
+            passed, search_passed, training_passed = _evaluate_robots_pass(agents, page_directives)
+            return RobotsReport(
+                url=url,
+                found=False,
+                passed=passed,
+                agents=agents,
+                evaluated_url=target_url,
+                search_passed=search_passed,
+                training_passed=training_passed,
+                page_directives=page_directives,
+            )
+        agents = [
+            AgentRule(agent=agent, status="unknown", category=AI_AGENT_CATEGORIES[agent])
+            for agent in AI_AGENTS
+        ]
+        return RobotsReport(
+            url=url,
+            found=False,
+            passed=False,
+            agents=agents,
+            evaluated_url=target_url,
+            search_passed=False,
+            training_passed=False,
+            page_directives=page_directives,
+            error=f"HTTP {exc.response.status_code}",
+        )
     except httpx.HTTPError as exc:
-        return RobotsReport(url=url, found=False, passed=False, agents=[AgentRule(agent=a, status="unknown") for a in AI_AGENTS], error=str(exc))
+        agents = [
+            AgentRule(agent=agent, status="unknown", category=AI_AGENT_CATEGORIES[agent])
+            for agent in AI_AGENTS
+        ]
+        return RobotsReport(
+            url=url,
+            found=False,
+            passed=False,
+            agents=agents,
+            evaluated_url=target_url,
+            search_passed=False,
+            training_passed=False,
+            page_directives=page_directives,
+            error=str(exc),
+        )
 
 
 async def check_llms_file(client: httpx.AsyncClient, url: str) -> LLMsFileReport:
@@ -161,7 +341,7 @@ async def run_audit(url: str) -> AuditResponse:
         final_url = str(raw_response.url)
         await validate_public_url(final_url)
         root = _site_root(final_url)
-        robots_task = check_robots(client, root)
+        robots_task = check_robots(client, final_url, raw_response.headers, raw_html)
         llms_tasks = [check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt")]
         javascript_task = check_javascript(final_url, raw_html)
         robots, *rest = await asyncio.gather(robots_task, *llms_tasks, javascript_task)

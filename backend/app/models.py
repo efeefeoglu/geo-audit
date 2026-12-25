@@ -10,6 +10,13 @@ class AuditRequest(BaseModel):
 class AgentRule(BaseModel):
     agent: str
     status: Literal["allowed", "blocked", "unknown"]
+    category: Literal["search", "training"] = "search"
+
+
+class PageDirective(BaseModel):
+    source: Literal["x-robots-tag", "meta"]
+    directive: Literal["noindex", "noai", "noimageai", "nosnippet", "none"]
+    target: str | None = None
 
 
 class RobotsReport(BaseModel):
@@ -17,6 +24,10 @@ class RobotsReport(BaseModel):
     found: bool
     passed: bool
     agents: list[AgentRule]
+    evaluated_url: str | None = None
+    search_passed: bool = True
+    training_passed: bool = True
+    page_directives: list[PageDirective] = Field(default_factory=list)
     error: str | None = None
 
 
