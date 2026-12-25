@@ -60,6 +60,18 @@ class SchemaReport(BaseModel):
     invalid_script_count: int
 
 
+class ProvenanceReport(BaseModel):
+    passed: bool
+    canonical_url: str | None = None
+    authors: list[str] = Field(default_factory=list)
+    publishers: list[str] = Field(default_factory=list)
+    published_date: str | None = None
+    modified_date: str | None = None
+    last_modified: str | None = None
+    same_as: list[str] = Field(default_factory=list)
+    entity_ids: list[str] = Field(default_factory=list)
+
+
 class AuditResponse(BaseModel):
     requested_url: str
     final_url: str
@@ -67,5 +79,6 @@ class AuditResponse(BaseModel):
     llms: LLMsReport
     javascript: JavaScriptReport
     schema_org: SchemaReport = Field(alias="schema")
+    provenance: ProvenanceReport
 
     model_config = {"populate_by_name": True}
