@@ -86,26 +86,78 @@ function getPathLabel(url) {
   }
 }
 
-function renderCard({ icon, title, state, label, summary, detail, items = [] }) {
+function normalizeTone(tone) {
+  return ["pass", "fail", "warn", "neutral"].includes(tone) ? tone : "neutral";
+}
+
+function renderDiagnosticsDrawer(diagnostics = []) {
+  if (!Array.isArray(diagnostics) || diagnostics.length === 0) {
+    return "";
+  }
+  const rows = diagnostics
+    .map((entry) => {
+      if (typeof entry === "string") {
+        return `<li class="diagnostic-row diagnostic-row--text"><span class="diagnostic-dot diagnostic-dot--neutral" aria-hidden="true"></span><span>${escapeHtml(entry)}</span></li>`;
+      }
+      const tone = normalizeTone(entry.tone);
+      if (entry.label !== undefined && entry.value !== undefined) {
+        return `<li class="diagnostic-row"><span class="diagnostic-label">${escapeHtml(entry.label)}</span><span class="diagnostic-value diagnostic-value--${tone}">${escapeHtml(entry.value)}</span></li>`;
+      }
+      return `<li class="diagnostic-row diagnostic-row--text"><span class="diagnostic-dot diagnostic-dot--${tone}" aria-hidden="true"></span><span>${escapeHtml(entry.text ?? "")}</span></li>`;
+    })
+    .join("");
+
+  const signalLabel = pluralize(diagnostics.length, "signal");
+  return `<details class="card-diagnostics">
+    <summary class="diagnostics-summary">
+      <span>Diagnostics (${escapeHtml(signalLabel)})</span>
+      <span class="diagnostics-chevron" aria-hidden="true"></span>
+    </summary>
+    <ul class="diagnostics-list">${rows}</ul>
+  </details>`;
+}
+
+function renderCard({
+  icon,
+  title,
+  state,
+  label,
+  summary,
+  detail,
+  items = [],
+  diagnostics = [],
+  category = "",
+  filterStatus = "",
+  isErrorCard = false,
+  hasRawJsonLink = false,
+}) {
   const safeState = ["pass", "fail", "warn"].includes(state) ? state : "warn";
+  const resolvedFilterStatus = filterStatus || (safeState === "pass" ? "passed" : "attention");
   const itemList = items.length
     ? `<ul class="chip-list">${items
         .map((item) => {
           const chip = typeof item === "string" ? { text: item, tone: "neutral" } : item;
-          const tone = ["pass", "fail", "warn", "neutral"].includes(chip.tone) ? chip.tone : "neutral";
+          const tone = normalizeTone(chip.tone);
           return `<li class="chip chip-${tone}">${escapeHtml(chip.text)}</li>`;
         })
         .join("")}</ul>`
     : "";
-  return `<article class="check-card">
+  const rawJsonAction = hasRawJsonLink
+    ? `<button type="button" class="inspect-json-link" data-action="inspect-json">Inspect raw JSON</button>`
+    : "";
+  const diagnosticsDrawer = renderDiagnosticsDrawer(diagnostics);
+  const errorClass = isErrorCard ? " check-card--error" : "";
+  const categoryAttr = category ? ` data-category="${escapeHtml(category)}"` : "";
+
+  return `<article class="check-card${errorClass}"${categoryAttr} data-filter-status="${escapeHtml(resolvedFilterStatus)}">
     <div>
       <div class="check-card-top">
-        <div class="check-card-title"><span class="check-icon" aria-hidden="true">${icon}</span><h3>${escapeHtml(title)}</h3></div>
+        <div class="check-card-title"><span class="check-icon" aria-hidden="true">${icon}</span><h4>${escapeHtml(title)}</h4></div>
         <span class="badge ${safeState}">${escapeHtml(label)}</span>
       </div>
       <p class="check-summary">${escapeHtml(summary)}</p>
-      <p class="check-detail">${escapeHtml(detail)}</p>
-    </div>${itemList}
+      <p class="check-detail">${escapeHtml(detail)}</p>${itemList}${rawJsonAction}
+    </div>${diagnosticsDrawer}
   </article>`;
 }
 
@@ -121,12 +173,17 @@ function buildRobotsCard(robots) {
   const pageDirectives = Array.isArray(robots.page_directives) ? robots.page_directives : [];
 
   if (robots.error) {
-    const items = agents.map((agent) => {
+    const items = [{ text: "robots.txt · Fetch error", tone: "fail" }];
+    if (pageDirectives.length > 0) {
+      items.push({ text: pluralize(pageDirectives.length, "page directive"), tone: "warn" });
+    }
+    const diagnostics = [{ label: "robots.txt fetch", value: robots.error, tone: "fail" }];
+    for (const agent of agents) {
       const categoryLabel = agent.category === "training" ? "Training" : "Search";
-      return { text: `${categoryLabel} · ${agent.agent} Unknown`, tone: "neutral" };
-    });
+      diagnostics.push({ label: `${categoryLabel} · ${agent.agent}`, value: "Unknown", tone: "neutral" });
+    }
     for (const directive of pageDirectives) {
-      items.push({ text: formatDirectiveLabel(directive), tone: "warn" });
+      diagnostics.push({ label: formatDirectiveLabel(directive), value: "Page directive", tone: "warn" });
     }
     return {
       icon: "◎",
@@ -136,6 +193,7 @@ function buildRobotsCard(robots) {
       summary: "Could not check robots.txt",
       detail: `robots.txt check failed (${robots.error}). Crawler access could not be verified.`,
       items,
+      diagnostics,
     };
   }
 
@@ -152,32 +210,63 @@ function buildRobotsCard(robots) {
   const blockedSearchCount = searchAgents.filter((agent) => agent.status === "blocked").length;
   const blockedTrainingCount = trainingAgents.filter((agent) => agent.status === "blocked").length;
 
-  const items = sortedAgents.map((agent) => {
+  const items = [];
+  if (searchAgents.length > 0) {
+    if (blockedSearchCount > 0) {
+      items.push({
+        text: `Search · ${blockedSearchCount}/${searchAgents.length} blocked`,
+        tone: "fail",
+      });
+    } else if (robots.search_passed === false) {
+      items.push({ text: "Search crawlers · Restricted", tone: "fail" });
+    } else {
+      items.push({ text: "Search crawlers · Allowed", tone: "pass" });
+    }
+  }
+  if (trainingAgents.length > 0) {
+    if (blockedTrainingCount > 0) {
+      items.push({ text: `Training · ${blockedTrainingCount} blocked`, tone: "neutral" });
+    } else if (robots.training_passed === false) {
+      items.push({ text: "Training · Restricted", tone: "neutral" });
+    } else {
+      items.push({ text: "Training · Allowed", tone: "pass" });
+    }
+  }
+  if (pageDirectives.length > 0) {
+    items.push({
+      text: pluralize(pageDirectives.length, "page directive"),
+      tone: robots.passed ? "warn" : "fail",
+    });
+  }
+
+  const diagnostics = sortedAgents.map((agent) => {
     const isTraining = agent.category === "training";
     const categoryLabel = isTraining ? "Training" : "Search";
     if (agent.status === "blocked") {
       return {
-        text: `${categoryLabel} · ${agent.agent} Blocked`,
+        label: `${categoryLabel} · ${agent.agent}`,
+        value: "Blocked",
         tone: isTraining ? "neutral" : "fail",
       };
     }
     if (agent.status === "allowed") {
-      return { text: `${categoryLabel} · ${agent.agent} Allowed`, tone: "pass" };
+      return { label: `${categoryLabel} · ${agent.agent}`, value: "Allowed", tone: "pass" };
     }
-    return { text: `${categoryLabel} · ${agent.agent} Unknown`, tone: "neutral" };
+    return { label: `${categoryLabel} · ${agent.agent}`, value: "Unknown", tone: "neutral" };
   });
 
   if (pageDirectives.length > 0) {
     for (const directive of pageDirectives) {
       const isSearchBlockingDirective =
         !robots.passed || ["noindex", "none", "nosnippet"].includes(directive.directive);
-      items.push({
-        text: formatDirectiveLabel(directive),
+      diagnostics.push({
+        label: formatDirectiveLabel(directive),
+        value: "Page directive",
         tone: isSearchBlockingDirective ? "fail" : "warn",
       });
     }
   } else {
-    items.push({ text: "No blocking page directives", tone: "pass" });
+    diagnostics.push({ label: "Page directives", value: "None detected", tone: "pass" });
   }
 
   const trainingRestricted = robots.training_passed === false || blockedTrainingCount > 0;
@@ -204,6 +293,7 @@ function buildRobotsCard(robots) {
       summary,
       detail,
       items,
+      diagnostics,
     };
   }
 
@@ -235,12 +325,14 @@ function buildRobotsCard(robots) {
     summary,
     detail,
     items,
+    diagnostics,
   };
 }
 
 function buildLlmsCard(llms) {
   const files = Array.isArray(llms.files) ? llms.files : [];
   const items = [];
+  const diagnostics = [];
 
   for (const file of files) {
     const path = getPathLabel(file.url);
@@ -250,37 +342,50 @@ function buildLlmsCard(llms) {
 
     if (file.found && file.valid_markdown) {
       items.push({ text: `${path} · Valid`, tone: "pass" });
-      if (sectionCount > 0 || linkCount > 0) {
-        items.push({
-          text: `${pluralize(sectionCount, "section")} · ${pluralize(linkCount, "link")}`,
-          tone: "neutral",
-        });
-      }
       if (file.truncated) {
         items.push({ text: `${path} · Truncated`, tone: "warn" });
+      }
+      diagnostics.push({ label: path, value: "Valid Markdown", tone: "pass" });
+      diagnostics.push({
+        label: `${path} structure`,
+        value: `${pluralize(sectionCount, "section")} · ${pluralize(linkCount, "link")}`,
+        tone: "neutral",
+      });
+      if (file.has_blockquote_summary) {
+        diagnostics.push({ label: `${path} summary`, value: "Blockquote present", tone: "pass" });
+      }
+      if (file.truncated) {
+        diagnostics.push({ text: `${path} was truncated during inspection.`, tone: "warn" });
       }
     } else if (file.found && !file.valid_markdown) {
       items.push({ text: `${path} · Invalid Markdown`, tone: "fail" });
       if (file.truncated) {
         items.push({ text: `${path} · Truncated`, tone: "warn" });
       }
+      diagnostics.push({ label: path, value: "Invalid Markdown", tone: "fail" });
       if (issues.length > 0) {
-        for (const issue of issues.slice(0, 3)) {
-          items.push({ text: issue, tone: "fail" });
+        for (const issue of issues) {
+          diagnostics.push({ text: issue, tone: "fail" });
         }
       } else {
-        items.push({ text: `${path} · Validation failed`, tone: "warn" });
+        diagnostics.push({ text: `${path} did not pass Markdown structure validation.`, tone: "warn" });
+      }
+      if (file.truncated) {
+        diagnostics.push({ text: `${path} was truncated during inspection.`, tone: "warn" });
       }
       if (sectionCount > 0 || linkCount > 0) {
-        items.push({
-          text: `${pluralize(sectionCount, "section")} · ${pluralize(linkCount, "link")}`,
+        diagnostics.push({
+          label: `${path} structure`,
+          value: `${pluralize(sectionCount, "section")} · ${pluralize(linkCount, "link")}`,
           tone: "neutral",
         });
       }
     } else if (!file.error || file.error === "HTTP 404") {
       items.push({ text: `${path} · Not found`, tone: "neutral" });
+      diagnostics.push({ label: path, value: "Not found", tone: "neutral" });
     } else {
-      items.push({ text: `${path} · Error (${file.error})`, tone: "fail" });
+      items.push({ text: `${path} · Error`, tone: "fail" });
+      diagnostics.push({ label: path, value: `Error (${file.error})`, tone: "fail" });
     }
   }
 
@@ -298,6 +403,7 @@ function buildLlmsCard(llms) {
       summary: "Valid LLM guidance is available",
       detail,
       items,
+      diagnostics,
     };
   }
 
@@ -320,6 +426,7 @@ function buildLlmsCard(llms) {
       summary: `${fileName} needs valid Markdown formatting`,
       detail: `Found ${path}, but validation failed: ${issueText}${truncatedNote}`,
       items,
+      diagnostics,
     };
   }
 
@@ -336,6 +443,7 @@ function buildLlmsCard(llms) {
       summary: "Could not check LLM guidance files",
       detail: `Fetching guidance files failed: ${errorSummary}.`,
       items,
+      diagnostics,
     };
   }
 
@@ -347,6 +455,7 @@ function buildLlmsCard(llms) {
     summary: "Add an llms.txt file",
     detail: "No llms.txt or llms-full.txt file was found. A valid llms.txt helps AI systems understand your most important content.",
     items,
+    diagnostics,
   };
 }
 
@@ -362,9 +471,10 @@ function buildJavaScriptCard(javascript, jsKnown, jsPass) {
       label: "Not tested",
       summary: "Rendering was unavailable",
       detail: errorDetail,
-      items: [
-        { text: `Source HTML · ${pluralize(rawWords, "word")}`, tone: "neutral" },
-        { text: "Browser rendering unavailable", tone: "warn" },
+      items: [{ text: "Browser rendering unavailable", tone: "warn" }],
+      diagnostics: [
+        { label: "Source HTML", value: pluralize(rawWords, "word"), tone: "neutral" },
+        { label: "Browser rendering", value: errorDetail, tone: "warn" },
       ],
     };
   }
@@ -375,16 +485,29 @@ function buildJavaScriptCard(javascript, jsKnown, jsPass) {
   const ratioPercent = hasRatio ? Math.round(javascript.raw_to_rendered_ratio * 100) : null;
   const ratioSuffix = ratioPercent !== null ? ` (${ratioPercent}% HTML coverage)` : "";
 
+  const thresholdNote =
+    renderedWords === 0
+      ? "No rendered words"
+      : jsPass
+        ? "Above 20% threshold"
+        : "Below 20% threshold";
+
   const items = [];
   if (ratioPercent !== null) {
-    const thresholdNote =
-      renderedWords === 0
-        ? "No rendered words"
-        : jsPass
-          ? "Above 20% threshold"
-          : "Below 20% threshold";
     items.push({
-      text: `${ratioPercent}% raw ratio · ${thresholdNote}`,
+      text: `${ratioPercent}% raw ratio`,
+      tone: jsPass ? "pass" : "fail",
+    });
+  }
+
+  const diagnostics = [
+    { label: "Source HTML", value: pluralize(rawWords, "word"), tone: "neutral" },
+    { label: "Rendered DOM", value: pluralize(renderedWords, "word"), tone: "neutral" },
+  ];
+  if (ratioPercent !== null) {
+    diagnostics.push({
+      label: "Raw-to-rendered ratio",
+      value: `${ratioPercent}% · ${thresholdNote}`,
       tone: jsPass ? "pass" : "fail",
     });
   }
@@ -399,6 +522,7 @@ function buildJavaScriptCard(javascript, jsKnown, jsPass) {
       : "Important content may require JavaScript",
     detail: `${pluralize(rawWords, "word")} in source HTML · ${renderedWords} after rendering${ratioSuffix}.`,
     items,
+    diagnostics,
   };
 }
 
@@ -410,7 +534,8 @@ function buildSchemaCard(schema, schemaPass) {
     ? schema.key_entities
     : {};
   const keyEntries = Object.entries(keyEntities);
-  const presentCount = keyEntries.filter(([, present]) => Boolean(present)).length;
+  const presentEntries = keyEntries.filter(([, present]) => Boolean(present));
+  const presentCount = presentEntries.length;
   const keySummary = keyEntries.length
     ? `${presentCount} of ${keyEntries.length} key entities detected.`
     : "";
@@ -421,51 +546,87 @@ function buildSchemaCard(schema, schemaPass) {
     : [];
   const issues = Array.isArray(schema.issues) ? schema.issues : [];
 
-  const items = keyEntries.map(([entity, present]) => ({
-    text: `${present ? "Present" : "Missing"} · ${entity}`,
-    tone: present ? "pass" : "neutral",
-  }));
-
-  const extraTypes = (Array.isArray(schema.types) ? schema.types : []).filter(
-    (type) => !(type in keyEntities),
-  );
-  for (const type of extraTypes) {
-    items.push({ text: `Detected · ${type}`, tone: "neutral" });
+  const items = [];
+  if (scriptCount > 0 && validContextCount < scriptCount) {
+    items.push({ text: `${validContextCount}/${scriptCount} valid @context`, tone: "fail" });
   }
-
-  if (scriptCount > 0) {
-    if (validContextCount < scriptCount) {
-      items.push({
-        text: `${validContextCount}/${scriptCount} valid @context`,
-        tone: "fail",
-      });
-    }
-    items.push({
-      text: schema.has_entity_links ? "Entity links found" : "No entity links",
-      tone: schema.has_entity_links ? "pass" : "warn",
-    });
-  }
-
-  for (const check of incompleteChecks) {
+  for (const check of incompleteChecks.slice(0, 2)) {
     const missingProps = Array.isArray(check.missing_properties) ? check.missing_properties : [];
     items.push({
       text: missingProps.length
-        ? `${check.entity_type} missing ${missingProps.join(", ")}`
-        : `${check.entity_type} incomplete`,
+        ? `${check.entity_type} · Missing ${missingProps.join(", ")}`
+        : `${check.entity_type} · Incomplete`,
       tone: "fail",
     });
   }
-
   if (renderedOnlyTypes.length > 0) {
     items.push({
       text: `Rendered-only · ${renderedOnlyTypes.join(", ")}`,
       tone: "warn",
     });
-  } else if (schema.rendered_only_types === null) {
-    items.push({
-      text: "Rendered-DOM comparison unavailable",
-      tone: "neutral",
+  }
+  if (items.length === 0) {
+    if (presentEntries.length > 0) {
+      for (const [entity] of presentEntries.slice(0, 3)) {
+        items.push({ text: entity, tone: "pass" });
+      }
+    }
+    if (scriptCount > 0) {
+      items.push({
+        text: schema.has_entity_links ? "Entity links" : "No entity links",
+        tone: schema.has_entity_links ? "pass" : "warn",
+      });
+    } else if (invalidScriptCount > 0) {
+      items.push({ text: pluralize(invalidScriptCount, "invalid block"), tone: "fail" });
+    } else {
+      items.push({ text: "No JSON-LD found", tone: "warn" });
+    }
+  }
+
+  const diagnostics = [
+    {
+      label: "Valid @context",
+      value: `${validContextCount}/${scriptCount}`,
+      tone: scriptCount > 0 && validContextCount === scriptCount ? "pass" : scriptCount > 0 ? "fail" : "neutral",
+    },
+    {
+      label: "Entity links",
+      value: schema.has_entity_links ? "Detected" : "None detected",
+      tone: schema.has_entity_links ? "pass" : scriptCount > 0 ? "warn" : "neutral",
+    },
+    {
+      label: "Rendered-only types",
+      value: renderedOnlyTypes.length > 0
+        ? renderedOnlyTypes.join(", ")
+        : schema.rendered_only_types === null
+          ? "Unavailable"
+          : "None",
+      tone: renderedOnlyTypes.length > 0 ? "warn" : "neutral",
+    },
+  ];
+
+  for (const check of entityChecks) {
+    const missingProps = Array.isArray(check.missing_properties) ? check.missing_properties : [];
+    diagnostics.push({
+      label: check.entity_type,
+      value: check.complete
+        ? "Complete"
+        : missingProps.length
+          ? `Missing ${missingProps.join(", ")}`
+          : "Incomplete",
+      tone: check.complete ? "pass" : "fail",
     });
+  }
+
+  for (const issue of issues) {
+    diagnostics.push({ text: issue, tone: "fail" });
+  }
+
+  const extraTypes = (Array.isArray(schema.types) ? schema.types : []).filter(
+    (type) => !(type in keyEntities),
+  );
+  if (extraTypes.length > 0) {
+    diagnostics.push({ label: "Other types", value: extraTypes.join(", "), tone: "neutral" });
   }
 
   let summary;
@@ -483,7 +644,9 @@ function buildSchemaCard(schema, schemaPass) {
     const invalidLabel = `${pluralize(invalidScriptCount, "invalid JSON-LD block")} ${invalidScriptCount === 1 ? "needs" : "need"} attention.`;
     detail = `${invalidLabel} ${keySummary}`.trim();
   } else if (scriptCount > 0) {
-    summary = "Fix incomplete Schema.org markup";
+    summary = incompleteChecks.length > 0
+      ? `${pluralize(incompleteChecks.length, "schema block")} ${incompleteChecks.length === 1 ? "needs" : "need"} required properties`
+      : "Fix incomplete Schema.org markup";
     if (issues.length > 0) {
       detail = `${issues[0]} ${keySummary}`.trim();
     } else if (validContextCount < scriptCount) {
@@ -506,6 +669,7 @@ function buildSchemaCard(schema, schemaPass) {
     summary,
     detail,
     items,
+    diagnostics,
   };
 }
 
@@ -515,6 +679,9 @@ function buildContentStructureCard(structure) {
   const skippedLevels = Array.isArray(structure.skipped_heading_levels)
     ? structure.skipped_heading_levels
     : [];
+  const landmarks = structure.landmarks && typeof structure.landmarks === "object"
+    ? structure.landmarks
+    : {};
   const densityPct = Math.round((Number(structure.content_density) || 0) * 100);
   const h1Count = Number(structure.h1_count) || 0;
   const listCount = Number(structure.list_count) || 0;
@@ -525,24 +692,16 @@ function buildContentStructureCard(structure) {
 
   const items = [
     {
-      text: `${densityPct}% main density`,
+      text: `${densityPct}% density`,
       tone: densityPct >= 30 && totalWords > 0 ? "pass" : "warn",
-    },
-    {
-      text: structure.has_primary_landmark ? "Primary landmark found" : "Missing <main>/<article>",
-      tone: structure.has_primary_landmark ? "pass" : "fail",
     },
     {
       text: `${h1Count} H1`,
       tone: h1Count === 1 ? "pass" : "warn",
     },
     {
-      text: pluralize(listCount, "list"),
-      tone: listCount > 0 ? "pass" : "neutral",
-    },
-    {
-      text: pluralize(tableCount, "table"),
-      tone: tableCount > 0 ? "pass" : "neutral",
+      text: structure.has_primary_landmark ? "Primary landmark" : "Missing <main>/<article>",
+      tone: structure.has_primary_landmark ? "pass" : "fail",
     },
   ];
 
@@ -550,14 +709,46 @@ function buildContentStructureCard(structure) {
     items.push({ text: pluralize(faqCount, "FAQ"), tone: "pass" });
   }
 
+  const activeLandmarks = Object.entries(landmarks)
+    .filter(([, count]) => Number(count) > 0)
+    .map(([name]) => name);
+
+  const diagnostics = [
+    {
+      label: "Heading hierarchy",
+      value: structure.heading_hierarchy_valid ? "Valid" : "Needs review",
+      tone: structure.heading_hierarchy_valid ? "pass" : "warn",
+    },
+    {
+      label: "Landmarks",
+      value: activeLandmarks.length ? activeLandmarks.join(", ") : "None detected",
+      tone: structure.has_primary_landmark ? "pass" : "fail",
+    },
+    {
+      label: "Main content words",
+      value: `${mainWords}/${totalWords} (${densityPct}%)`,
+      tone: densityPct >= 30 && totalWords > 0 ? "pass" : "warn",
+    },
+    {
+      label: "Structured elements",
+      value: `${pluralize(listCount, "list")} · ${pluralize(tableCount, "table")} · ${pluralize(faqCount, "FAQ")}`,
+      tone: "neutral",
+    },
+  ];
+
   if (skippedLevels.length > 0) {
-    items.push({
-      text: `Skipped headings · ${skippedLevels.join(", ")}`,
+    diagnostics.push({
+      label: "Skipped headings",
+      value: skippedLevels.join(", "),
       tone: "warn",
     });
   }
 
-  const metricsSummary = `${densityPct}% main-content density (${mainWords}/${totalWords} words) · ${h1Count} H1 · ${pluralize(listCount, "list")} · ${pluralize(tableCount, "table")} · ${pluralize(faqCount, "FAQ")}.`;
+  for (const issue of issues) {
+    diagnostics.push({ text: issue, tone: "warn" });
+  }
+
+  const metricsSummary = `${densityPct}% main-content density (${mainWords}/${totalWords} words) · ${h1Count} H1 · ${pluralize(listCount, "list")} · ${pluralize(tableCount, "table")}.`;
   const detail = passed || issues.length === 0
     ? metricsSummary
     : `${issues[0]} ${metricsSummary}`;
@@ -572,6 +763,7 @@ function buildContentStructureCard(structure) {
       : `${pluralize(issues.length || 1, "structural issue")} found`,
     detail,
     items,
+    diagnostics,
   };
 }
 
@@ -592,39 +784,71 @@ function buildProvenanceCard(provenance) {
   }
   if (!hasTimestamp) missingSignals.push("publication or modification date");
 
-  const items = [];
-  if (provenance.canonical_url) {
-    items.push({ text: "Canonical set", tone: "pass" });
-  } else {
-    items.push({ text: "Missing canonical URL", tone: "warn" });
+  const items = [
+    {
+      text: provenance.canonical_url ? "Canonical" : "Missing canonical",
+      tone: provenance.canonical_url ? "pass" : "warn",
+    },
+    {
+      text: authors.length > 0 ? "Author" : publishers.length > 0 ? "Publisher" : "Missing attribution",
+      tone: authors.length > 0 || publishers.length > 0 ? "pass" : "warn",
+    },
+    {
+      text: provenance.modified_date
+        ? "Modified"
+        : provenance.published_date
+          ? "Published"
+          : provenance.last_modified
+            ? "Last-Modified"
+            : "No freshness date",
+      tone: hasTimestamp ? "pass" : "warn",
+    },
+  ];
+
+  const diagnostics = [
+    {
+      label: 'rel="canonical"',
+      value: provenance.canonical_url || "Missing",
+      tone: provenance.canonical_url ? "pass" : "warn",
+    },
+  ];
+
+  if (authors.length > 0) {
+    diagnostics.push({ label: "Authors", value: authors.join(", "), tone: "pass" });
+  }
+  if (publishers.length > 0) {
+    diagnostics.push({ label: "Publishers", value: publishers.join(", "), tone: "pass" });
+  }
+  if (authors.length === 0 && publishers.length === 0) {
+    diagnostics.push({ label: "Attribution", value: "None detected", tone: "warn" });
   }
 
-  if (authors.length > 0 || publishers.length > 0) {
-    for (const author of authors.slice(0, 2)) {
-      items.push({ text: `Author · ${author}`, tone: "pass" });
-    }
-    for (const publisher of publishers.slice(0, 2)) {
-      items.push({ text: `Publisher · ${publisher}`, tone: "pass" });
-    }
-  } else {
-    items.push({ text: "Missing author/publisher", tone: "warn" });
+  if (provenance.published_date) {
+    diagnostics.push({ label: "datePublished", value: provenance.published_date, tone: "pass" });
   }
-
   if (provenance.modified_date) {
-    items.push({ text: `Modified ${provenance.modified_date}`, tone: "pass" });
-  } else if (provenance.published_date) {
-    items.push({ text: `Published ${provenance.published_date}`, tone: "pass" });
-  } else if (provenance.last_modified) {
-    items.push({ text: `Last-Modified ${provenance.last_modified}`, tone: "pass" });
-  } else {
-    items.push({ text: "No freshness date", tone: "warn" });
+    diagnostics.push({ label: "dateModified", value: provenance.modified_date, tone: "pass" });
+  }
+  if (provenance.last_modified) {
+    diagnostics.push({ label: "Last-Modified", value: provenance.last_modified, tone: "pass" });
+  }
+  if (!hasTimestamp) {
+    diagnostics.push({ label: "Freshness date", value: "Missing", tone: "warn" });
   }
 
   if (sameAs.length > 0) {
-    items.push({ text: pluralize(sameAs.length, "sameAs link"), tone: "pass" });
+    diagnostics.push({
+      label: `sameAs (${sameAs.length})`,
+      value: sameAs.join(", "),
+      tone: "pass",
+    });
   }
   if (entityIds.length > 0) {
-    items.push({ text: pluralize(entityIds.length, "entity ID"), tone: "neutral" });
+    diagnostics.push({
+      label: `Entity IDs (${entityIds.length})`,
+      value: entityIds.join(", "),
+      tone: "neutral",
+    });
   }
 
   return {
@@ -639,6 +863,7 @@ function buildProvenanceCard(provenance) {
       ? "Canonical identity, attribution, and timestamps help AI systems verify this page."
       : `Missing: ${missingSignals.join(", ")}.`,
     items,
+    diagnostics,
   };
 }
 
@@ -664,26 +889,48 @@ function buildDiscoveryCard(discovery) {
     const errorSuffix = discovery.error && discovery.error !== "HTTP 404"
       ? `Error (${discovery.error})`
       : "Not found";
-    items.push({ text: `${sitemapPath} · ${errorSuffix}`, tone: discovery.error && discovery.error !== "HTTP 404" ? "fail" : "warn" });
-  }
-
-  items.push({
-    text: sourceLabel,
-    tone: discovery.sitemap_source === "robots" ? "pass" : "neutral",
-  });
-
-  if (discovery.sitemap_type) {
-    items.push({ text: `Type · ${discovery.sitemap_type}`, tone: "neutral" });
-  }
-
-  if (discovery.latest_lastmod) {
-    items.push({ text: `Updated ${discovery.latest_lastmod}`, tone: "pass" });
+    items.push({
+      text: `${sitemapPath} · ${errorSuffix}`,
+      tone: discovery.error && discovery.error !== "HTTP 404" ? "fail" : "warn",
+    });
   }
 
   if (feeds.length > 0) {
-    items.push({ text: `${pluralize(feeds.length, "feed")} detected`, tone: "pass" });
+    items.push({ text: pluralize(feeds.length, "feed"), tone: "pass" });
   } else {
     items.push({ text: "No RSS/Atom feeds", tone: "neutral" });
+  }
+
+  const diagnostics = [
+    {
+      label: "Sitemap source",
+      value: sourceLabel,
+      tone: discovery.sitemap_source === "robots" ? "pass" : "neutral",
+    },
+  ];
+  if (discovery.sitemap_type) {
+    diagnostics.push({ label: "Sitemap type", value: discovery.sitemap_type, tone: "neutral" });
+  }
+  if (discovery.latest_lastmod) {
+    diagnostics.push({ label: "Latest lastmod", value: discovery.latest_lastmod, tone: "pass" });
+  }
+  if (feeds.length > 0) {
+    for (const feed of feeds) {
+      diagnostics.push({
+        label: feed.title || feed.type || "Feed",
+        value: getPathLabel(feed.url),
+        tone: "pass",
+      });
+    }
+  } else {
+    diagnostics.push({ label: "Syndication feeds", value: "None detected", tone: "neutral" });
+  }
+  if (discovery.error) {
+    diagnostics.push({
+      label: "Fetch/parse note",
+      value: discovery.error,
+      tone: discovery.error === "HTTP 404" ? "warn" : "fail",
+    });
   }
 
   let state = "warn";
@@ -722,60 +969,215 @@ function buildDiscoveryCard(discovery) {
     summary,
     detail,
     items,
+    diagnostics,
   };
 }
 
-function assertAuditPayload(data) {
+const AUDIT_PILLARS = Object.freeze([
+  { id: "access", title: "Access & discovery", columns: 3 },
+  { id: "content", title: "Content & trust", columns: 2 },
+]);
+
+const AUDIT_CATEGORY_REGISTRY = Object.freeze([
+  {
+    key: "robots",
+    pillar: "access",
+    icon: "◎",
+    title: "AI crawler access",
+    evaluate(data) {
+      return Boolean(data.robots.passed);
+    },
+    build(section) {
+      return buildRobotsCard(section);
+    },
+  },
+  {
+    key: "discovery",
+    pillar: "access",
+    icon: "❖",
+    title: "Sitemap & feeds",
+    evaluate(data) {
+      return Boolean(data.discovery.passed);
+    },
+    build(section) {
+      return buildDiscoveryCard(section);
+    },
+  },
+  {
+    key: "javascript",
+    pillar: "access",
+    icon: "⌁",
+    title: "JavaScript reliance",
+    evaluate(data) {
+      const js = data.javascript;
+      const jsKnown =
+        js.rendering_available !== false &&
+        js.js_reliant !== null &&
+        js.js_reliant !== undefined;
+      return jsKnown ? !js.js_reliant : null;
+    },
+    build(section, context) {
+      return buildJavaScriptCard(section, context.evaluated !== null, Boolean(context.evaluated));
+    },
+  },
+  {
+    key: "llms",
+    pillar: "content",
+    icon: "≡",
+    title: "LLM guidance",
+    evaluate(data) {
+      return Boolean(data.llms.passed);
+    },
+    build(section) {
+      return buildLlmsCard(section);
+    },
+  },
+  {
+    key: "schema",
+    pillar: "content",
+    icon: "◇",
+    title: "Structured data",
+    evaluate(data) {
+      const schema = data.schema;
+      return typeof schema.passed === "boolean"
+        ? schema.passed
+        : schema.script_count > 0 && schema.invalid_script_count === 0;
+    },
+    build(section, context) {
+      return buildSchemaCard(section, Boolean(context.evaluated));
+    },
+  },
+  {
+    key: "content_structure",
+    pillar: "content",
+    icon: "▤",
+    title: "Content structure",
+    evaluate(data) {
+      return Boolean(data.content_structure.passed);
+    },
+    build(section) {
+      return buildContentStructureCard(section);
+    },
+  },
+  {
+    key: "provenance",
+    pillar: "content",
+    icon: "◈",
+    title: "Provenance & freshness",
+    evaluate(data) {
+      return Boolean(data.provenance.passed);
+    },
+    build(section) {
+      return buildProvenanceCard(section);
+    },
+  },
+]);
+
+function buildErrorFallbackCard(entry, error) {
+  const message = error && error.message ? error.message : "Unexpected data format";
+  return {
+    icon: entry.icon || "!",
+    title: entry.title || entry.key,
+    state: "fail",
+    label: "Render error",
+    summary: "Could not render this check",
+    detail: "Unexpected data was returned for this category. Inspect the raw JSON response below for details.",
+    items: [{ text: "Rendering failed", tone: "fail" }],
+    diagnostics: [{ text: message, tone: "fail" }],
+    category: entry.key,
+    filterStatus: "attention",
+    isErrorCard: true,
+    hasRawJsonLink: true,
+  };
+}
+
+function assertAuditPayload(data, registry = AUDIT_CATEGORY_REGISTRY) {
   if (!data || typeof data !== "object") {
     throw new TypeError("Invalid audit response payload.");
   }
-  const requiredSections = [
-    "robots",
-    "llms",
-    "javascript",
-    "schema",
-    "content_structure",
-    "provenance",
-    "discovery",
-  ];
-  for (const key of requiredSections) {
-    if (!data[key] || typeof data[key] !== "object") {
-      throw new TypeError(`Audit response is missing required "${key}" report section.`);
-    }
+  const hasAnySection = registry.some(
+    (entry) => data[entry.key] && typeof data[entry.key] === "object",
+  );
+  if (!hasAnySection) {
+    throw new TypeError("Audit response is missing all recognized report sections.");
   }
 }
 
-function renderReport(data, doc = document) {
-  assertAuditPayload(data);
+function applyFilter(filter, doc = document) {
+  const normalizedFilter = ["all", "attention", "passed"].includes(filter) ? filter : "all";
 
-  const robotsPass = Boolean(data.robots.passed);
-  const llmsPass = Boolean(data.llms.passed);
-  const jsKnown =
-    data.javascript.rendering_available !== false &&
-    data.javascript.js_reliant !== null &&
-    data.javascript.js_reliant !== undefined;
-  const jsPass = jsKnown && !data.javascript.js_reliant;
-  const schemaPass =
-    typeof data.schema.passed === "boolean"
-      ? data.schema.passed
-      : data.schema.script_count > 0 && data.schema.invalid_script_count === 0;
-  const contentStructurePass = Boolean(data.content_structure.passed);
-  const provenancePass = Boolean(data.provenance.passed);
-  const discoveryPass = Boolean(data.discovery.passed);
+  if (typeof doc.querySelectorAll === "function") {
+    const pills = doc.querySelectorAll("#filter-bar .filter-pill");
+    pills.forEach((pill) => {
+      const pillFilter = pill.getAttribute ? pill.getAttribute("data-filter") : pill.dataset?.filter;
+      const isActive = pillFilter === normalizedFilter;
+      if (typeof pill.setAttribute === "function") {
+        pill.setAttribute("aria-pressed", String(isActive));
+      }
+    });
 
-  const results = [
-    robotsPass,
-    llmsPass,
-    jsKnown ? jsPass : null,
-    schemaPass,
-    contentStructurePass,
-    provenancePass,
-    discoveryPass,
-  ];
-  const evaluated = results.filter((value) => value !== null);
-  const passed = evaluated.filter(Boolean).length;
-  const attention = evaluated.length - passed;
-  const score = evaluated.length ? Math.round((passed / evaluated.length) * 100) : 0;
+    const cards = doc.querySelectorAll("#check-grid .check-card");
+    let visibleCount = 0;
+    cards.forEach((card) => {
+      const cardStatus = card.getAttribute
+        ? card.getAttribute("data-filter-status")
+        : card.dataset?.filterStatus;
+      const shouldShow = normalizedFilter === "all" || cardStatus === normalizedFilter;
+      card.hidden = !shouldShow;
+      if (shouldShow) visibleCount += 1;
+    });
+
+    const sections = doc.querySelectorAll("#check-grid .pillar-section");
+    sections.forEach((section) => {
+      const sectionCards = typeof section.querySelectorAll === "function"
+        ? section.querySelectorAll(".check-card")
+        : [];
+      const anyVisible = Array.from(sectionCards).some((card) => !card.hidden);
+      section.hidden = !anyVisible;
+    });
+
+    const emptyState = doc.querySelector("#filter-empty-state");
+    if (emptyState) {
+      emptyState.hidden = visibleCount > 0;
+    }
+  }
+
+  return normalizedFilter;
+}
+
+function renderReport(data, doc = document, registry = AUDIT_CATEGORY_REGISTRY) {
+  assertAuditPayload(data, registry);
+
+  const outcomes = registry.map((entry) => {
+    try {
+      const sectionData = data[entry.key];
+      if (!sectionData || typeof sectionData !== "object") {
+        throw new TypeError(`Missing or invalid "${entry.key}" report section.`);
+      }
+      const evaluated = entry.evaluate(data);
+      const card = entry.build(sectionData, { evaluated, data });
+      const filterStatus = card.state === "pass" ? "passed" : "attention";
+      return {
+        entry,
+        evaluated,
+        card: { ...card, category: entry.key, filterStatus },
+      };
+    } catch (cardError) {
+      console.error(`Failed to render "${entry.key}" card:`, cardError);
+      return {
+        entry,
+        evaluated: false,
+        card: buildErrorFallbackCard(entry, cardError),
+      };
+    }
+  });
+
+  const evaluatedResults = outcomes
+    .map((outcome) => outcome.evaluated)
+    .filter((value) => value !== null);
+  const passed = evaluatedResults.filter(Boolean).length;
+  const attention = evaluatedResults.length - passed;
+  const score = evaluatedResults.length ? Math.round((passed / evaluatedResults.length) * 100) : 0;
 
   doc.querySelector("#score-value").textContent = score;
   const scoreRing = doc.querySelector("#score-ring");
@@ -798,16 +1200,34 @@ function renderReport(data, doc = document) {
   doc.querySelector("#score-title").textContent = scoreTitle;
   doc.querySelector("#score-description").textContent = scoreDescription;
 
-  const cards = [
-    buildRobotsCard(data.robots),
-    buildLlmsCard(data.llms),
-    buildJavaScriptCard(data.javascript, jsKnown, jsPass),
-    buildSchemaCard(data.schema, schemaPass),
-    buildContentStructureCard(data.content_structure),
-    buildProvenanceCard(data.provenance),
-    buildDiscoveryCard(data.discovery),
-  ];
-  doc.querySelector("#check-grid").innerHTML = cards.map(renderCard).join("");
+  const totalCards = outcomes.length;
+  const passedCardsCount = outcomes.filter((o) => o.card.filterStatus === "passed").length;
+  const attentionCardsCount = totalCards - passedCardsCount;
+
+  const filterCountAll = doc.querySelector("#filter-count-all");
+  const filterCountAttention = doc.querySelector("#filter-count-attention");
+  const filterCountPassed = doc.querySelector("#filter-count-passed");
+  if (filterCountAll) filterCountAll.textContent = String(totalCards);
+  if (filterCountAttention) filterCountAttention.textContent = String(attentionCardsCount);
+  if (filterCountPassed) filterCountPassed.textContent = String(passedCardsCount);
+
+  const sectionsHtml = AUDIT_PILLARS.map((pillar) => {
+    const pillarCards = outcomes
+      .filter((outcome) => outcome.entry.pillar === pillar.id)
+      .map((outcome) => renderCard(outcome.card))
+      .join("");
+    if (!pillarCards) return "";
+    const headingId = `pillar-${pillar.id}`;
+    return `<section class="pillar-section" data-pillar="${escapeHtml(pillar.id)}" aria-labelledby="${escapeHtml(headingId)}">
+      <h3 id="${escapeHtml(headingId)}" class="pillar-heading">${escapeHtml(pillar.title)}</h3>
+      <div class="pillar-grid pillar-grid--${pillar.columns}">${pillarCards}</div>
+    </section>`;
+  }).join("");
+
+  const emptyStateHtml = `<p id="filter-empty-state" class="filter-empty-state" hidden>No checks match this filter.</p>`;
+  doc.querySelector("#check-grid").innerHTML = `${sectionsHtml}${emptyStateHtml}`;
+
+  applyFilter("all", doc);
 }
 
 function initApp(doc = document, win = window, reportRenderer = renderReport) {
@@ -821,6 +1241,7 @@ function initApp(doc = document, win = window, reportRenderer = renderReport) {
   const copyButton = doc.querySelector("#copy-button");
   const reportContent = doc.querySelector("#report-content");
   const scoreCard = doc.querySelector("#score-card");
+  const filterBar = doc.querySelector("#filter-bar");
   const resultUrl = doc.querySelector("#result-url");
   const checkGrid = doc.querySelector("#check-grid");
   const technicalDetails = doc.querySelector("#technical-details");
@@ -888,12 +1309,14 @@ function initApp(doc = document, win = window, reportRenderer = renderReport) {
     try {
       reportRenderer(data, doc);
       if (scoreCard) scoreCard.hidden = false;
+      if (filterBar) filterBar.hidden = false;
       checkGrid.hidden = false;
       statusMessage.className = "status-message success";
       statusMessage.textContent = "Audit complete — here’s how your site performed.";
     } catch (renderError) {
       console.error("Failed to render audit report:", renderError);
       if (scoreCard) scoreCard.hidden = true;
+      if (filterBar) filterBar.hidden = true;
       checkGrid.hidden = true;
       checkGrid.innerHTML = "";
       if (technicalDetails) technicalDetails.open = true;
@@ -960,6 +1383,37 @@ function initApp(doc = document, win = window, reportRenderer = renderReport) {
 
   form.addEventListener("submit", handleSubmit);
 
+  if (filterBar && typeof filterBar.addEventListener === "function") {
+    filterBar.addEventListener("click", (event) => {
+      const target = event?.target;
+      const pill = typeof target?.closest === "function" ? target.closest(".filter-pill") : target;
+      if (!pill) return;
+      const filter = pill.getAttribute ? pill.getAttribute("data-filter") : pill.dataset?.filter;
+      if (filter) {
+        applyFilter(filter, doc);
+      }
+    });
+  }
+
+  if (checkGrid && typeof checkGrid.addEventListener === "function") {
+    checkGrid.addEventListener("click", (event) => {
+      const target = event?.target;
+      const actionButton = typeof target?.closest === "function"
+        ? target.closest('[data-action="inspect-json"]')
+        : target;
+      if (!actionButton) return;
+      if (technicalDetails) {
+        technicalDetails.open = true;
+        if (typeof technicalDetails.scrollIntoView === "function") {
+          technicalDetails.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }
+      if (responseOutput && typeof responseOutput.focus === "function") {
+        responseOutput.focus();
+      }
+    });
+  }
+
   copyButton.addEventListener("click", async () => {
     if (copyButton.disabled || !displayedResponse) return;
 
@@ -991,11 +1445,14 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     DEFAULT_ERROR_MESSAGE,
     RENDER_ERROR_MESSAGE,
+    AUDIT_PILLARS,
+    AUDIT_CATEGORY_REGISTRY,
     normalizeAuditUrl,
     formatApiError,
     escapeHtml,
     pluralize,
     getPathLabel,
+    renderDiagnosticsDrawer,
     renderCard,
     buildRobotsCard,
     buildLlmsCard,
@@ -1004,6 +1461,8 @@ if (typeof module !== "undefined" && module.exports) {
     buildContentStructureCard,
     buildProvenanceCard,
     buildDiscoveryCard,
+    buildErrorFallbackCard,
+    applyFilter,
     renderReport,
     initApp,
   };

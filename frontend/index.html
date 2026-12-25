@@ -81,6 +81,18 @@
             </div>
           </section>
 
+          <div id="filter-bar" class="filter-bar" role="group" aria-label="Filter audit checks">
+            <button type="button" class="filter-pill" data-filter="all" aria-pressed="true">
+              All (<span id="filter-count-all">0</span>)
+            </button>
+            <button type="button" class="filter-pill" data-filter="attention" aria-pressed="false">
+              Needs attention (<span id="filter-count-attention">0</span>)
+            </button>
+            <button type="button" class="filter-pill" data-filter="passed" aria-pressed="false">
+              Passed (<span id="filter-count-passed">0</span>)
+            </button>
+          </div>
+
           <div id="check-grid" class="check-grid"></div>
 
           <details id="technical-details" class="technical-details">
