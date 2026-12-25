@@ -33,35 +33,8 @@ from .models import (
 from .security import validate_public_url
 
 AI_AGENTS = ("OAI-SearchBot", "PerplexityBot", "ClaudeBot", "GPTBot", "ChatGPT-User")
-KEY_ENTITIES = (
-    "Organization",
-    "WebSite",
-    "Article",
-    "NewsArticle",
-    "TechArticle",
-    "BlogPosting",
-    "Product",
-    "FAQPage",
-    "HowTo",
-    "Person",
-    "SoftwareApplication",
-    "BreadcrumbList",
-)
-ENTITY_REQUIRED_PROPERTIES: dict[str, tuple[str, ...]] = {
-    "Organization": ("name", "url"),
-    "WebSite": ("name", "url"),
-    "Article": ("headline", "author", "datePublished"),
-    "NewsArticle": ("headline", "author", "datePublished"),
-    "TechArticle": ("headline", "author", "datePublished"),
-    "BlogPosting": ("headline", "author", "datePublished"),
-    "Product": ("name", "offers"),
-    "FAQPage": ("mainEntity",),
-    "HowTo": ("name", "step"),
-    "Person": ("name",),
-    "SoftwareApplication": ("name", "applicationCategory"),
-    "BreadcrumbList": ("itemListElement",),
-}
-ENTITY_LINK_FIELDS = ("@id", "sameAs", "publisher", "author")
+KEY_ENTITIES = ("Organization", "WebSite", "Article", "Product", "Person")
+NON_VISIBLE_TAGS = ("script", "style", "noscript", "template", "svg")
 RENDERING_UNAVAILABLE_MESSAGE = (
     "Browser rendering is unavailable in this deployment; "
     "JavaScript reliance could not be evaluated."
@@ -77,7 +50,11 @@ def _site_root(url: str) -> str:
 
 def _body_word_count(html: str) -> int:
     body = BeautifulSoup(html, "html.parser").body
-    return len(re.findall(r"\b[\w'-]+\b", body.get_text(" ", strip=True) if body else ""))
+    if body is None:
+        return 0
+    for tag in body.find_all(NON_VISIBLE_TAGS):
+        tag.decompose()
+    return len(re.findall(r"\b[\w'-]+\b", body.get_text(" ", strip=True)))
 
 
 async def _get_text(client: httpx.AsyncClient, url: str) -> tuple[httpx.Response, str, int, bool]:

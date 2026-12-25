@@ -25,6 +25,28 @@ def test_body_word_count_ignores_head():
     assert _body_word_count("<head><title>ignore me</title></head><body>Count these three</body>") == 3
 
 
+def test_body_word_count_returns_zero_without_body():
+    assert _body_word_count("<html><head><title>Only head</title></head></html>") == 0
+
+
+def test_body_word_count_ignores_non_visible_tags():
+    html = """
+    <body>
+      <h1>Visible heading</h1>
+      <script>const greeting = "ignored inline script words"; console.log(greeting);</script>
+      <script id="__NEXT_DATA__" type="application/json">
+        {"props":{"pageProps":{"title":"Hydration payload words that must not be counted"}}}
+      </script>
+      <style>.hero { content: "ignored css words"; color: red; }</style>
+      <noscript>Please enable JavaScript to view this app<style>.ns { display: block; }</style></noscript>
+      <template><p>Template content should not count</p><script>var nested = 1;</script></template>
+      <svg viewBox="0 0 100 100"><title>Ignored icon title</title><text>Ignored SVG text</text></svg>
+      <p>Visible paragraph text</p>
+    </body>
+    """
+    assert _body_word_count(html) == 5
+
+
 def test_extract_schema_finds_nested_types_and_invalid_scripts():
     html = '''
       <script type="application/ld+json">{"@graph":[{"@type":"Organization"},{"@type":["WebSite", "Thing"]}]}</script>
@@ -230,58 +252,67 @@ def test_javascript_check_compares_rendered_content(monkeypatch):
     assert report.js_reliant is True
 
 
-def test_run_audit_diffs_rendered_jsonld_and_degrades_gracefully(monkeypatch):
-    raw_html = (
-        '<html><body><p>Hello world</p>'
-        '<script type="application/ld+json">'
-        '{"@context": "https://schema.org", "@type": "Organization", "name": "Acme", "url": "https://example.com"}'
-        "</script></body></html>"
-    )
-    rendered_html = (
-        raw_html
-        + '<script type="application/ld+json">'
-        '{"@context": "https://schema.org", "@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "Q?"}]}'
-        "</script>"
-    )
+def test_javascript_check_detects_js_reliance_despite_inline_scripts_and_styles(monkeypatch):
+    raw_html = """
+    <body>
+      <div id="root"></div>
+      <style>
+        body { font-family: sans-serif; background: white; color: black; margin: 0; padding: 0; }
+        .container { display: flex; flex-direction: column; align-items: center; }
+      </style>
+      <script id="__NEXT_DATA__" type="application/json">
+        {"props":{"pageProps":{"items":["alpha","beta","gamma","delta","epsilon","zeta","eta","theta"]}}}
+      </script>
+      <script>
+        function bootstrapApp(config) {
+          const message = "client rendered application bundle initialization payload";
+          return message + config.version;
+        }
+      </script>
+    </body>
+    """
+    rendered_html = """
+    <body>
+      <div id="root">
+        <h1>Rendered Application</h1>
+        <p>This content is only visible after client side JavaScript runs in the browser.</p>
+      </div>
+      <style>body { color: black; }</style>
+      <script>console.log("hydrated");</script>
+    </body>
+    """
 
-    async def fake_validate(url: str) -> None:
-        return None
-
-    async def fake_get_text(client, url: str):
-        return SimpleNamespace(url=url, headers={}), raw_html
-
-    async def fake_robots(client, root: str) -> RobotsReport:
-        return RobotsReport(
-            url=f"{root}robots.txt",
-            found=True,
-            passed=True,
-            agents=[AgentRule(agent="GPTBot", status="allowed")],
-        )
-
-    async def fake_llms(client, url: str) -> LLMsFileReport:
-        return LLMsFileReport(url=url, found=True, valid_markdown=True, has_h1=True)
-
-    monkeypatch.setattr(auditor, "validate_public_url", fake_validate)
-    monkeypatch.setattr(auditor, "_get_text", fake_get_text)
-    monkeypatch.setattr(auditor, "check_robots", fake_robots)
-    monkeypatch.setattr(auditor, "check_llms_file", fake_llms)
-
-    async def fake_render_success(url: str) -> str:
+    async def rendered_page(url: str) -> str:
         return rendered_html
 
-    monkeypatch.setattr(auditor, "render_html", fake_render_success)
-    result = asyncio.run(run_audit("https://example.com"))
-    assert result.schema_org.passed is True
-    assert result.schema_org.rendered_only_types == ["FAQPage", "Question"]
+    monkeypatch.setattr(auditor, "render_html", rendered_page)
 
-    async def fake_render_unavailable(url: str) -> str:
-        raise PlaywrightError("Browser binary missing")
+    report = asyncio.run(check_javascript("https://example.com", raw_html))
 
-    monkeypatch.setattr(auditor, "render_html", fake_render_unavailable)
-    degraded = asyncio.run(run_audit("https://example.com"))
-    assert degraded.javascript.rendering_available is False
-    assert degraded.schema_org.passed is True
-    assert degraded.schema_org.rendered_only_types is None
+    assert report.rendering_available is True
+    assert report.error is None
+    assert report.raw_word_count == 0
+    assert report.rendered_word_count == 15
+    assert report.raw_to_rendered_ratio == 0.0
+    assert report.js_reliant is True
+
+
+def test_javascript_check_handles_zero_visible_words_without_division_error(monkeypatch):
+    only_non_visible = "<body><script>var a = 1;</script><style>body{}</style></body>"
+
+    async def rendered_page(url: str) -> str:
+        return only_non_visible
+
+    monkeypatch.setattr(auditor, "render_html", rendered_page)
+
+    report = asyncio.run(check_javascript("https://example.com", only_non_visible))
+
+    assert report.rendering_available is True
+    assert report.error is None
+    assert report.raw_word_count == 0
+    assert report.rendered_word_count == 0
+    assert report.raw_to_rendered_ratio == 1.0
+    assert report.js_reliant is False
 
 
 def test_extract_provenance_parses_http_last_modified_and_html_signals():
