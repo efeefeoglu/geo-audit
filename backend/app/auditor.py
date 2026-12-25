@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -16,9 +17,12 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
 from .config import settings
+from .content_structure import analyze_content_structure
 from .models import (
     AgentRule,
     AuditResponse,
+    DiscoveryReport,
+    FeedLink,
     JavaScriptReport,
     LLMsFileReport,
     LLMsReport,
@@ -52,6 +56,14 @@ BLOCKING_SEARCH_DIRECTIVES = frozenset({"noindex", "noai", "none"})
 BLOCKING_TRAINING_DIRECTIVES = frozenset({"noindex", "noai", "noimageai", "none"})
 _DIRECTIVE_PARAM_PREFIXES = frozenset({"max-snippet", "max-image-preview", "max-video-preview", "unavailable_after"})
 KEY_ENTITIES = ("Organization", "WebSite", "Article", "Product", "Person")
+ALLOWED_LLMS_MEDIA_TYPES = frozenset(
+    {"text/plain", "text/markdown", "text/x-markdown", "application/octet-stream"}
+)
+HTML_MEDIA_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+HTML_BODY_PREFIX_RE = re.compile(
+    r"^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b|<h1\b|<div\b|<section\b|<main\b|<meta\b|<title\b)",
+    re.IGNORECASE,
+)
 RENDERING_UNAVAILABLE_MESSAGE = (
     "Browser rendering is unavailable in this deployment; "
     "JavaScript reliance could not be evaluated."
@@ -70,11 +82,14 @@ def _body_word_count(html: str) -> int:
     return len(re.findall(r"\b[\w'-]+\b", body.get_text(" ", strip=True) if body else ""))
 
 
-async def _get_text(client: httpx.AsyncClient, url: str) -> tuple[httpx.Response, str]:
+async def _get_text(client: httpx.AsyncClient, url: str) -> tuple[httpx.Response, str, int, bool]:
     response = await client.get(url)
     response.raise_for_status()
-    content = response.content[: settings.max_response_bytes]
-    return response, content.decode(response.encoding or "utf-8", errors="replace")
+    raw_content = response.content
+    byte_length = len(raw_content)
+    truncated = byte_length > settings.max_response_bytes
+    content = raw_content[: settings.max_response_bytes]
+    return response, content.decode(response.encoding or "utf-8", errors="replace"), byte_length, truncated
 
 
 def _extract_x_robots_headers(response_headers: httpx.Headers | Mapping[str, str] | None) -> list[str]:
@@ -182,7 +197,7 @@ async def check_robots(
     url = urljoin(root, "robots.txt")
     page_directives = _parse_page_directives(response_headers, html)
     try:
-        _, text = await _get_text(client, url)
+        _, text, _, _ = await _get_text(client, url)
         parser = RobotFileParser()
         parser.set_url(url)
         parser.parse(text.splitlines())
@@ -255,12 +270,104 @@ async def check_robots(
         )
 
 
+def _normalize_media_type(content_type: str | None) -> str | None:
+    if not content_type:
+        return None
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    return media_type or None
+
+
+def _looks_like_html(text: str) -> bool:
+    return bool(HTML_BODY_PREFIX_RE.match(text.lstrip("\ufeff")))
+
+
+def _is_llms_full_url(url: str) -> bool:
+    path = urlsplit(url).path.rstrip("/").lower()
+    return path.endswith("/llms-full.txt") or path == "llms-full.txt"
+
+
+def _analyze_llms_markdown(text: str) -> tuple[bool, bool, int, int]:
+    tokens = MarkdownIt().parse(text)
+    has_h1 = False
+    has_blockquote_summary = False
+    section_count = 0
+    link_count = 0
+    blockquote_depth = 0
+
+    for token in tokens:
+        if token.type == "heading_open":
+            if token.tag == "h1":
+                has_h1 = True
+            elif token.tag == "h2":
+                section_count += 1
+        elif token.type == "blockquote_open":
+            blockquote_depth += 1
+        elif token.type == "blockquote_close":
+            blockquote_depth = max(0, blockquote_depth - 1)
+        elif token.type == "inline":
+            if blockquote_depth > 0 and token.content.strip():
+                has_blockquote_summary = True
+            if token.children:
+                for child in token.children:
+                    if child.type == "link_open" and child.attrGet("href"):
+                        link_count += 1
+
+    return has_h1, has_blockquote_summary, section_count, link_count
+
+
 async def check_llms_file(client: httpx.AsyncClient, url: str) -> LLMsFileReport:
     try:
-        _, text = await _get_text(client, url)
-        tokens = MarkdownIt().parse(text)
-        has_h1 = any(token.type == "heading_open" and token.tag == "h1" for token in tokens)
-        return LLMsFileReport(url=url, found=True, valid_markdown=has_h1, has_h1=has_h1)
+        response, text, byte_length, truncated = await _get_text(client, url)
+        media_type = _normalize_media_type(response.headers.get("content-type"))
+        issues: list[str] = []
+
+        if media_type in HTML_MEDIA_TYPES:
+            issues.append(f"Returned {media_type} instead of Markdown or plain text")
+        elif media_type is not None and media_type not in ALLOWED_LLMS_MEDIA_TYPES:
+            issues.append(f"Unsupported Content-Type '{media_type}'; expected Markdown or plain text")
+        elif _looks_like_html(text):
+            issues.append("Returned HTML document instead of Markdown or plain text")
+
+        if issues:
+            return LLMsFileReport(
+                url=url,
+                found=True,
+                valid_markdown=False,
+                has_h1=False,
+                content_type=media_type,
+                byte_length=byte_length,
+                truncated=truncated,
+                issues=issues,
+            )
+
+        has_h1, has_blockquote_summary, section_count, link_count = _analyze_llms_markdown(text)
+        is_full = _is_llms_full_url(url)
+
+        if not has_h1:
+            issues.append("Missing H1 title heading")
+
+        if is_full:
+            valid_markdown = has_h1
+        else:
+            if not has_blockquote_summary and section_count == 0:
+                issues.append("Missing blockquote summary or H2 section headings")
+            if link_count == 0:
+                issues.append("Missing Markdown links")
+            valid_markdown = has_h1 and (has_blockquote_summary or section_count > 0) and link_count > 0
+
+        return LLMsFileReport(
+            url=url,
+            found=True,
+            valid_markdown=valid_markdown,
+            has_h1=has_h1,
+            content_type=media_type,
+            byte_length=byte_length,
+            truncated=truncated,
+            has_blockquote_summary=has_blockquote_summary,
+            section_count=section_count,
+            link_count=link_count,
+            issues=issues,
+        )
     except httpx.HTTPStatusError as exc:
         return LLMsFileReport(url=url, found=False, valid_markdown=False, has_h1=False, error=f"HTTP {exc.response.status_code}")
     except httpx.HTTPError as exc:
@@ -601,18 +708,197 @@ async def check_javascript(url: str, raw_html: str) -> JavaScriptReport:
     )
 
 
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def _parse_lastmod(value: str) -> datetime | None:
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    normalized = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+    if re.fullmatch(r"\d{4}", normalized):
+        normalized = f"{normalized}-01-01"
+    elif re.fullmatch(r"\d{4}-\d{2}", normalized):
+        normalized = f"{normalized}-01"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def parse_sitemap_xml(xml_text: str) -> tuple[bool, str | None, int, str | None, str | None]:
+    """Safely parse a sitemap XML document.
+
+    Returns (sitemap_valid, sitemap_type, url_count, latest_lastmod, error).
+    """
+    cleaned = xml_text.lstrip("\ufeff").strip()
+    if not cleaned:
+        return False, None, 0, None, "Sitemap XML is empty"
+    if UNSAFE_XML_PATTERN.search(cleaned):
+        return False, None, 0, None, "XML DTD and entity declarations are not allowed"
+
+    try:
+        root = ET.fromstring(cleaned)
+    except ET.ParseError as exc:
+        return False, None, 0, None, f"Malformed XML: {exc}"
+
+    root_tag = _local_tag(root.tag)
+    if root_tag == "urlset":
+        entry_tag = "url"
+    elif root_tag == "sitemapindex":
+        entry_tag = "sitemap"
+    else:
+        return False, None, 0, None, f"Unsupported sitemap root element: {root_tag}"
+
+    url_count = 0
+    latest_dt: datetime | None = None
+    latest_raw: str | None = None
+
+    for child in root:
+        if _local_tag(child.tag) != entry_tag:
+            continue
+        has_loc = False
+        for field in child:
+            field_tag = _local_tag(field.tag)
+            text = (field.text or "").strip()
+            if not text:
+                continue
+            if field_tag == "loc" and not has_loc:
+                url_count += 1
+                has_loc = True
+            elif field_tag == "lastmod":
+                parsed_dt = _parse_lastmod(text)
+                if parsed_dt is not None and (latest_dt is None or parsed_dt > latest_dt):
+                    latest_dt = parsed_dt
+                    latest_raw = text
+
+    return True, root_tag, url_count, latest_raw, None
+
+
+def extract_feeds(html: str, final_url: str) -> list[FeedLink]:
+    head = BeautifulSoup(html, "html.parser").head
+    if head is None:
+        return []
+
+    feeds: list[FeedLink] = []
+    seen_urls: set[str] = set()
+    for link in head.find_all("link"):
+        raw_rel = link.get("rel")
+        if isinstance(raw_rel, str):
+            rel_tokens = {token.lower() for token in raw_rel.split()}
+        elif isinstance(raw_rel, list):
+            rel_tokens = {str(token).lower() for token in raw_rel}
+        else:
+            continue
+        if "alternate" not in rel_tokens:
+            continue
+
+        raw_type = link.get("type")
+        if not isinstance(raw_type, str):
+            continue
+        media_type = raw_type.split(";", 1)[0].strip().lower()
+        if media_type not in FEED_MEDIA_TYPES:
+            continue
+
+        raw_href = link.get("href")
+        if not isinstance(raw_href, str) or not raw_href.strip():
+            continue
+        resolved_url = urljoin(final_url, raw_href.strip())
+        if resolved_url in seen_urls:
+            continue
+        seen_urls.add(resolved_url)
+
+        raw_title = link.get("title")
+        title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+        feeds.append(FeedLink(url=resolved_url, type=media_type, title=title))
+
+    return feeds
+
+
+async def check_discovery(
+    client: httpx.AsyncClient,
+    root: str,
+    final_url: str,
+    raw_html: str,
+    declared_sitemaps: list[str],
+) -> DiscoveryReport:
+    feeds = extract_feeds(raw_html, final_url)
+    if declared_sitemaps:
+        sitemap_url = urljoin(root, declared_sitemaps[0])
+        sitemap_source = "robots"
+    else:
+        sitemap_url = urljoin(root, "sitemap.xml")
+        sitemap_source = "default"
+
+    try:
+        await validate_public_url(sitemap_url)
+        response, xml_text = await _get_text(client, sitemap_url, validate_redirects=True)
+        final_sitemap_url = str(response.url)
+        if final_sitemap_url != sitemap_url:
+            await validate_public_url(final_sitemap_url)
+    except ValueError as exc:
+        return DiscoveryReport(
+            sitemap_url=sitemap_url,
+            sitemap_source=sitemap_source,
+            sitemap_found=False,
+            sitemap_valid=False,
+            feeds=feeds,
+            passed=False,
+            error=str(exc),
+        )
+    except httpx.HTTPStatusError as exc:
+        return DiscoveryReport(
+            sitemap_url=sitemap_url,
+            sitemap_source=sitemap_source,
+            sitemap_found=False,
+            sitemap_valid=False,
+            feeds=feeds,
+            passed=False,
+            error=f"HTTP {exc.response.status_code}",
+        )
+    except httpx.HTTPError as exc:
+        return DiscoveryReport(
+            sitemap_url=sitemap_url,
+            sitemap_source=sitemap_source,
+            sitemap_found=False,
+            sitemap_valid=False,
+            feeds=feeds,
+            passed=False,
+            error=str(exc),
+        )
+
+    sitemap_valid, sitemap_type, url_count, latest_lastmod, parse_error = parse_sitemap_xml(xml_text)
+    passed = sitemap_valid and url_count > 0
+    return DiscoveryReport(
+        sitemap_url=final_sitemap_url,
+        sitemap_source=sitemap_source,
+        sitemap_found=True,
+        sitemap_valid=sitemap_valid,
+        sitemap_type=sitemap_type,
+        url_count=url_count,
+        latest_lastmod=latest_lastmod,
+        feeds=feeds,
+        passed=passed,
+        error=parse_error,
+    )
+
+
 async def run_audit(url: str) -> AuditResponse:
     await validate_public_url(url)
     timeout = httpx.Timeout(settings.request_timeout_seconds)
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers={"User-Agent": settings.user_agent}) as client:
-        raw_response, raw_html = await _get_text(client, url)
+        raw_response, raw_html, _, _ = await _get_text(client, url)
         final_url = str(raw_response.url)
         await validate_public_url(final_url)
         root = _site_root(final_url)
         robots_task = check_robots(client, final_url, raw_response.headers, raw_html)
         llms_tasks = [check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt")]
         javascript_task = check_javascript(final_url, raw_html)
-        robots, *rest = await asyncio.gather(robots_task, *llms_tasks, javascript_task)
+        (robots, discovery), *rest = await asyncio.gather(robots_discovery_task, *llms_tasks, javascript_task)
 
     llms_files = rest[:-1]
     javascript = rest[-1]
@@ -628,5 +914,7 @@ async def run_audit(url: str) -> AuditResponse:
         llms=LLMsReport(passed=any(item.valid_markdown for item in llms_files), files=llms_files),
         javascript=javascript,
         schema=schema_report,
+        content_structure=analyze_content_structure(raw_html),
         provenance=provenance_report,
+        discovery=discovery,
     )

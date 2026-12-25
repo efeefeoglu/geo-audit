@@ -7,10 +7,12 @@ from app import auditor
 from app.auditor import (
     AI_AGENT_CATEGORIES,
     _body_word_count,
+    check_discovery,
     check_javascript,
     check_robots,
     extract_provenance,
     extract_schema,
+    parse_sitemap_xml,
     run_audit,
 )
 from app.main import app
@@ -557,13 +559,19 @@ def test_run_audit_and_api_endpoint_serialize_provenance_without_extra_requests(
     assert report.provenance.same_as == ["https://en.wikipedia.org/wiki/Example"]
     assert report.provenance.entity_ids == ["https://example.com/article#main"]
     assert report.schema_org.key_entities["Person"] is True
-    assert len(requested_urls) == 4
+    assert set(requested_urls) == {
+        "https://example.com/article",
+        "https://example.com/robots.txt",
+        "https://example.com/sitemap.xml",
+        "https://example.com/llms.txt",
+        "https://example.com/llms-full.txt",
+    }
 
     client = TestClient(app)
     response = client.post("/api/audit", json={"url": "https://example.com/article"})
     assert response.status_code == 200
     payload = response.json()
-    for key in ("requested_url", "final_url", "robots", "llms", "javascript", "schema", "provenance"):
+    for key in ("requested_url", "final_url", "robots", "llms", "javascript", "schema", "provenance", "discovery"):
         assert key in payload
     assert payload["provenance"]["passed"] is True
     assert payload["provenance"]["canonical_url"] == "https://example.com/article"
