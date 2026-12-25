@@ -405,3 +405,122 @@ def test_metadata_image_alt_coverage_and_citation_metrics():
     assert any("<title>" in issue for issue in report.issues)
     assert any('meta name="description"' in issue for issue in report.issues)
     assert any("2 of 3 primary-content image(s)" in issue for issue in report.issues)
+
+
+def test_weighted_rag_scorecard_reaches_100_with_full_signals():
+    from app.content_structure import SCORECARD_WEIGHTS
+
+    assert sum(SCORECARD_WEIGHTS.values()) == 100
+
+    html = """
+    <html>
+      <head>
+        <title>Complete RAG Article</title>
+        <meta name="description" content="Complete semantic article with citations and alt text.">
+      </head>
+      <body>
+        <main>
+          <h1>Complete RAG Article</h1>
+          <p>Well-structured primary text designed for clean deterministic retrieval chunks.</p>
+          <img src="architecture.png" alt="Unified DOM pipeline diagram">
+          <blockquote>
+            <p>Normalized DOM snapshots keep retrieval diagnostics consistent.</p>
+            <cite>Geo Audit Specification</cite>
+          </blockquote>
+        </main>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html)
+
+    assert report.passed is True
+    assert report.chunkability_score == 100
+    assert report.score_breakdown == {
+        "semantic_structure": 35,
+        "chunkability": 30,
+        "page_metadata": 20,
+        "citation_media": 15,
+    }
+    assert report.findings == []
+    assert report.issues == []
+
+
+def test_borderline_single_oversized_paragraph_warns_without_failing_strong_article():
+    borderline_paragraph = " ".join(f"word{i}" for i in range(170))
+    short_paragraph = " ".join(f"summary{i}" for i in range(40))
+    html = f"""
+    <html>
+      <head>
+        <title>Long-Form Technical Article</title>
+        <meta name="description" content="Technical deep dive with good section headings.">
+      </head>
+      <body>
+        <main>
+          <h1>Technical Deep Dive</h1>
+          <p>{borderline_paragraph}</p>
+          <h2>Key Takeaways</h2>
+          <p>{short_paragraph}</p>
+        </main>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html)
+
+    assert report.passed is True
+    assert report.chunkability_score == 87
+    assert len(report.findings) == 1
+    assert report.findings[0].code == "oversized_paragraphs"
+    assert report.findings[0].severity == "warning"
+
+
+def test_missing_title_and_empty_raw_main_are_classified_as_errors():
+    html = """
+    <html>
+      <body>
+        <header><nav>Home Docs Pricing About Contact</nav></header>
+        <main></main>
+        <footer>Copyright 2026</footer>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html)
+
+    assert report.passed is False
+    by_code = {finding.code: finding for finding in report.findings}
+    assert by_code["missing_title"].severity == "error"
+    assert by_code["empty_primary_content"].severity == "error"
+    assert by_code["missing_h1"].severity == "error"
+    assert by_code["missing_meta_description"].severity == "warning"
+
+
+def test_settings_env_vars_override_chunkability_thresholds(monkeypatch):
+    from app.config import Settings
+
+    monkeypatch.setenv("GEO_AUDIT_MAX_PARAGRAPH_WORDS", "50")
+    monkeypatch.setenv("GEO_AUDIT_MIN_CONTENT_STRUCTURE_SCORE", "95")
+    custom_settings = Settings()
+
+    paragraph = " ".join(f"word{i}" for i in range(60))
+    html = f"""
+    <html>
+      <head>
+        <title>Custom Threshold Page</title>
+        <meta name="description" content="Testing GEO_AUDIT_* threshold overrides.">
+      </head>
+      <body>
+        <main>
+          <h1>Custom Threshold Page</h1>
+          <p>{paragraph}</p>
+        </main>
+      </body>
+    </html>
+    """
+    default_report = analyze_content_structure(html)
+    strict_report = analyze_content_structure(html, config=custom_settings)
+
+    assert default_report.passed is True
+    assert default_report.oversized_paragraph_count == 0
+    assert strict_report.oversized_paragraph_count == 1
+    assert strict_report.passed is False
+    assert any(f.code == "oversized_paragraphs" and f.severity == "warning" for f in strict_report.findings)
+

@@ -6,6 +6,12 @@ class Settings(BaseSettings):
     browser_timeout_ms: int = 20_000
     max_response_bytes: int = 2_000_000
     user_agent: str = "GeoAuditBot/1.0"
+    min_content_density: float = 0.3
+    max_paragraph_words: int = 150
+    max_words_per_heading: int = 300
+    min_words_for_heading_density: int = 300
+    primary_js_word_ratio: float = 0.5
+    min_content_structure_score: int = 75
 
     model_config = SettingsConfigDict(env_prefix="GEO_AUDIT_", env_file=".env")
 

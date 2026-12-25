@@ -62,6 +62,9 @@ class JavaScriptReport(BaseModel):
     raw_primary_word_count: int | None = None
     rendered_primary_word_count: int | None = None
     primary_raw_to_rendered_ratio: float | None = None
+    raw_primary_heading_count: int | None = None
+    rendered_primary_heading_count: int | None = None
+    primary_heading_parity: bool | None = None
 
 
 class EntityCheck(BaseModel):
@@ -84,6 +87,12 @@ class SchemaReport(BaseModel):
     issues: list[str] = Field(default_factory=list)
 
 
+class ContentStructureFinding(BaseModel):
+    code: str
+    severity: Literal["error", "warning"]
+    message: str
+
+
 class ContentStructureReport(BaseModel):
     landmarks: dict[str, int]
     has_primary_landmark: bool
@@ -99,6 +108,9 @@ class ContentStructureReport(BaseModel):
     content_density: float
     passed: bool
     issues: list[str]
+    chunkability_score: int = 0
+    score_breakdown: dict[str, int] = Field(default_factory=dict)
+    findings: list[ContentStructureFinding] = Field(default_factory=list)
     paragraph_count: int = 0
     max_paragraph_word_count: int = 0
     oversized_paragraph_count: int = 0

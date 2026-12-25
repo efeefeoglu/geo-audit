@@ -16,9 +16,9 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
-from .config import settings
-from .content_extractor import extract_primary_content
+from .config import Settings, settings
 from .content_structure import analyze_content_structure
+from .dom_snapshot import DOMSnapshot, build_dom_snapshot
 from .models import (
     AgentRule,
     AuditResponse,
@@ -113,7 +113,7 @@ def _site_root(url: str) -> str:
 
 
 def _body_word_count(html: str) -> int:
-    return extract_primary_content(html).total_word_count
+    return build_dom_snapshot(html).total_word_count
 
 
 async def _get_text(
@@ -879,7 +879,13 @@ async def render_html(url: str) -> str:
         raise RuntimeError("The browser timed out while rendering the page") from exc
 
 
-async def check_javascript(url: str, raw_html: str) -> tuple[JavaScriptReport, str | None]:
+async def check_javascript(
+    url: str,
+    raw_html: str,
+    *,
+    raw_snapshot: DOMSnapshot | None = None,
+    config: Settings | None = None,
+) -> tuple[JavaScriptReport, str | None]:
     """Compare raw and rendered content without failing the entire audit.
 
     Browser binaries are not available in every serverless runtime. The other
@@ -887,9 +893,11 @@ async def check_javascript(url: str, raw_html: str) -> tuple[JavaScriptReport, s
     partial result instead of allowing Playwright's launch error to become an
     opaque HTTP 500 response.
     """
-    raw_content = extract_primary_content(raw_html)
+    cfg = config if config is not None else settings
+    raw_content = raw_snapshot if raw_snapshot is not None else build_dom_snapshot(raw_html)
     raw_words = raw_content.total_word_count
     raw_primary_words = raw_content.primary_word_count
+    raw_primary_headings = raw_content.primary_heading_count
     try:
         rendered_html = await render_html(url)
     except (PlaywrightError, RuntimeError, OSError):
@@ -904,22 +912,31 @@ async def check_javascript(url: str, raw_html: str) -> tuple[JavaScriptReport, s
                 raw_primary_word_count=raw_primary_words,
                 rendered_primary_word_count=None,
                 primary_raw_to_rendered_ratio=None,
+                raw_primary_heading_count=raw_primary_headings,
+                rendered_primary_heading_count=None,
+                primary_heading_parity=None,
             ),
             None,
         )
 
-    rendered_content = extract_primary_content(rendered_html)
+    rendered_content = build_dom_snapshot(rendered_html)
     rendered_words = rendered_content.total_word_count
     rendered_primary_words = rendered_content.primary_word_count
+    rendered_primary_headings = rendered_content.primary_heading_count
     ratio = raw_words / rendered_words if rendered_words else 1.0
     primary_ratio = (
         raw_primary_words / rendered_primary_words
         if rendered_primary_words
         else 1.0
     )
-    js_reliant = rendered_primary_words > 0 and (
-        raw_primary_words == 0 or primary_ratio < PRIMARY_JS_RELIANCE_THRESHOLD
+    primary_heading_parity = (
+        rendered_primary_headings == 0
+        or raw_primary_headings >= rendered_primary_headings
     )
+    word_reliant = rendered_primary_words > 0 and (
+        raw_primary_words == 0 or primary_ratio < cfg.primary_js_word_ratio
+    )
+    js_reliant = word_reliant or not primary_heading_parity
     return (
         JavaScriptReport(
             raw_word_count=raw_words,
@@ -929,6 +946,9 @@ async def check_javascript(url: str, raw_html: str) -> tuple[JavaScriptReport, s
             raw_primary_word_count=raw_primary_words,
             rendered_primary_word_count=rendered_primary_words,
             primary_raw_to_rendered_ratio=round(primary_ratio, 3),
+            raw_primary_heading_count=raw_primary_headings,
+            rendered_primary_heading_count=rendered_primary_headings,
+            primary_heading_parity=primary_heading_parity,
         ),
         rendered_html,
     )
@@ -1127,9 +1147,10 @@ async def run_audit(url: str) -> AuditResponse:
             discovery_report = await check_discovery(client, root, final_url, raw_html, robots_report.sitemaps)
             return robots_report, discovery_report
 
+        raw_snapshot = build_dom_snapshot(raw_html)
         robots_discovery_task = _robots_and_discovery()
         llms_tasks = [check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt")]
-        javascript_task = check_javascript(final_url, raw_html)
+        javascript_task = check_javascript(final_url, raw_html, raw_snapshot=raw_snapshot)
         (robots, discovery), *rest = await asyncio.gather(robots_discovery_task, *llms_tasks, javascript_task)
 
     llms_files = rest[:-1]
@@ -1147,7 +1168,7 @@ async def run_audit(url: str) -> AuditResponse:
         llms=LLMsReport(passed=any(item.valid_markdown for item in llms_files), files=llms_files),
         javascript=javascript,
         schema=schema_report,
-        content_structure=analyze_content_structure(raw_html),
+        content_structure=analyze_content_structure(raw_snapshot),
         provenance=provenance_report,
         discovery=discovery,
     )

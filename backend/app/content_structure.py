@@ -1,26 +1,49 @@
-from bs4 import BeautifulSoup, Tag
+from bs4 import Tag
 
-from .content_extractor import (
-    BOILERPLATE_TAGS,
-    NON_CONTENT_TAGS,
+from .config import Settings, settings
+from .dom_snapshot import (
+    DOMSnapshot,
+    HEADING_TAGS,
+    LANDMARK_TAGS,
     PRIMARY_LANDMARK_TAGS,
-    WORD_RE,
+    build_dom_snapshot,
     count_visible_words,
-    extract_primary_content,
-    get_visible_text,
     is_excluded_node,
-    iter_primary_elements,
 )
-from .models import ContentStructureReport
+from .models import ContentStructureFinding, ContentStructureReport
 
-LANDMARK_TAGS = ("main", "article", "section", "header", "nav", "footer", "aside")
-HEADING_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 LIST_TAGS = ("ul", "ol", "dl")
 DECORATIVE_IMAGE_ROLES = frozenset({"presentation", "none"})
-MIN_CONTENT_DENSITY = 0.3
-MAX_PARAGRAPH_WORDS = 150
-MIN_WORDS_FOR_HEADING_DENSITY = 300
-MAX_WORDS_PER_HEADING = 300
+
+# Weighted deterministic RAG chunkability scorecard (total = 100 points).
+#
+# Group 1 — Semantic structure (35 pts):
+#   - Primary landmark (<main> or <article>): 10 pts
+#   - Single visible <h1>: 10 pts (4 pts if multiple <h1>, 0 if missing)
+#   - Heading hierarchy without skipped levels: 5 pts (2 pts for 1 skip, 0 for 2+)
+#   - Content density & readable primary text: 10 pts (proportional below threshold, 0 if empty)
+#
+# Group 2 — Chunkability (30 pts):
+#   - Paragraph length (<= max_paragraph_words): 15 pts
+#       (7 pts for 1 borderline paragraph <= 1.25x limit,
+#        4 pts if max <= 1.5x limit, 0 pts for severe walls of text)
+#   - Words per heading (<= max_words_per_heading, exempt below min_words_for_heading_density):
+#       15 pts (0 pts if long content has no headings or exceeds max_words_per_heading)
+#
+# Group 3 — Page metadata (20 pts):
+#   - Non-empty <title> in <head>: 12 pts
+#   - Non-empty <meta name="description"> in <head>: 8 pts
+#
+# Group 4 — Citation & media readiness (15 pts):
+#   - Primary-content <img> alt coverage: 10 pts (full credit if 0 non-decorative images)
+#   - Citation elements (<blockquote> / <cite>): 5 pts (5 if both, 3 if either, 0 if neither)
+SCORECARD_WEIGHTS: dict[str, int] = {
+    "semantic_structure": 35,
+    "chunkability": 30,
+    "page_metadata": 20,
+    "citation_media": 15,
+}
+assert sum(SCORECARD_WEIGHTS.values()) == 100
 
 
 def _is_decorative_image(img: Tag) -> bool:
@@ -34,55 +57,124 @@ def _is_decorative_image(img: Tag) -> bool:
     return bool(tokens & DECORATIVE_IMAGE_ROLES)
 
 
-def _has_head_metadata(soup: BeautifulSoup) -> tuple[bool, bool]:
-    head = soup.head
-    if head is None:
-        return False, False
+def _score_semantic_structure(
+    *,
+    has_primary_landmark: bool,
+    h1_count: int,
+    skipped_heading_count: int,
+    total_word_count: int,
+    main_content_word_count: int,
+    content_density: float,
+    min_content_density: float,
+) -> int:
+    score = 0
+    if has_primary_landmark:
+        score += 10
 
-    has_title = any(
-        bool(title.get_text(" ", strip=True))
-        for title in head.find_all("title")
-    )
+    if h1_count == 1:
+        score += 10
+    elif h1_count > 1:
+        score += 4
 
-    has_meta_description = False
-    for meta in head.find_all("meta"):
-        name = meta.get("name")
-        if isinstance(name, str) and name.strip().lower() == "description":
-            content = meta.get("content")
-            if isinstance(content, str) and content.strip():
-                has_meta_description = True
-                break
+    if skipped_heading_count == 0:
+        score += 5
+    elif skipped_heading_count == 1:
+        score += 2
 
-    return has_title, has_meta_description
+    if total_word_count > 0 and main_content_word_count > 0:
+        if min_content_density <= 0 or content_density >= min_content_density:
+            score += 10
+        else:
+            score += round(10 * (content_density / min_content_density))
+
+    return min(score, SCORECARD_WEIGHTS["semantic_structure"])
 
 
-def analyze_content_structure(raw_html: str) -> ContentStructureReport:
-    """Deterministically evaluate semantic HTML structure, chunkability, and content density."""
-    extracted = extract_primary_content(raw_html)
-    scope = extracted.body_scope
-    primary_excluded = extracted.primary_excluded_tags
+def _score_chunkability(
+    *,
+    oversized_paragraph_count: int,
+    max_paragraph_word_count: int,
+    max_paragraph_words: int,
+    main_content_word_count: int,
+    min_words_for_heading_density: int,
+    total_heading_count: int,
+    words_per_heading: float | None,
+    max_words_per_heading: int,
+) -> int:
+    if oversized_paragraph_count == 0:
+        paragraph_score = 15
+    elif (
+        oversized_paragraph_count == 1
+        and max_paragraph_word_count <= int(max_paragraph_words * 1.25)
+    ):
+        paragraph_score = 7
+    elif max_paragraph_word_count <= int(max_paragraph_words * 1.5):
+        paragraph_score = 4
+    else:
+        paragraph_score = 0
 
-    landmarks = {
-        tag: sum(
-            1
-            for node in scope.find_all(tag)
-            if not is_excluded_node(node, excluded_tags=NON_CONTENT_TAGS)
-        )
-        for tag in LANDMARK_TAGS
-    }
+    if main_content_word_count < min_words_for_heading_density:
+        heading_density_score = 15
+    elif total_heading_count == 0:
+        heading_density_score = 0
+    elif words_per_heading is not None and words_per_heading <= max_words_per_heading:
+        heading_density_score = 15
+    else:
+        heading_density_score = 0
+
+    return min(paragraph_score + heading_density_score, SCORECARD_WEIGHTS["chunkability"])
+
+
+def _score_page_metadata(*, has_title: bool, has_meta_description: bool) -> int:
+    score = 0
+    if has_title:
+        score += 12
+    if has_meta_description:
+        score += 8
+    return min(score, SCORECARD_WEIGHTS["page_metadata"])
+
+
+def _score_citation_media(
+    *,
+    image_count: int,
+    image_alt_coverage: float | None,
+    blockquote_count: int,
+    cite_count: int,
+) -> int:
+    if image_count == 0:
+        media_score = 10
+    else:
+        media_score = round(10 * (image_alt_coverage or 0.0))
+
+    if blockquote_count > 0 and cite_count > 0:
+        citation_score = 5
+    elif blockquote_count > 0 or cite_count > 0:
+        citation_score = 3
+    else:
+        citation_score = 0
+
+    return min(media_score + citation_score, SCORECARD_WEIGHTS["citation_media"])
+
+
+def analyze_content_structure(
+    source: str | DOMSnapshot,
+    *,
+    config: Settings | None = None,
+) -> ContentStructureReport:
+    """Deterministically evaluate semantic HTML structure, RAG chunkability scorecard, and severity tiers."""
+    cfg = config if config is not None else settings
+    snapshot = source if isinstance(source, DOMSnapshot) else build_dom_snapshot(source)
+    primary_excluded = snapshot.primary_excluded_tags
+
+    landmarks = {tag: snapshot.landmarks.get(tag, 0) for tag in LANDMARK_TAGS}
     has_primary_landmark = any(landmarks[tag] > 0 for tag in PRIMARY_LANDMARK_TAGS)
 
     heading_counts = {tag: 0 for tag in HEADING_TAGS}
     skipped_heading_levels: list[str] = []
     prev_level: int | None = None
-    for heading in iter_primary_elements(extracted, HEADING_TAGS):
-        tag_name = heading.name
-        if tag_name not in heading_counts:
-            continue
-        if not get_visible_text(heading, primary_excluded):
-            continue
+    for level, _ in snapshot.primary_headings:
+        tag_name = f"h{level}"
         heading_counts[tag_name] += 1
-        level = int(tag_name[1])
         if prev_level is not None and level > prev_level + 1:
             skipped_heading_levels.append(f"h{prev_level} -> h{level}")
         prev_level = level
@@ -90,10 +182,10 @@ def analyze_content_structure(raw_html: str) -> ContentStructureReport:
     h1_count = heading_counts["h1"]
     heading_hierarchy_valid = h1_count == 1 and not skipped_heading_levels
 
-    list_count = len(iter_primary_elements(extracted, LIST_TAGS))
+    list_count = len(snapshot.iter_primary_elements(LIST_TAGS))
     data_table_count = sum(
         1
-        for table in iter_primary_elements(extracted, "table")
+        for table in snapshot.iter_primary_elements("table")
         if any(
             not is_excluded_node(cell, excluded_tags=primary_excluded)
             for cell in table.find_all(["th", "thead"])
@@ -101,15 +193,15 @@ def analyze_content_structure(raw_html: str) -> ContentStructureReport:
     )
     faq_count = sum(
         1
-        for details in iter_primary_elements(extracted, "details")
+        for details in snapshot.iter_primary_elements("details")
         if any(
             not is_excluded_node(summary, excluded_tags=primary_excluded)
             for summary in details.find_all("summary")
         )
     )
 
-    total_word_count = extracted.total_word_count
-    main_content_word_count = extracted.primary_word_count
+    total_word_count = snapshot.total_word_count
+    main_content_word_count = snapshot.primary_word_count
     content_density = (
         round(main_content_word_count / total_word_count, 3)
         if total_word_count > 0
@@ -118,13 +210,13 @@ def analyze_content_structure(raw_html: str) -> ContentStructureReport:
 
     paragraph_word_counts = [
         count
-        for p in iter_primary_elements(extracted, "p")
+        for p in snapshot.iter_primary_elements("p")
         if (count := count_visible_words(p, primary_excluded)) > 0
     ]
     paragraph_count = len(paragraph_word_counts)
     max_paragraph_word_count = max(paragraph_word_counts, default=0)
     oversized_paragraph_count = sum(
-        1 for count in paragraph_word_counts if count > MAX_PARAGRAPH_WORDS
+        1 for count in paragraph_word_counts if count > cfg.max_paragraph_words
     )
 
     total_heading_count = sum(heading_counts.values())
@@ -134,11 +226,12 @@ def analyze_content_structure(raw_html: str) -> ContentStructureReport:
         else None
     )
 
-    has_title, has_meta_description = _has_head_metadata(extracted.soup)
+    has_title = snapshot.head_metadata.has_title
+    has_meta_description = snapshot.head_metadata.has_meta_description
 
     primary_images = [
         img
-        for img in iter_primary_elements(extracted, "img")
+        for img in snapshot.iter_primary_elements("img")
         if not _is_decorative_image(img)
     ]
     image_count = len(primary_images)
@@ -151,55 +244,170 @@ def analyze_content_structure(raw_html: str) -> ContentStructureReport:
         round(images_with_alt_count / image_count, 3) if image_count > 0 else None
     )
 
-    blockquote_count = len(iter_primary_elements(extracted, "blockquote"))
-    cite_count = len(iter_primary_elements(extracted, "cite"))
+    blockquote_count = len(snapshot.iter_primary_elements("blockquote"))
+    cite_count = len(snapshot.iter_primary_elements("cite"))
 
-    issues: list[str] = []
+    findings: list[ContentStructureFinding] = []
     if not has_primary_landmark:
-        issues.append("Missing primary semantic landmark (<main> or <article>).")
+        findings.append(
+            ContentStructureFinding(
+                code="missing_primary_landmark",
+                severity="error",
+                message="Missing primary semantic landmark (<main> or <article>).",
+            )
+        )
     if h1_count == 0:
-        issues.append("Missing an <h1> heading to define the main page topic.")
+        findings.append(
+            ContentStructureFinding(
+                code="missing_h1",
+                severity="error",
+                message="Missing an <h1> heading to define the main page topic.",
+            )
+        )
     elif h1_count > 1:
-        issues.append(
-            f"Found {h1_count} <h1> headings; use a single <h1> for the primary page title."
+        findings.append(
+            ContentStructureFinding(
+                code="multiple_h1",
+                severity="warning",
+                message=(
+                    f"Found {h1_count} <h1> headings; use a single <h1> for the primary page title."
+                ),
+            )
         )
     if skipped_heading_levels:
-        issues.append(
-            f"Skipped heading level(s) detected: {', '.join(skipped_heading_levels)}."
+        findings.append(
+            ContentStructureFinding(
+                code="skipped_heading_levels",
+                severity="warning",
+                message=f"Skipped heading level(s) detected: {', '.join(skipped_heading_levels)}.",
+            )
         )
     if total_word_count == 0:
-        issues.append("No readable body text was found in the raw HTML.")
-    elif content_density < MIN_CONTENT_DENSITY:
-        issues.append(
-            f"Low main-content word density ({round(content_density * 100)}%); "
-            "reduce boilerplate outside <main> or <article>."
+        findings.append(
+            ContentStructureFinding(
+                code="no_readable_text",
+                severity="error",
+                message="No readable body text was found in the raw HTML.",
+            )
+        )
+    elif main_content_word_count == 0:
+        findings.append(
+            ContentStructureFinding(
+                code="empty_primary_content",
+                severity="error",
+                message="Primary content scope (<main>/<article>) contains no readable text.",
+            )
+        )
+    elif content_density < cfg.min_content_density:
+        findings.append(
+            ContentStructureFinding(
+                code="low_content_density",
+                severity="warning",
+                message=(
+                    f"Low main-content word density ({round(content_density * 100)}%); "
+                    "reduce boilerplate outside <main> or <article>."
+                ),
+            )
         )
     if oversized_paragraph_count > 0:
-        issues.append(
-            f"Found {oversized_paragraph_count} oversized paragraph(s) exceeding "
-            f"{MAX_PARAGRAPH_WORDS} words (max {max_paragraph_word_count} words); "
-            "break walls of text into shorter chunks."
-        )
-    if main_content_word_count >= MIN_WORDS_FOR_HEADING_DENSITY:
-        if total_heading_count == 0:
-            issues.append(
-                f"Long primary content ({main_content_word_count} words) has no headings; "
-                f"add section headings at least every {MAX_WORDS_PER_HEADING} words."
+        findings.append(
+            ContentStructureFinding(
+                code="oversized_paragraphs",
+                severity="warning",
+                message=(
+                    f"Found {oversized_paragraph_count} oversized paragraph(s) exceeding "
+                    f"{cfg.max_paragraph_words} words (max {max_paragraph_word_count} words); "
+                    "break walls of text into shorter chunks."
+                ),
             )
-        elif words_per_heading is not None and words_per_heading > MAX_WORDS_PER_HEADING:
-            issues.append(
-                f"High words-per-heading ratio ({words_per_heading} words/heading, "
-                f"target <= {MAX_WORDS_PER_HEADING}); add subheadings to improve RAG chunkability."
+        )
+    if main_content_word_count >= cfg.min_words_for_heading_density:
+        if total_heading_count == 0:
+            findings.append(
+                ContentStructureFinding(
+                    code="missing_headings_in_long_content",
+                    severity="warning",
+                    message=(
+                        f"Long primary content ({main_content_word_count} words) has no headings; "
+                        f"add section headings at least every {cfg.max_words_per_heading} words."
+                    ),
+                )
+            )
+        elif words_per_heading is not None and words_per_heading > cfg.max_words_per_heading:
+            findings.append(
+                ContentStructureFinding(
+                    code="high_words_per_heading",
+                    severity="warning",
+                    message=(
+                        f"High words-per-heading ratio ({words_per_heading} words/heading, "
+                        f"target <= {cfg.max_words_per_heading}); add subheadings to improve RAG chunkability."
+                    ),
+                )
             )
     if not has_title:
-        issues.append("Missing a non-empty <title> element in <head>.")
+        findings.append(
+            ContentStructureFinding(
+                code="missing_title",
+                severity="error",
+                message="Missing a non-empty <title> element in <head>.",
+            )
+        )
     if not has_meta_description:
-        issues.append('Missing a non-empty <meta name="description"> tag in <head>.')
+        findings.append(
+            ContentStructureFinding(
+                code="missing_meta_description",
+                severity="warning",
+                message='Missing a non-empty <meta name="description"> tag in <head>.',
+            )
+        )
     if image_count > 0 and images_with_alt_count < image_count:
         missing_alt = image_count - images_with_alt_count
-        issues.append(
-            f"{missing_alt} of {image_count} primary-content image(s) are missing non-empty alt text."
+        findings.append(
+            ContentStructureFinding(
+                code="missing_image_alt",
+                severity="warning",
+                message=(
+                    f"{missing_alt} of {image_count} primary-content image(s) are missing non-empty alt text."
+                ),
+            )
         )
+
+    score_breakdown = {
+        "semantic_structure": _score_semantic_structure(
+            has_primary_landmark=has_primary_landmark,
+            h1_count=h1_count,
+            skipped_heading_count=len(skipped_heading_levels),
+            total_word_count=total_word_count,
+            main_content_word_count=main_content_word_count,
+            content_density=content_density,
+            min_content_density=cfg.min_content_density,
+        ),
+        "chunkability": _score_chunkability(
+            oversized_paragraph_count=oversized_paragraph_count,
+            max_paragraph_word_count=max_paragraph_word_count,
+            max_paragraph_words=cfg.max_paragraph_words,
+            main_content_word_count=main_content_word_count,
+            min_words_for_heading_density=cfg.min_words_for_heading_density,
+            total_heading_count=total_heading_count,
+            words_per_heading=words_per_heading,
+            max_words_per_heading=cfg.max_words_per_heading,
+        ),
+        "page_metadata": _score_page_metadata(
+            has_title=has_title,
+            has_meta_description=has_meta_description,
+        ),
+        "citation_media": _score_citation_media(
+            image_count=image_count,
+            image_alt_coverage=image_alt_coverage,
+            blockquote_count=blockquote_count,
+            cite_count=cite_count,
+        ),
+    }
+    chunkability_score = sum(score_breakdown.values())
+
+    has_errors = any(finding.severity == "error" for finding in findings)
+    passed = (not has_errors) and (chunkability_score >= cfg.min_content_structure_score)
+    issues = [finding.message for finding in findings]
 
     return ContentStructureReport(
         landmarks=landmarks,
@@ -214,8 +422,11 @@ def analyze_content_structure(raw_html: str) -> ContentStructureReport:
         total_word_count=total_word_count,
         main_content_word_count=main_content_word_count,
         content_density=content_density,
-        passed=len(issues) == 0,
+        passed=passed,
         issues=issues,
+        chunkability_score=chunkability_score,
+        score_breakdown=score_breakdown,
+        findings=findings,
         paragraph_count=paragraph_count,
         max_paragraph_word_count=max_paragraph_word_count,
         oversized_paragraph_count=oversized_paragraph_count,
