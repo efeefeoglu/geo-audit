@@ -14,6 +14,7 @@ from markdown_it import MarkdownIt
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
+from protego import Protego
 
 from .config import Settings, settings
 from .content_structure import analyze_content_structure
@@ -21,6 +22,7 @@ from .dom_snapshot import DOMSnapshot, build_dom_snapshot
 from .models import (
     AgentRule,
     AuditResponse,
+    CrawlAccessReport,
     DiscoveryReport,
     EntityCheck,
     FeedLink,
@@ -98,6 +100,8 @@ HTML_BODY_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 FEED_MEDIA_TYPES = frozenset({"application/rss+xml", "application/atom+xml", "application/feed+json"})
+REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+MAX_REDIRECT_HOPS = 10
 MAX_SITEMAP_REDIRECTS = 5
 UNSAFE_XML_PATTERN = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 NON_VISIBLE_TAGS = ("script", "style", "noscript", "template", "svg")
@@ -311,21 +315,26 @@ async def check_robots(
     waf_detected = bool(barriers)
     page_directives = _parse_page_directives(response_headers, html, response_history=history_list)
     try:
-        _, text, _, _ = await _get_text(client, url)
-        parser = RobotsTxtParser(text)
+        _, text, _, _ = await _get_text(client, url, validate_redirects=True)
+        cleaned_text = text.lstrip("\ufeff")
+        protego_parser = Protego.parse(cleaned_text)
+        rule_inspector = RobotsTxtParser(cleaned_text)
         agents: list[AgentRule] = []
         for agent in AI_AGENTS:
-            match = parser.evaluate(agent, target_url)
+            allowed = protego_parser.can_fetch(target_url, agent)
+            match = rule_inspector.evaluate(agent, target_url)
+            matched_rule = match.matched_rule if match.allowed == allowed else None
+            matched_group = match.matched_group if match.allowed == allowed else None
             agents.append(
                 AgentRule(
                     agent=agent,
-                    status="allowed" if match.allowed else "blocked",
+                    status="allowed" if allowed else "blocked",
                     category=AI_AGENT_CATEGORIES[agent],
-                    matched_rule=match.matched_rule,
-                    matched_group=match.matched_group,
+                    matched_rule=matched_rule,
+                    matched_group=matched_group,
                 )
             )
-        sitemaps = [entry.strip() for entry in parser.sitemaps if entry and entry.strip()]
+        sitemaps = [entry.strip() for entry in protego_parser.sitemaps if entry and entry.strip()]
         passed, search_passed, training_passed = _evaluate_robots_pass(agents, page_directives, barriers)
         return RobotsReport(
             url=url,
@@ -341,6 +350,26 @@ async def check_robots(
             redirect_hops=redirect_hops,
             waf_detected=waf_detected,
             waf_barriers=barriers,
+        )
+    except ValueError as exc:
+        agents = [
+            AgentRule(agent=agent, status="unknown", category=AI_AGENT_CATEGORIES[agent])
+            for agent in AI_AGENTS
+        ]
+        return RobotsReport(
+            url=url,
+            found=False,
+            passed=False,
+            agents=agents,
+            evaluated_url=target_url,
+            search_passed=False,
+            training_passed=False,
+            page_directives=page_directives,
+            redirect_count=len(redirect_hops),
+            redirect_hops=redirect_hops,
+            waf_detected=waf_detected,
+            waf_barriers=barriers,
+            error=str(exc),
         )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
@@ -451,7 +480,7 @@ def _analyze_llms_markdown(text: str) -> tuple[bool, bool, int, int]:
 
 async def check_llms_file(client: httpx.AsyncClient, url: str) -> LLMsFileReport:
     try:
-        response, text, byte_length, truncated = await _get_text(client, url)
+        response, text, byte_length, truncated = await _get_text(client, url, validate_redirects=True)
         media_type = _normalize_media_type(response.headers.get("content-type"))
         issues: list[str] = []
 
@@ -502,6 +531,8 @@ async def check_llms_file(client: httpx.AsyncClient, url: str) -> LLMsFileReport
             link_count=link_count,
             issues=issues,
         )
+    except ValueError as exc:
+        return LLMsFileReport(url=url, found=False, valid_markdown=False, has_h1=False, error=str(exc))
     except httpx.HTTPStatusError as exc:
         return LLMsFileReport(url=url, found=False, valid_markdown=False, has_h1=False, error=f"HTTP {exc.response.status_code}")
     except httpx.HTTPError as exc:
@@ -1209,33 +1240,114 @@ async def check_discovery(
     )
 
 
+def _merge_waf_barriers(existing: list[WafBarrier], incoming: Iterable[WafBarrier]) -> None:
+    for barrier in incoming:
+        if barrier not in existing:
+            existing.append(barrier)
+
+
+async def _fetch_with_redirect_control(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    max_redirects: int | None = None,
+) -> tuple[httpx.Response, str, list[httpx.Response], CrawlAccessReport]:
+    """Walk redirects hop-by-hop with SSRF validation, loop detection, and WAF inspection."""
+    hop_limit = max_redirects if max_redirects is not None else min(MAX_REDIRECT_HOPS, settings.max_redirect_hops)
+    current_url = url
+    visited_urls: set[str] = {current_url}
+    redirect_hops: list[RedirectHop] = []
+    hop_responses: list[httpx.Response] = []
+    waf_barriers: list[WafBarrier] = []
+    redirect_loop = False
+    max_hops_exceeded = False
+    access_error: str | None = None
+
+    while True:
+        try:
+            response, raw_html, _, _ = await _get_text(client, current_url)
+        except httpx.HTTPStatusError as exc:
+            response = exc.response
+            hop_url = str(response.url) if getattr(response, "request", None) is not None else current_url
+            location = response.headers.get("location")
+
+            if response.status_code in REDIRECT_STATUS_CODES and location:
+                _merge_waf_barriers(waf_barriers, detect_waf_barriers(response))
+                next_url = urljoin(hop_url, location.strip())
+                redirect_hops.append(
+                    RedirectHop(
+                        url=hop_url,
+                        status_code=int(response.status_code),
+                        location=location,
+                        x_robots_tag=_extract_x_robots_headers(response.headers),
+                    )
+                )
+                hop_responses.append(response)
+
+                if next_url in visited_urls:
+                    redirect_loop = True
+                    access_error = f"Redirect loop detected: {next_url}"
+                    raw_html, _, _ = _decode_response_text(response)
+                    final_url = hop_url
+                    break
+
+                if len(redirect_hops) >= hop_limit:
+                    max_hops_exceeded = True
+                    access_error = f"Exceeded maximum redirect hops ({hop_limit})"
+                    raw_html, _, _ = _decode_response_text(response)
+                    final_url = hop_url
+                    break
+
+                await validate_public_url(next_url)
+                visited_urls.add(next_url)
+                current_url = next_url
+                continue
+
+            raw_html, _, _ = _decode_response_text(response)
+            detected = detect_waf_barriers(response, raw_html)
+            _merge_waf_barriers(waf_barriers, detected)
+            if response.status_code >= 400 and not waf_barriers:
+                raise
+            final_url = hop_url
+            break
+
+        hop_url = str(response.url) if getattr(response, "url", None) is not None else current_url
+        detected = detect_waf_barriers(response, raw_html)
+        _merge_waf_barriers(waf_barriers, detected)
+        final_url = hop_url
+        break
+
+    waf_detected = bool(waf_barriers)
+    crawl_access = CrawlAccessReport(
+        initial_url=url,
+        final_url=final_url,
+        final_status_code=int(getattr(response, "status_code", 200)),
+        redirect_count=len(redirect_hops),
+        redirect_hops=redirect_hops,
+        redirect_loop=redirect_loop,
+        max_hops_exceeded=max_hops_exceeded,
+        waf_detected=waf_detected,
+        waf_barriers=waf_barriers,
+        passed=not redirect_loop and not max_hops_exceeded and not waf_detected,
+        error=access_error,
+    )
+    return response, raw_html, hop_responses, crawl_access
+
+
 async def run_audit(url: str) -> AuditResponse:
     await validate_public_url(url)
     timeout = httpx.Timeout(settings.request_timeout_seconds)
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers={"User-Agent": settings.user_agent}) as client:
-        waf_barriers: list[WafBarrier] = []
-        try:
-            raw_response, raw_html, _, _ = await _get_text(client, url)
-        except httpx.HTTPStatusError as exc:
-            err_response = exc.response
-            err_html, _, _ = _decode_response_text(err_response)
-            detected = detect_waf_barriers(err_response, err_html)
-            if not detected:
-                raise
-            raw_response = err_response
-            raw_html = err_html
-            waf_barriers = detected
-        else:
-            waf_barriers = detect_waf_barriers(raw_response, raw_html)
-
-        response_history = list(getattr(raw_response, "history", []) or [])
-        for hop in response_history:
-            for barrier in detect_waf_barriers(hop):
-                if barrier not in waf_barriers:
-                    waf_barriers.append(barrier)
-
-        final_url = str(raw_response.url)
-        await validate_public_url(final_url)
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=False,
+        headers={"User-Agent": settings.user_agent},
+    ) as client:
+        raw_response, raw_html, response_history, crawl_access = await _fetch_with_redirect_control(
+            client,
+            url,
+        )
+        waf_barriers = list(crawl_access.waf_barriers)
+        final_url = crawl_access.final_url
         root = _site_root(final_url)
 
         async def _robots_and_discovery() -> tuple[RobotsReport, DiscoveryReport]:
@@ -1266,6 +1378,7 @@ async def run_audit(url: str) -> AuditResponse:
         requested_url=url,
         final_url=final_url,
         robots=robots,
+        crawl_access=crawl_access,
         llms=LLMsReport(passed=any(item.valid_markdown for item in llms_files), files=llms_files),
         javascript=javascript,
         schema=schema_report,

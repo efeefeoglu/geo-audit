@@ -1939,5 +1939,296 @@ def test_plain_http_403_still_returns_502_and_normal_page_has_no_waf_false_posit
     assert report.robots.waf_detected is False
     assert report.robots.waf_barriers == []
     assert report.robots.passed is True
+    assert report.crawl_access.waf_detected is False
+    assert report.crawl_access.waf_barriers == []
+    assert report.crawl_access.passed is True
+
+
+def test_check_robots_uses_protego_for_rfc9309_regressions(monkeypatch):
+    parse_calls: list[str] = []
+    original_parse = auditor.Protego.parse
+
+    def spy_parse(content: str):
+        parse_calls.append(content)
+        return original_parse(content)
+
+    monkeypatch.setattr(auditor.Protego, "parse", staticmethod(spy_parse))
+
+    robots_txt = (
+        "\ufeffUser-agent: *\n"
+        "Disallow: /\n"
+        "Allow: /docs/\n"
+        "Disallow: /*.pdf$\n"
+        "Sitemap: https://example.com/sitemap.xml\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=robots_txt)
+
+    async def _run():
+        async with _mock_client(handler) as client:
+            docs = await check_robots(client, "https://example.com/docs/guide")
+            pdf = await check_robots(client, "https://example.com/files/spec.pdf")
+            docs_pdf = await check_robots(client, "https://example.com/docs/spec.pdf")
+            docs_pdf_query = await check_robots(client, "https://example.com/docs/spec.pdf?download=1")
+            return docs, pdf, docs_pdf, docs_pdf_query
+
+    docs_report, pdf_report, docs_pdf_report, docs_pdf_query_report = asyncio.run(_run())
+
+    assert len(parse_calls) == 4
+    assert all(not call.startswith("\ufeff") for call in parse_calls)
+
+    docs_by_agent = {rule.agent: rule for rule in docs_report.agents}
+    assert docs_by_agent["OAI-SearchBot"].status == "allowed"
+    assert docs_by_agent["GPTBot"].status == "allowed"
+    assert docs_report.sitemaps == ["https://example.com/sitemap.xml"]
+    assert docs_report.passed is True
+
+    pdf_by_agent = {rule.agent: rule for rule in pdf_report.agents}
+    assert pdf_by_agent["OAI-SearchBot"].status == "blocked"
+    assert pdf_by_agent["GPTBot"].status == "blocked"
+    assert pdf_report.passed is False
+
+    # Disallow: /*.pdf$ (7 octets) overrides Allow: /docs/ (6 octets) for exact .pdf end
+    docs_pdf_by_agent = {rule.agent: rule for rule in docs_pdf_report.agents}
+    assert docs_pdf_by_agent["GPTBot"].status == "blocked"
+
+    # End anchor '$' does not match when a query string follows .pdf, so Allow: /docs/ wins
+    docs_pdf_query_by_agent = {rule.agent: rule for rule in docs_pdf_query_report.agents}
+    assert docs_pdf_query_by_agent["GPTBot"].status == "allowed"
+
+
+def test_run_audit_manual_redirect_validates_every_hop_and_populates_crawl_access(monkeypatch):
+    events: list[tuple[str, str]] = []
+    client_follow_redirects_flags: list[bool] = []
+
+    async def spy_validate(url: str) -> None:
+        events.append(("validate", url))
+
+    async def fake_render(url: str) -> str:
+        return "<body><main><h1>Final Guide</h1><p>Content here.</p></main></body>"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        events.append(("fetch", url))
+        if url == "https://example.com/start":
+            return httpx.Response(301, headers={"Location": "/step-two"})
+        if url == "https://example.com/step-two":
+            return httpx.Response(
+                307,
+                headers={
+                    "Location": "https://cdn.example.com/step-three",
+                    "X-Robots-Tag": "noindex",
+                },
+            )
+        if url == "https://cdn.example.com/step-three":
+            return httpx.Response(308, headers={"Location": "/docs/guide"})
+        if url == "https://cdn.example.com/docs/guide":
+            return httpx.Response(
+                200,
+                text="<html><body><main><h1>Final Guide</h1><p>Content here.</p></main></body></html>",
+            )
+        if url == "https://cdn.example.com/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        return httpx.Response(404, text="Not found")
+
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args, **kwargs):
+        client_follow_redirects_flags.append(bool(kwargs.get("follow_redirects", False)))
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", spy_validate)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_async_client)
+
+    report = asyncio.run(run_audit("https://example.com/start"))
+
+    assert client_follow_redirects_flags == [False]
+    assert report.final_url == "https://cdn.example.com/docs/guide"
+
+    # Every hop must be validated before it is fetched
+    expected_hop_urls = [
+        "https://example.com/start",
+        "https://example.com/step-two",
+        "https://cdn.example.com/step-three",
+        "https://cdn.example.com/docs/guide",
+    ]
+    for hop_url in expected_hop_urls:
+        validate_idx = events.index(("validate", hop_url))
+        fetch_idx = events.index(("fetch", hop_url))
+        assert validate_idx < fetch_idx, f"Expected validate before fetch for {hop_url}"
+
+    ca = report.crawl_access
+    assert ca.initial_url == "https://example.com/start"
+    assert ca.final_url == "https://cdn.example.com/docs/guide"
+    assert ca.final_status_code == 200
+    assert ca.redirect_count == 3
+    assert ca.redirect_loop is False
+    assert ca.max_hops_exceeded is False
+    assert ca.waf_detected is False
+    assert ca.passed is True
+    assert [(h.url, h.status_code, h.location, h.x_robots_tag) for h in ca.redirect_hops] == [
+        ("https://example.com/start", 301, "/step-two", []),
+        ("https://example.com/step-two", 307, "https://cdn.example.com/step-three", ["noindex"]),
+        ("https://cdn.example.com/step-three", 308, "/docs/guide", []),
+    ]
+
+    assert any(
+        d.source == "x-robots-tag"
+        and d.directive == "noindex"
+        and d.hop_url == "https://example.com/step-two"
+        for d in report.robots.page_directives
+    )
+    assert report.robots.passed is False
+
+
+def test_run_audit_blocks_intermediate_private_redirect_ssrf(monkeypatch):
+    fetched_urls: list[str] = []
+
+    async def validate_blocking_private(url: str) -> None:
+        if "127.0.0.1" in url:
+            raise ValueError("Private, loopback, or reserved network addresses are not allowed")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        fetched_urls.append(url)
+        if url == "https://public.example/redirect":
+            return httpx.Response(302, headers={"Location": "http://127.0.0.1/admin"})
+        return httpx.Response(200, text="should never be reached")
+
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", validate_blocking_private)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_async_client)
+
+    client = TestClient(app)
+    resp = client.post("/api/audit", json={"url": "https://public.example/redirect"})
+    assert resp.status_code == 400
+    assert "Private, loopback, or reserved" in resp.json()["detail"]
+    assert fetched_urls == ["https://public.example/redirect"]
+
+
+def test_run_audit_redirect_loop_and_max_hops_terminate_cleanly(monkeypatch):
+    async def allow_url(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return "<body>Redirecting</body>"
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    real_async_client = httpx.AsyncClient
+
+    # 1. Explicit redirect loop: /a -> /b -> /a
+    def loop_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://loop.example/a":
+            return httpx.Response(301, headers={"Location": "/b"})
+        if url == "https://loop.example/b":
+            return httpx.Response(302, headers={"Location": "/a"})
+        if url == "https://loop.example/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        return httpx.Response(404, text="Not found")
+
+    def patched_loop_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(loop_handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_loop_client)
+
+    client = TestClient(app)
+    resp = client.post("/api/audit", json={"url": "https://loop.example/a"})
+    assert resp.status_code == 200
+    payload = resp.json()
+    ca = payload["crawl_access"]
+    assert ca["redirect_loop"] is True
+    assert ca["max_hops_exceeded"] is False
+    assert ca["passed"] is False
+    assert ca["redirect_count"] == 2
+    assert ca["error"] is not None and "loop" in ca["error"].lower()
+
+    # 2. Unbounded redirect chain terminates cleanly at MAX_REDIRECT_HOPS
+    def chain_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith("https://chain.example/step/"):
+            step_num = int(url.rsplit("/", 1)[-1])
+            return httpx.Response(303, headers={"Location": f"/step/{step_num + 1}"})
+        if url == "https://chain.example/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        return httpx.Response(404, text="Not found")
+
+    def patched_chain_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(chain_handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_chain_client)
+
+    chain_report = asyncio.run(run_audit("https://chain.example/step/0"))
+    assert chain_report.crawl_access.max_hops_exceeded is True
+    assert chain_report.crawl_access.redirect_loop is False
+    assert chain_report.crawl_access.passed is False
+    assert chain_report.crawl_access.redirect_count == auditor.MAX_REDIRECT_HOPS
+    assert chain_report.crawl_access.error is not None
+
+
+def test_api_audit_crawl_access_exposes_waf_barriers_for_403_503_and_200_interstitial(monkeypatch):
+    async def allow_url(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return "<body>Challenge</body>"
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    real_async_client = httpx.AsyncClient
+
+    cf_interstitial = (
+        "<!doctype html><html><head><title>Just a moment...</title></head>"
+        '<body><script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script>'
+        "<p>Enable JavaScript and cookies to continue</p></body></html>"
+    )
+
+    cases = [
+        (403, {"cf-mitigated": "challenge", "server": "cloudflare"}, "<html><body>Blocked</body></html>", "header"),
+        (503, {"cf-mitigated": "challenge", "server": "cloudflare"}, "<html><body>Blocked</body></html>", "header"),
+        (200, {"server": "cloudflare"}, cf_interstitial, "html_interstitial"),
+    ]
+
+    for status_code, headers, body, expected_signal_type in cases:
+        def make_handler(sc: int, hdrs: dict[str, str], html_body: str):
+            def handler(request: httpx.Request) -> httpx.Response:
+                url = str(request.url)
+                if url == "https://waf.example/target":
+                    return httpx.Response(sc, headers=hdrs, text=html_body)
+                if url == "https://waf.example/robots.txt":
+                    return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+                return httpx.Response(404, text="Not found")
+
+            return handler
+
+        def patched_client(*args, _h=make_handler(status_code, headers, body), **kwargs):
+            kwargs["transport"] = httpx.MockTransport(_h)
+            return real_async_client(*args, **kwargs)
+
+        monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_client)
+
+        client = TestClient(app)
+        resp = client.post("/api/audit", json={"url": "https://waf.example/target"})
+        assert resp.status_code == 200
+        ca = resp.json()["crawl_access"]
+        assert ca["final_status_code"] == status_code
+        assert ca["waf_detected"] is True
+        assert ca["passed"] is False
+        assert any(
+            b["provider"] == "cloudflare" and b["signal_type"] == expected_signal_type
+            for b in ca["waf_barriers"]
+        )
+
 
 

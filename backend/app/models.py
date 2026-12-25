@@ -37,6 +37,20 @@ class WafBarrier(BaseModel):
     detail: str | None = None
 
 
+class CrawlAccessReport(BaseModel):
+    initial_url: str
+    final_url: str
+    final_status_code: int
+    redirect_count: int = 0
+    redirect_hops: list[RedirectHop] = Field(default_factory=list)
+    redirect_loop: bool = False
+    max_hops_exceeded: bool = False
+    waf_detected: bool = False
+    waf_barriers: list[WafBarrier] = Field(default_factory=list)
+    passed: bool = True
+    error: str | None = None
+
+
 class RobotsReport(BaseModel):
     url: str
     found: bool
@@ -181,6 +195,7 @@ class AuditResponse(BaseModel):
     requested_url: str
     final_url: str
     robots: RobotsReport
+    crawl_access: CrawlAccessReport
     llms: LLMsReport
     javascript: JavaScriptReport
     schema_org: SchemaReport = Field(alias="schema")
