@@ -48,7 +48,9 @@ function renderReport(data) {
   const schemaPass = data.schema.script_count > 0 && data.schema.invalid_script_count === 0;
   const structure = data.content_structure;
   const structurePass = Boolean(structure && structure.passed);
-  const results = [robotsPass, llmsPass, jsKnown ? jsPass : null, schemaPass, structurePass];
+  const provenance = data.provenance || {};
+  const provenancePass = Boolean(provenance.passed);
+  const results = [robotsPass, llmsPass, jsKnown ? jsPass : null, schemaPass, structurePass, provenancePass];
   const evaluated = results.filter((value) => value !== null);
   const passed = evaluated.filter(Boolean).length;
   const attention = evaluated.length - passed;
@@ -84,6 +86,24 @@ function renderReport(data) {
   const structureItems = structurePass
     ? [...detectedLandmarks, "Valid heading order"]
     : structureIssues;
+  const provenanceAuthors = Array.isArray(provenance.authors) ? provenance.authors : [];
+  const provenancePublishers = Array.isArray(provenance.publishers) ? provenance.publishers : [];
+  const provenanceSameAs = Array.isArray(provenance.same_as) ? provenance.same_as : [];
+  const hasTimestamp = Boolean(provenance.published_date || provenance.modified_date || provenance.last_modified);
+  const missingProvenanceSignals = [];
+  if (!provenance.canonical_url) missingProvenanceSignals.push("canonical URL");
+  if (!provenanceAuthors.length && !provenancePublishers.length) missingProvenanceSignals.push("author or publisher attribution");
+  if (!hasTimestamp) missingProvenanceSignals.push("valid publication or modification date");
+
+  const provenanceItems = [];
+  if (provenance.canonical_url) provenanceItems.push(`Canonical: ${provenance.canonical_url}`);
+  provenanceAuthors.forEach((author) => provenanceItems.push(`Author: ${author}`));
+  provenancePublishers.forEach((publisher) => provenanceItems.push(`Publisher: ${publisher}`));
+  if (provenance.published_date) provenanceItems.push(`Published: ${provenance.published_date}`);
+  if (provenance.modified_date) provenanceItems.push(`Modified: ${provenance.modified_date}`);
+  if (provenance.last_modified) provenanceItems.push(`Last-Modified: ${provenance.last_modified}`);
+  provenanceSameAs.forEach((url) => provenanceItems.push(`sameAs: ${url}`));
+  if (!provenanceItems.length) provenanceItems.push("No provenance signals found");
   const cards = [
     {
       icon: "◎", title: "AI crawler access", state: robotsPass ? "pass" : "fail", label: robotsPass ? "Passed" : "Blocked",
@@ -116,6 +136,14 @@ function renderReport(data) {
         ? `${structureDensityPct}% main-content density · ${structure.h1_count} H1 · ${structure.list_count} list${structure.list_count === 1 ? "" : "s"} · ${structure.data_table_count} table${structure.data_table_count === 1 ? "" : "s"} · ${structure.faq_count} FAQ${structure.faq_count === 1 ? "" : "s"}.`
         : "Content structure metrics were not returned.",
       items: structureItems,
+    },
+    {
+      icon: "◈", title: "Provenance & freshness", state: provenancePass ? "pass" : "warn", label: provenancePass ? "Passed" : "Improve",
+      summary: provenancePass ? "Authorship, canonical URL, and freshness verified" : "Missing provenance or freshness signals",
+      detail: provenancePass
+        ? "Canonical identity, attribution, and timestamps help AI systems verify this page."
+        : `Missing: ${missingProvenanceSignals.join(", ")}.`,
+      items: provenanceItems,
     },
   ];
   checkGrid.innerHTML = cards.map(renderCard).join("");
