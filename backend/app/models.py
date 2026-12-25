@@ -28,6 +28,7 @@ class RobotsReport(BaseModel):
     search_passed: bool = True
     training_passed: bool = True
     page_directives: list[PageDirective] = Field(default_factory=list)
+    sitemaps: list[str] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -107,6 +108,25 @@ class ProvenanceReport(BaseModel):
     last_modified: str | None = None
     same_as: list[str] = Field(default_factory=list)
     entity_ids: list[str] = Field(default_factory=list)
+
+
+class FeedLink(BaseModel):
+    url: str
+    type: str
+    title: str | None = None
+
+
+class DiscoveryReport(BaseModel):
+    sitemap_url: str
+    sitemap_source: Literal["robots", "default"]
+    sitemap_found: bool
+    sitemap_valid: bool
+    sitemap_type: Literal["urlset", "sitemapindex"] | None = None
+    url_count: int = 0
+    latest_lastmod: str | None = None
+    feeds: list[FeedLink] = Field(default_factory=list)
+    passed: bool
+    error: str | None = None
 
 
 class AuditResponse(BaseModel):
