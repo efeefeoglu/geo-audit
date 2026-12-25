@@ -97,7 +97,20 @@ function renderReport(data) {
   const schemaPass = data.schema.script_count > 0 && data.schema.invalid_script_count === 0;
   const provenance = data.provenance || {};
   const provenancePass = Boolean(provenance.passed);
-  const results = [robotsPass, llmsPass, jsKnown ? jsPass : null, schemaPass, provenancePass];
+  const discovery = data.discovery || {
+    sitemap_url: "",
+    sitemap_source: "default",
+    sitemap_found: false,
+    sitemap_valid: false,
+    sitemap_type: null,
+    url_count: 0,
+    latest_lastmod: null,
+    feeds: [],
+    passed: false,
+    error: "Discovery data unavailable",
+  };
+  const discoveryPass = Boolean(discovery.passed);
+  const results = [robotsPass, llmsPass, jsKnown ? jsPass : null, schemaPass, provenancePass, discoveryPass];
   const evaluated = results.filter((value) => value !== null);
   const passed = evaluated.filter(Boolean).length;
   const attention = evaluated.length - passed;
@@ -181,6 +194,15 @@ function renderReport(data) {
         ? "Canonical identity, attribution, and timestamps help AI systems verify this page."
         : `Missing: ${missingProvenanceSignals.join(", ")}.`,
       items: provenanceItems,
+    },
+    {
+      icon: "❖",
+      title: "Sitemap & feeds",
+      state: discoveryPass ? "pass" : (discovery.sitemap_found && !discovery.sitemap_valid ? "fail" : "warn"),
+      label: discoveryPass ? "Passed" : "Improve",
+      summary: discoverySummary,
+      detail: discoveryDetail,
+      items: discoveryItems,
     },
   ];
   checkGrid.innerHTML = cards.map(renderCard).join("");

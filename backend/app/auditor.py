@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -18,6 +19,8 @@ from .config import settings
 from .models import (
     AgentRule,
     AuditResponse,
+    DiscoveryReport,
+    FeedLink,
     JavaScriptReport,
     LLMsFileReport,
     LLMsReport,
@@ -76,7 +79,14 @@ async def check_robots(client: httpx.AsyncClient, root: str) -> RobotsReport:
             AgentRule(agent=agent, status="allowed" if parser.can_fetch(agent, root) else "blocked")
             for agent in AI_AGENTS
         ]
-        return RobotsReport(url=url, found=True, passed=all(a.status == "allowed" for a in agents), agents=agents)
+        sitemaps = [entry.strip() for entry in (parser.site_maps() or []) if entry and entry.strip()]
+        return RobotsReport(
+            url=url,
+            found=True,
+            passed=all(a.status == "allowed" for a in agents),
+            agents=agents,
+            sitemaps=sitemaps,
+        )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
             agents = [AgentRule(agent=agent, status="allowed") for agent in AI_AGENTS]
@@ -524,6 +534,185 @@ async def check_javascript(url: str, raw_html: str) -> JavaScriptReport:
     )
 
 
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def _parse_lastmod(value: str) -> datetime | None:
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    normalized = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+    if re.fullmatch(r"\d{4}", normalized):
+        normalized = f"{normalized}-01-01"
+    elif re.fullmatch(r"\d{4}-\d{2}", normalized):
+        normalized = f"{normalized}-01"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def parse_sitemap_xml(xml_text: str) -> tuple[bool, str | None, int, str | None, str | None]:
+    """Safely parse a sitemap XML document.
+
+    Returns (sitemap_valid, sitemap_type, url_count, latest_lastmod, error).
+    """
+    cleaned = xml_text.lstrip("\ufeff").strip()
+    if not cleaned:
+        return False, None, 0, None, "Sitemap XML is empty"
+    if UNSAFE_XML_PATTERN.search(cleaned):
+        return False, None, 0, None, "XML DTD and entity declarations are not allowed"
+
+    try:
+        root = ET.fromstring(cleaned)
+    except ET.ParseError as exc:
+        return False, None, 0, None, f"Malformed XML: {exc}"
+
+    root_tag = _local_tag(root.tag)
+    if root_tag == "urlset":
+        entry_tag = "url"
+    elif root_tag == "sitemapindex":
+        entry_tag = "sitemap"
+    else:
+        return False, None, 0, None, f"Unsupported sitemap root element: {root_tag}"
+
+    url_count = 0
+    latest_dt: datetime | None = None
+    latest_raw: str | None = None
+
+    for child in root:
+        if _local_tag(child.tag) != entry_tag:
+            continue
+        has_loc = False
+        for field in child:
+            field_tag = _local_tag(field.tag)
+            text = (field.text or "").strip()
+            if not text:
+                continue
+            if field_tag == "loc" and not has_loc:
+                url_count += 1
+                has_loc = True
+            elif field_tag == "lastmod":
+                parsed_dt = _parse_lastmod(text)
+                if parsed_dt is not None and (latest_dt is None or parsed_dt > latest_dt):
+                    latest_dt = parsed_dt
+                    latest_raw = text
+
+    return True, root_tag, url_count, latest_raw, None
+
+
+def extract_feeds(html: str, final_url: str) -> list[FeedLink]:
+    head = BeautifulSoup(html, "html.parser").head
+    if head is None:
+        return []
+
+    feeds: list[FeedLink] = []
+    seen_urls: set[str] = set()
+    for link in head.find_all("link"):
+        raw_rel = link.get("rel")
+        if isinstance(raw_rel, str):
+            rel_tokens = {token.lower() for token in raw_rel.split()}
+        elif isinstance(raw_rel, list):
+            rel_tokens = {str(token).lower() for token in raw_rel}
+        else:
+            continue
+        if "alternate" not in rel_tokens:
+            continue
+
+        raw_type = link.get("type")
+        if not isinstance(raw_type, str):
+            continue
+        media_type = raw_type.split(";", 1)[0].strip().lower()
+        if media_type not in FEED_MEDIA_TYPES:
+            continue
+
+        raw_href = link.get("href")
+        if not isinstance(raw_href, str) or not raw_href.strip():
+            continue
+        resolved_url = urljoin(final_url, raw_href.strip())
+        if resolved_url in seen_urls:
+            continue
+        seen_urls.add(resolved_url)
+
+        raw_title = link.get("title")
+        title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+        feeds.append(FeedLink(url=resolved_url, type=media_type, title=title))
+
+    return feeds
+
+
+async def check_discovery(
+    client: httpx.AsyncClient,
+    root: str,
+    final_url: str,
+    raw_html: str,
+    declared_sitemaps: list[str],
+) -> DiscoveryReport:
+    feeds = extract_feeds(raw_html, final_url)
+    if declared_sitemaps:
+        sitemap_url = urljoin(root, declared_sitemaps[0])
+        sitemap_source = "robots"
+    else:
+        sitemap_url = urljoin(root, "sitemap.xml")
+        sitemap_source = "default"
+
+    try:
+        await validate_public_url(sitemap_url)
+        response, xml_text = await _get_text(client, sitemap_url, validate_redirects=True)
+        final_sitemap_url = str(response.url)
+        if final_sitemap_url != sitemap_url:
+            await validate_public_url(final_sitemap_url)
+    except ValueError as exc:
+        return DiscoveryReport(
+            sitemap_url=sitemap_url,
+            sitemap_source=sitemap_source,
+            sitemap_found=False,
+            sitemap_valid=False,
+            feeds=feeds,
+            passed=False,
+            error=str(exc),
+        )
+    except httpx.HTTPStatusError as exc:
+        return DiscoveryReport(
+            sitemap_url=sitemap_url,
+            sitemap_source=sitemap_source,
+            sitemap_found=False,
+            sitemap_valid=False,
+            feeds=feeds,
+            passed=False,
+            error=f"HTTP {exc.response.status_code}",
+        )
+    except httpx.HTTPError as exc:
+        return DiscoveryReport(
+            sitemap_url=sitemap_url,
+            sitemap_source=sitemap_source,
+            sitemap_found=False,
+            sitemap_valid=False,
+            feeds=feeds,
+            passed=False,
+            error=str(exc),
+        )
+
+    sitemap_valid, sitemap_type, url_count, latest_lastmod, parse_error = parse_sitemap_xml(xml_text)
+    passed = sitemap_valid and url_count > 0
+    return DiscoveryReport(
+        sitemap_url=final_sitemap_url,
+        sitemap_source=sitemap_source,
+        sitemap_found=True,
+        sitemap_valid=sitemap_valid,
+        sitemap_type=sitemap_type,
+        url_count=url_count,
+        latest_lastmod=latest_lastmod,
+        feeds=feeds,
+        passed=passed,
+        error=parse_error,
+    )
+
+
 async def run_audit(url: str) -> AuditResponse:
     await validate_public_url(url)
     timeout = httpx.Timeout(settings.request_timeout_seconds)
@@ -532,10 +721,16 @@ async def run_audit(url: str) -> AuditResponse:
         final_url = str(raw_response.url)
         await validate_public_url(final_url)
         root = _site_root(final_url)
-        robots_task = check_robots(client, root)
+
+        async def _robots_and_discovery() -> tuple[RobotsReport, DiscoveryReport]:
+            robots_report = await check_robots(client, root)
+            discovery_report = await check_discovery(client, root, final_url, raw_html, robots_report.sitemaps)
+            return robots_report, discovery_report
+
+        robots_discovery_task = _robots_and_discovery()
         llms_tasks = [check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt")]
         javascript_task = check_javascript(final_url, raw_html)
-        robots, *rest = await asyncio.gather(robots_task, *llms_tasks, javascript_task)
+        (robots, discovery), *rest = await asyncio.gather(robots_discovery_task, *llms_tasks, javascript_task)
 
     llms_files = rest[:-1]
     javascript = rest[-1]
@@ -552,4 +747,5 @@ async def run_audit(url: str) -> AuditResponse:
         javascript=javascript,
         schema=schema_report,
         provenance=provenance_report,
+        discovery=discovery,
     )

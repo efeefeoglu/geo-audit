@@ -17,6 +17,7 @@ class RobotsReport(BaseModel):
     found: bool
     passed: bool
     agents: list[AgentRule]
+    sitemaps: list[str] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -56,6 +57,25 @@ class SchemaReport(BaseModel):
     invalid_script_count: int
 
 
+class FeedLink(BaseModel):
+    url: str
+    type: str
+    title: str | None = None
+
+
+class DiscoveryReport(BaseModel):
+    sitemap_url: str
+    sitemap_source: Literal["robots", "default"]
+    sitemap_found: bool
+    sitemap_valid: bool
+    sitemap_type: Literal["urlset", "sitemapindex"] | None = None
+    url_count: int = 0
+    latest_lastmod: str | None = None
+    feeds: list[FeedLink] = Field(default_factory=list)
+    passed: bool
+    error: str | None = None
+
+
 class ProvenanceReport(BaseModel):
     passed: bool
     canonical_url: str | None = None
@@ -76,5 +96,6 @@ class AuditResponse(BaseModel):
     javascript: JavaScriptReport
     schema_org: SchemaReport = Field(alias="schema")
     provenance: ProvenanceReport
+    discovery: DiscoveryReport
 
     model_config = {"populate_by_name": True}
