@@ -107,81 +107,246 @@ function escapeHtml(value) {
   return element.innerHTML;
 }
 
-function renderCard({ icon, title, state, label, summary, detail, notes = [], items = [] }) {
-  const noteList = notes.length
-    ? `<ul class="check-notes">${notes
-        .map((note) => `<li class="check-note ${escapeHtml(note.tone || "info")}">${escapeHtml(note.text)}</li>`)
+function pluralize(count, singular, plural = `${singular}s`) {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+function getPathLabel(url) {
+  try {
+    return new URL(url).pathname || url;
+  } catch {
+    return String(url);
+  }
+}
+
+function renderCard({ icon, title, state, label, summary, detail, items = [] }) {
+  const itemList = items.length
+    ? `<ul class="chip-list">${items
+        .map((item) => {
+          const chip = typeof item === "string" ? { text: item, tone: "neutral" } : item;
+          const tone = ["pass", "fail", "warn", "neutral"].includes(chip.tone) ? chip.tone : "neutral";
+          return `<li class="chip chip-${tone}">${escapeHtml(chip.text)}</li>`;
+        })
         .join("")}</ul>`
     : "";
-  const itemList = items.length
-    ? `<ul class="agent-list">${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`
-    : "";
   return `<article class="check-card">
-    <div class="check-card-top">
-      <div class="check-card-title"><span class="check-icon" aria-hidden="true">${icon}</span><h3>${escapeHtml(title)}</h3></div>
-      <span class="badge ${state}">${escapeHtml(label)}</span>
-    </div>
-    <p class="check-summary">${escapeHtml(summary)}</p>
-    <p class="check-detail">${escapeHtml(detail)}</p>${noteList}${itemList}
+    <div>
+      <div class="check-card-top">
+        <div class="check-card-title"><span class="check-icon" aria-hidden="true">${icon}</span><h3>${escapeHtml(title)}</h3></div>
+        <span class="badge ${state}">${escapeHtml(label)}</span>
+      </div>
+      <p class="check-summary">${escapeHtml(summary)}</p>
+      <p class="check-detail">${escapeHtml(detail)}</p>
+    </div>${itemList}
   </article>`;
 }
 
-function buildSchemaCard(schema) {
-  const schemaPass =
-    typeof schema.passed === "boolean"
-      ? schema.passed
-      : schema.script_count > 0 && schema.invalid_script_count === 0;
-  const entityChecks = Array.isArray(schema.entity_checks) ? schema.entity_checks : [];
-  const incompleteChecks = entityChecks.filter((check) => !check.complete && check.missing_properties?.length);
-  const renderedOnlyTypes = Array.isArray(schema.rendered_only_types) ? schema.rendered_only_types : [];
-  const issues = Array.isArray(schema.issues) ? schema.issues : [];
-  const detectedTypes = schema.types.length ? schema.types : ["No schema types found"];
+function buildRobotsCard(robots) {
+  const agents = robots.agents || [];
+  if (robots.error) {
+    return {
+      icon: "◎",
+      title: "AI crawler access",
+      state: "fail",
+      label: "Check failed",
+      summary: "Could not check robots.txt",
+      detail: `robots.txt check failed (${robots.error}). Crawler access could not be verified.`,
+      items: agents.map((agent) => ({ text: `Unknown · ${agent.agent}`, tone: "neutral" })),
+    };
+  }
 
-  let summary;
-  if (schemaPass) {
-    summary = `${schema.script_count} valid schema block${schema.script_count === 1 ? "" : "s"} found`;
-  } else if (schema.script_count === 0 && renderedOnlyTypes.length > 0) {
-    summary = "Structured data only appears after JavaScript rendering";
-  } else {
-    summary = "Add or fix Schema.org markup";
+  const statusOrder = { blocked: 0, unknown: 1, allowed: 2 };
+  const sortedAgents = [...agents].sort(
+    (a, b) => (statusOrder[a.status] ?? 1) - (statusOrder[b.status] ?? 1),
+  );
+  const blockedCount = sortedAgents.filter((agent) => agent.status === "blocked").length;
+
+  const items = sortedAgents.map((agent) => {
+    if (agent.status === "blocked") {
+      return { text: `Blocked · ${agent.agent}`, tone: "fail" };
+    }
+    if (agent.status === "allowed") {
+      return { text: `Allowed · ${agent.agent}`, tone: "pass" };
+    }
+    return { text: `Unknown · ${agent.agent}`, tone: "neutral" };
+  });
+
+  if (robots.passed) {
+    return {
+      icon: "◎",
+      title: "AI crawler access",
+      state: "pass",
+      label: "Passed",
+      summary: "AI crawlers can access your site",
+      detail: robots.found
+        ? "Based on the rules published in your robots.txt file."
+        : "No robots.txt was found, so crawlers are allowed by default.",
+      items,
+    };
+  }
+
+  return {
+    icon: "◎",
+    title: "AI crawler access",
+    state: "fail",
+    label: "Blocked",
+    summary: blockedCount
+      ? `${blockedCount} of ${sortedAgents.length} AI crawlers ${blockedCount === 1 ? "is" : "are"} blocked`
+      : "One or more AI crawlers are restricted",
+    detail: robots.found
+      ? "Based on the rules published in your robots.txt file."
+      : "Robots rules could not be confirmed.",
+    items,
+  };
+}
+
+function buildLlmsCard(llms) {
+  const files = llms.files || [];
+  const items = files.map((file) => {
+    const path = getPathLabel(file.url);
+    if (file.found && file.has_h1) {
+      return { text: `${path} · Valid`, tone: "pass" };
+    }
+    if (file.found && !file.has_h1) {
+      return { text: `${path} · Missing H1`, tone: "warn" };
+    }
+    if (!file.error || file.error === "HTTP 404") {
+      return { text: `${path} · Not found`, tone: "neutral" };
+    }
+    return { text: `${path} · Error (${file.error})`, tone: "fail" };
+  });
+
+  if (llms.passed) {
+    return {
+      icon: "≡",
+      title: "LLM guidance",
+      state: "pass",
+      label: "Passed",
+      summary: "Valid LLM guidance is available",
+      detail: "At least one guidance file contains a clear Markdown heading.",
+      items,
+    };
+  }
+
+  const missingH1File = files.find((file) => file.found && !file.has_h1);
+  if (missingH1File) {
+    const fileName = getPathLabel(missingH1File.url).replace(/^\//, "") || "llms.txt";
+    return {
+      icon: "≡",
+      title: "LLM guidance",
+      state: "warn",
+      label: "Improve",
+      summary: `Add an H1 heading to ${fileName}`,
+      detail: `An ${fileName} file was found, but it needs a top-level Markdown heading (# Title).`,
+      items,
+    };
+  }
+
+  const errorFiles = files.filter((file) => !file.found && file.error && file.error !== "HTTP 404");
+  if (errorFiles.length) {
+    const errorSummary = errorFiles
+      .map((file) => `${getPathLabel(file.url)} (${file.error})`)
+      .join(", ");
+    return {
+      icon: "≡",
+      title: "LLM guidance",
+      state: "fail",
+      label: "Check failed",
+      summary: "Could not check LLM guidance files",
+      detail: `Fetching guidance files failed: ${errorSummary}.`,
+      items,
+    };
+  }
+
+  return {
+    icon: "≡",
+    title: "LLM guidance",
+    state: "warn",
+    label: "Improve",
+    summary: "Add an llms.txt file",
+    detail: "No llms.txt or llms-full.txt file was found. A valid llms.txt helps AI systems understand your most important content.",
+    items,
+  };
+}
+
+function buildJavaScriptCard(javascript, jsKnown, jsPass) {
+  const rawWords = javascript.raw_word_count ?? 0;
+
+  if (!jsKnown) {
+    const errorDetail = javascript.error || "This check could not run in the current environment.";
+    return {
+      icon: "⌁",
+      title: "JavaScript reliance",
+      state: "warn",
+      label: "Not tested",
+      summary: "Rendering was unavailable",
+      detail: errorDetail,
+      items: [
+        { text: `Source HTML · ${pluralize(rawWords, "word")}`, tone: "neutral" },
+        { text: "Browser rendering unavailable", tone: "warn" },
+      ],
+    };
+  }
+
+  const renderedWords = javascript.rendered_word_count ?? 0;
+  const hasRatio =
+    javascript.raw_to_rendered_ratio !== null && javascript.raw_to_rendered_ratio !== undefined;
+  const ratioPercent = hasRatio ? Math.round(javascript.raw_to_rendered_ratio * 100) : null;
+  const ratioSuffix = ratioPercent !== null ? ` (${ratioPercent}% HTML coverage)` : "";
+
+  const items = [];
+  if (ratioPercent !== null) {
+    const thresholdNote =
+      renderedWords === 0
+        ? "No rendered words"
+        : jsPass
+          ? "Above 20% threshold"
+          : "Below 20% threshold";
+    items.push({
+      text: `${ratioPercent}% raw ratio · ${thresholdNote}`,
+      tone: jsPass ? "pass" : "fail",
+    });
+  }
+
+  return {
+    icon: "⌁",
+    title: "JavaScript reliance",
+    state: jsPass ? "pass" : "fail",
+    label: jsPass ? "Passed" : "High reliance",
+    summary: jsPass
+      ? "Key content is available without JavaScript"
+      : "Important content may require JavaScript",
+    detail: `${pluralize(rawWords, "word")} in source HTML · ${renderedWords} after rendering${ratioSuffix}.`,
+    items,
+  };
+}
+
+function buildSchemaCard(schema, schemaPass) {
+  const keyEntities = schema.key_entities || {};
+  const keyEntries = Object.entries(keyEntities);
+  const presentCount = keyEntries.filter(([, present]) => Boolean(present)).length;
+  const keySummary = keyEntries.length
+    ? `${presentCount} of ${keyEntries.length} key entities detected.`
+    : "";
+
+  const items = keyEntries.map(([entity, present]) => ({
+    text: `${present ? "Present" : "Missing"} · ${entity}`,
+    tone: present ? "pass" : "warn",
+  }));
+
+  const extraTypes = (schema.types || []).filter((type) => !(type in keyEntities));
+  for (const type of extraTypes) {
+    items.push({ text: `Detected · ${type}`, tone: "neutral" });
   }
 
   let detail;
   if (schemaPass) {
-    detail = "Structured data declares a valid Schema.org context and required entity properties.";
+    detail = `${keySummary} Structured data helps machines identify the entities on your page.`.trim();
   } else if (schema.invalid_script_count) {
-    detail = `${schema.invalid_script_count} invalid JSON-LD block(s) need attention.`;
-  } else if (issues.length) {
-    detail = issues[0];
+    const invalidLabel = `${pluralize(schema.invalid_script_count, "invalid JSON-LD block")} ${schema.invalid_script_count === 1 ? "needs" : "need"} attention.`;
+    detail = `${invalidLabel} ${keySummary}`.trim();
   } else {
-    detail = "No JSON-LD structured data was detected.";
-  }
-
-  const notes = [];
-  if (schema.script_count > 0) {
-    notes.push({
-      tone: schema.has_entity_links ? "ok" : "warn",
-      text: schema.has_entity_links
-        ? "Entity links found (@id, sameAs, publisher, or author)."
-        : "No entity provenance links (@id, sameAs, publisher, or author) detected.",
-    });
-  }
-  for (const check of incompleteChecks) {
-    notes.push({
-      tone: "warn",
-      text: `${check.entity_type} missing required properties: ${check.missing_properties.join(", ")}.`,
-    });
-  }
-  if (renderedOnlyTypes.length > 0) {
-    notes.push({
-      tone: "warn",
-      text: `Rendered-only markup warning: ${renderedOnlyTypes.join(", ")} appeared only after JavaScript execution.`,
-    });
-  } else if (schema.rendered_only_types === null) {
-    notes.push({
-      tone: "info",
-      text: "Rendered-DOM JSON-LD comparison was unavailable.",
-    });
+    detail = `No JSON-LD structured data was detected. ${keySummary}`.trim();
   }
 
   return {
@@ -189,10 +354,11 @@ function buildSchemaCard(schema) {
     title: "Structured data",
     state: schemaPass ? "pass" : "warn",
     label: schemaPass ? "Passed" : "Improve",
-    summary,
+    summary: schemaPass
+      ? `${pluralize(schema.script_count, "valid schema block")} found`
+      : "Add or fix Schema.org markup",
     detail,
-    notes,
-    items: detectedTypes,
+    items,
   };
 }
 
@@ -231,71 +397,11 @@ function renderReport(data) {
   document.querySelector("#score-title").textContent = scoreTitle;
   document.querySelector("#score-description").textContent = scoreDescription;
 
-  const allowedAgents = data.robots.agents.filter((agent) => agent.status === "allowed").map((agent) => agent.agent);
-  const provenanceAuthors = Array.isArray(provenance.authors) ? provenance.authors : [];
-  const provenancePublishers = Array.isArray(provenance.publishers) ? provenance.publishers : [];
-  const provenanceSameAs = Array.isArray(provenance.same_as) ? provenance.same_as : [];
-  const hasTimestamp = Boolean(provenance.published_date || provenance.modified_date || provenance.last_modified);
-  const missingProvenanceSignals = [];
-  if (!provenance.canonical_url) missingProvenanceSignals.push("canonical URL");
-  if (!provenanceAuthors.length && !provenancePublishers.length) missingProvenanceSignals.push("author or publisher attribution");
-  if (!hasTimestamp) missingProvenanceSignals.push("valid publication or modification date");
-
-  const provenanceItems = [];
-  if (provenance.canonical_url) provenanceItems.push(`Canonical: ${provenance.canonical_url}`);
-  provenanceAuthors.forEach((author) => provenanceItems.push(`Author: ${author}`));
-  provenancePublishers.forEach((publisher) => provenanceItems.push(`Publisher: ${publisher}`));
-  if (provenance.published_date) provenanceItems.push(`Published: ${provenance.published_date}`);
-  if (provenance.modified_date) provenanceItems.push(`Modified: ${provenance.modified_date}`);
-  if (provenance.last_modified) provenanceItems.push(`Last-Modified: ${provenance.last_modified}`);
-  provenanceSameAs.forEach((url) => provenanceItems.push(`sameAs: ${url}`));
-  if (!provenanceItems.length) provenanceItems.push("No provenance signals found");
   const cards = [
-    {
-      icon: "◎", title: "AI crawler access", state: robotsPass ? "pass" : "fail", label: robotsLabel,
-      summary: robotsSummary,
-      detail: robotsDetail,
-      bodyHtml: renderRobotsBody(data.robots),
-    },
-    {
-      icon: "≡", title: "LLM guidance", state: llmsPass ? "pass" : "warn", label: llmsPass ? "Passed" : "Improve",
-      summary: llmsSummary,
-      detail: llmsDetail,
-      items: llmsItems,
-    },
-    {
-      icon: "⌁", title: "JavaScript reliance", state: !jsKnown ? "warn" : jsPass ? "pass" : "fail", label: !jsKnown ? "Not tested" : jsPass ? "Passed" : "High reliance",
-      summary: !jsKnown ? "Rendering was unavailable" : jsPass ? "Key content is available without JavaScript" : "Important content may require JavaScript",
-      detail: !jsKnown ? "This check could not run in the current environment." : `${data.javascript.raw_word_count} words in source HTML · ${data.javascript.rendered_word_count} after rendering.`,
-    },
-    buildSchemaCard(data.schema),
-    {
-      icon: "▤", title: "Content structure", state: structureState, label: structureLabel,
-      summary: structurePass
-        ? "Semantic HTML structure is clear"
-        : `${structureIssues.length} structural issue${structureIssues.length === 1 ? "" : "s"} found`,
-      detail: structure
-        ? `${structureDensityPct}% main-content density · ${structure.h1_count} H1 · ${structure.list_count} list${structure.list_count === 1 ? "" : "s"} · ${structure.data_table_count} table${structure.data_table_count === 1 ? "" : "s"} · ${structure.faq_count} FAQ${structure.faq_count === 1 ? "" : "s"}.`
-        : "Content structure metrics were not returned.",
-      items: structureItems,
-    },
-    {
-      icon: "◈", title: "Provenance & freshness", state: provenancePass ? "pass" : "warn", label: provenancePass ? "Passed" : "Improve",
-      summary: provenancePass ? "Authorship, canonical URL, and freshness verified" : "Missing provenance or freshness signals",
-      detail: provenancePass
-        ? "Canonical identity, attribution, and timestamps help AI systems verify this page."
-        : `Missing: ${missingProvenanceSignals.join(", ")}.`,
-      items: provenanceItems,
-    },
-    {
-      icon: "❖",
-      title: "Sitemap & feeds",
-      state: discoveryPass ? "pass" : (discovery.sitemap_found && !discovery.sitemap_valid ? "fail" : "warn"),
-      label: discoveryPass ? "Passed" : "Improve",
-      summary: discoverySummary,
-      detail: discoveryDetail,
-      items: discoveryItems,
-    },
+    buildRobotsCard(data.robots),
+    buildLlmsCard(data.llms),
+    buildJavaScriptCard(data.javascript, jsKnown, jsPass),
+    buildSchemaCard(data.schema, schemaPass),
   ];
   checkGrid.innerHTML = cards.map(renderCard).join("");
 }
