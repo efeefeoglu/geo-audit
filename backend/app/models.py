@@ -10,6 +10,13 @@ class AuditRequest(BaseModel):
 class AgentRule(BaseModel):
     agent: str
     status: Literal["allowed", "blocked", "unknown"]
+    category: Literal["search", "training"] = "search"
+
+
+class PageDirective(BaseModel):
+    source: Literal["x-robots-tag", "meta"]
+    directive: Literal["noindex", "noai", "noimageai", "nosnippet", "none"]
+    target: str | None = None
 
 
 class RobotsReport(BaseModel):
@@ -17,7 +24,10 @@ class RobotsReport(BaseModel):
     found: bool
     passed: bool
     agents: list[AgentRule]
-    sitemaps: list[str] = Field(default_factory=list)
+    evaluated_url: str | None = None
+    search_passed: bool = True
+    training_passed: bool = True
+    page_directives: list[PageDirective] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -26,6 +36,13 @@ class LLMsFileReport(BaseModel):
     found: bool
     valid_markdown: bool
     has_h1: bool
+    content_type: str | None = None
+    byte_length: int | None = None
+    truncated: bool = False
+    has_blockquote_summary: bool = False
+    section_count: int = 0
+    link_count: int = 0
+    issues: list[str] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -43,30 +60,41 @@ class JavaScriptReport(BaseModel):
     error: str | None = None
 
 
+class EntityCheck(BaseModel):
+    entity_type: str
+    complete: bool
+    missing_properties: list[str] = Field(default_factory=list)
+    has_entity_links: bool = False
+
+
 class SchemaReport(BaseModel):
     script_count: int
     types: list[str]
     key_entities: dict[str, bool]
     invalid_script_count: int
+    passed: bool = False
+    valid_context_count: int = 0
+    entity_checks: list[EntityCheck] = Field(default_factory=list)
+    has_entity_links: bool = False
+    rendered_only_types: list[str] | None = None
+    issues: list[str] = Field(default_factory=list)
 
 
-class FeedLink(BaseModel):
-    url: str
-    type: str
-    title: str | None = None
-
-
-class DiscoveryReport(BaseModel):
-    sitemap_url: str
-    sitemap_source: Literal["robots", "default"]
-    sitemap_found: bool
-    sitemap_valid: bool
-    sitemap_type: Literal["urlset", "sitemapindex"] | None = None
-    url_count: int = 0
-    latest_lastmod: str | None = None
-    feeds: list[FeedLink] = Field(default_factory=list)
+class ContentStructureReport(BaseModel):
+    landmarks: dict[str, int]
+    has_primary_landmark: bool
+    heading_counts: dict[str, int]
+    h1_count: int
+    skipped_heading_levels: list[str]
+    heading_hierarchy_valid: bool
+    list_count: int
+    data_table_count: int
+    faq_count: int
+    total_word_count: int
+    main_content_word_count: int
+    content_density: float
     passed: bool
-    error: str | None = None
+    issues: list[str]
 
 
 class ProvenanceReport(BaseModel):
@@ -88,6 +116,7 @@ class AuditResponse(BaseModel):
     llms: LLMsReport
     javascript: JavaScriptReport
     schema_org: SchemaReport = Field(alias="schema")
+    content_structure: ContentStructureReport
     provenance: ProvenanceReport
     discovery: DiscoveryReport
 
