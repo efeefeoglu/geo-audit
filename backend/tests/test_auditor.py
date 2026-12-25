@@ -3037,6 +3037,260 @@ def test_check_discovery_feed_reachability_fallback_ssrf_and_cap(monkeypatch):
     assert any("feed-redirect.xml" in issue for issue in report.issues)
 
 
+def test_extruct_microdata_itemref_and_nested_itemscope_normalization():
+    html = """
+    <html lang="en">
+      <head>
+        <title>Enterprise Microdata Itemref Guide</title>
+        <link rel="canonical" href="https://example.com/itemref-guide" />
+      </head>
+      <body>
+        <article itemscope itemtype="https://schema.org/Article" itemref="shared-meta shared-publisher" itemid="https://example.com/itemref-guide#article">
+          <h1 itemprop="headline">Enterprise Microdata Itemref Guide</h1>
+        </article>
+        <div id="shared-meta">
+          <div itemprop="author" itemscope itemtype="https://schema.org/Person">
+            <span itemprop="name">Grace Hopper</span>
+            <a itemprop="url" href="https://example.com/authors/grace">Author Page</a>
+          </div>
+          <time itemprop="datePublished" datetime="2025-07-04">July 4, 2025</time>
+        </div>
+        <div id="shared-publisher" itemprop="publisher" itemscope itemtype="https://schema.org/Organization">
+          <span itemprop="name">Enterprise Docs</span>
+          <link itemprop="url" href="https://example.com/" />
+        </div>
+      </body>
+    </html>
+    """
+    schema, provenance = auditor._analyze_page_metadata(
+        html,
+        base_url="https://example.com/itemref-guide",
+    )
+    assert schema.passed is True
+    assert "microdata" in schema.detected_formats
+    assert schema.key_entities["Article"] is True
+    assert schema.key_entities["Person"] is True
+    assert schema.key_entities["Organization"] is True
+
+    checks = {check.entity_type: check for check in schema.entity_checks}
+    assert checks["Article"].source_format == "microdata"
+    assert checks["Article"].is_primary is True
+    assert checks["Article"].complete is True
+    assert checks["Article"].missing_properties == []
+    assert checks["Article"].entity_id == "https://example.com/itemref-guide#article"
+    assert checks["Person"].is_primary is False
+    assert checks["Organization"].is_primary is False
+
+    assert provenance.passed is True
+    assert provenance.authors == ["Grace Hopper"]
+    assert provenance.grounded_authors == ["Grace Hopper"]
+    assert provenance.publishers == ["Enterprise Docs"]
+    assert provenance.published_date == "2025-07-04"
+    assert "https://example.com/itemref-guide#article" in provenance.entity_ids
+
+
+def test_extruct_rdfa_curie_prefix_and_vocab_normalization():
+    html = """
+    <html lang="en" prefix="sc: https://schema.org/">
+      <head>
+        <title>RDFa CURIE Prefix Architecture</title>
+        <link rel="canonical" href="https://example.com/rdfa-curie" />
+      </head>
+      <body>
+        <article typeof="sc:TechArticle" resource="https://example.com/rdfa-curie#article">
+          <h1 property="sc:headline">RDFa CURIE Prefix Architecture</h1>
+          <div property="sc:author" typeof="sc:Person">
+            <span property="sc:name">Barbara Liskov</span>
+            <a property="sc:url" href="https://example.com/authors/barbara">Profile</a>
+          </div>
+          <meta property="sc:datePublished" content="2025-08-12" />
+        </article>
+      </body>
+    </html>
+    """
+    schema, provenance = auditor._analyze_page_metadata(
+        html,
+        base_url="https://example.com/rdfa-curie",
+    )
+    assert schema.passed is True
+    assert "rdfa" in schema.detected_formats
+    assert schema.key_entities["TechArticle"] is True
+    assert schema.key_entities["Person"] is True
+
+    checks = {check.entity_type: check for check in schema.entity_checks}
+    assert checks["TechArticle"].source_format == "rdfa"
+    assert checks["TechArticle"].is_primary is True
+    assert checks["TechArticle"].complete is True
+    assert checks["TechArticle"].entity_id == "https://example.com/rdfa-curie#article"
+    assert checks["Person"].is_primary is False
+    assert checks["Person"].entity_id is None
+
+    assert provenance.passed is True
+    assert provenance.authors == ["Barbara Liskov"]
+    assert provenance.grounded_authors == ["Barbara Liskov"]
+    assert provenance.published_date == "2025-08-12"
+    assert "https://example.com/rdfa-curie#article" in provenance.entity_ids
+    assert all(not eid.startswith("_:") for eid in provenance.entity_ids)
+
+
+def test_unified_validator_prevents_primary_entity_masking_and_flags_dangling_ids():
+    html = """
+    <html lang="en">
+      <head>
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@graph": [
+            {
+              "@type": "Article",
+              "@id": "https://example.com/post#article",
+              "headline": "Graph Validation Post",
+              "author": {"@id": "https://example.com/#nonexistent-author"},
+              "datePublished": "2025-09-01",
+              "publisher": {"@id": "https://example.com/#org"}
+            },
+            {
+              "@type": "Organization",
+              "@id": "https://example.com/#org",
+              "name": "Example Org",
+              "url": "https://example.com/"
+            }
+          ]
+        }
+        </script>
+      </head>
+    </html>
+    """
+    report = extract_schema(html, base_url="https://example.com/post")
+    assert report.passed is False
+    checks = {check.entity_type: check for check in report.entity_checks}
+    assert checks["Article"].is_primary is True
+    assert checks["Article"].complete is False
+    assert checks["Article"].missing_properties == ["author"]
+    assert checks["Organization"].is_primary is False
+    assert checks["Organization"].complete is True
+    assert any("https://example.com/#nonexistent-author" in issue for issue in report.issues)
+
+
+def test_extruct_multiformat_opengraph_dublincore_twitter_citation_coverage():
+    html = """
+    <html lang="en">
+      <head>
+        <title>Unified Metadata Study</title>
+        <link rel="canonical" href="https://journal.example/study" />
+        <meta property="og:title" content="Unified Metadata Study" />
+        <meta property="og:url" content="https://journal.example/study" />
+        <meta property="og:site_name" content="Open Knowledge Press" />
+        <meta property="article:author" content="Dr. Elena Rostova" />
+        <meta name="twitter:card" content="summary_large_image" />
+        <meta name="twitter:title" content="Unified Metadata Study" />
+        <meta name="twitter:creator" content="@erostova" />
+        <meta name="DC.creator" content="Dr. Marcus Vance" />
+        <meta name="DC.publisher" content="Dublin Core Press" />
+        <meta name="dcterms.issued" content="2025-05-10" />
+        <meta name="dcterms.modified" content="2025-05-18" />
+        <meta name="citation_title" content="Unified Metadata Study" />
+        <meta name="citation_author" content="Dr. Elena Rostova" />
+        <meta name="citation_doi" content="10.1234/ums.2025.01" />
+      </head>
+      <body><p>Scholarly paper body.</p></body>
+    </html>
+    """
+    schema, provenance = auditor._analyze_page_metadata(
+        html,
+        base_url="https://journal.example/study",
+    )
+    assert "opengraph" in schema.detected_formats
+    assert "twitter-cards" in schema.detected_formats
+    assert "dublincore" in schema.detected_formats
+    assert "citation" in schema.detected_formats
+
+    assert schema.opengraph["og:title"] == "Unified Metadata Study"
+    assert schema.twitter_cards["twitter:card"] == "summary_large_image"
+    assert schema.dublin_core["dc.creator"] == ["Dr. Marcus Vance"]
+    assert schema.dublin_core["dc.publisher"] == ["Dublin Core Press"]
+    assert schema.scholarly_citation["citation_doi"] == ["10.1234/ums.2025.01"]
+
+    assert provenance.passed is True
+    assert "Dr. Elena Rostova" in provenance.authors
+    assert "Dr. Marcus Vance" in provenance.authors
+    assert "Dublin Core Press" in provenance.publishers
+    assert "Open Knowledge Press" in provenance.publishers
+    assert provenance.published_date == "2025-05-10"
+    assert provenance.modified_date == "2025-05-18"
+
+
+def test_extruct_per_syntax_error_isolation_and_no_external_http_requests(monkeypatch):
+    import urllib.request
+    import extruct
+    import requests
+
+    real_extract = extruct.extract
+
+    def flaky_extract(html, *args, syntaxes=None, **kwargs):
+        if syntaxes and ("rdfa" in syntaxes or "microdata" in syntaxes):
+            raise RuntimeError("Simulated malformed RDFa/Microdata crash")
+        return real_extract(html, *args, syntaxes=syntaxes, **kwargs)
+
+    monkeypatch.setattr(extruct, "extract", flaky_extract)
+
+    html = """
+    <html lang="en">
+      <head>
+        <title>Isolated Syntax Test</title>
+        <link rel="canonical" href="https://example.com/isolated" />
+        <meta property="og:title" content="Isolated Syntax Test" />
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "Article",
+          "headline": "Isolated Syntax Test",
+          "author": {"@type": "Person", "name": "Ada Lovelace"},
+          "datePublished": "2025-06-01"
+        }
+        </script>
+      </head>
+      <body vocab="https://schema.org/">
+        <div typeof="Article"><span property="headline">Broken RDFa</span></div>
+      </body>
+    </html>
+    """
+    schema, provenance = auditor._analyze_page_metadata(
+        html,
+        base_url="https://example.com/isolated",
+    )
+    assert schema.passed is True
+    assert "json-ld" in schema.detected_formats
+    assert "opengraph" in schema.detected_formats
+    assert provenance.passed is True
+    assert provenance.authors == ["Ada Lovelace"]
+
+    # Restore real extruct and verify zero external HTTP calls during RDFa extraction
+    monkeypatch.setattr(extruct, "extract", real_extract)
+
+    def fail_network(*args, **kwargs):
+        raise AssertionError("External HTTP request attempted during metadata extraction")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail_network)
+    monkeypatch.setattr(requests.sessions.Session, "request", fail_network)
+
+    rdfa_html = """
+    <html lang="en" prefix="sc: https://schema.org/">
+      <body vocab="https://schema.org/">
+        <article typeof="sc:Article">
+          <h1 property="sc:headline">Offline RDFa Extraction</h1>
+          <span property="sc:author" typeof="sc:Person"><span property="sc:name">Ada</span></span>
+          <meta property="sc:datePublished" content="2025-06-01" />
+        </article>
+      </body>
+    </html>
+    """
+    offline_schema = extract_schema(rdfa_html, base_url="https://example.com/offline")
+    assert offline_schema.passed is True
+    assert "rdfa" in offline_schema.detected_formats
+
+
+
 
 
 
