@@ -40,9 +40,58 @@ function renderCard({ icon, title, state, label, summary, detail, items = [] }) 
   </article>`;
 }
 
+function formatLlmsFilePath(url) {
+  try {
+    return new URL(url).pathname || url;
+  } catch {
+    return url;
+  }
+}
+
+function buildLlmsItems(files = []) {
+  const items = [];
+  for (const file of files) {
+    const path = formatLlmsFilePath(file.url);
+    if (!file.found) {
+      items.push(`${path}: ${file.error || "Not found"}`);
+      continue;
+    }
+
+    if (file.valid_markdown) {
+      const details = [];
+      if (file.section_count > 0) {
+        details.push(`${file.section_count} section${file.section_count === 1 ? "" : "s"}`);
+      }
+      if (file.link_count > 0) {
+        details.push(`${file.link_count} link${file.link_count === 1 ? "" : "s"}`);
+      }
+      items.push(details.length ? `${path}: Valid (${details.join(", ")})` : `${path}: Valid`);
+    } else if (Array.isArray(file.issues) && file.issues.length) {
+      for (const issue of file.issues) {
+        items.push(`${path}: ${issue}`);
+      }
+    } else {
+      items.push(`${path}: ${file.error || "Invalid Markdown"}`);
+    }
+
+    if (file.truncated) {
+      const sizeLabel =
+        typeof file.byte_length === "number"
+          ? `${file.byte_length.toLocaleString()} bytes total`
+          : "response size limit exceeded";
+      items.push(`${path}: Truncated (${sizeLabel}; parsed partial file)`);
+    }
+  }
+  return items;
+}
+
 function renderReport(data) {
   const robotsPass = data.robots.passed;
   const llmsPass = data.llms.passed;
+  const llmsFiles = Array.isArray(data.llms.files) ? data.llms.files : [];
+  const llmsFoundAny = llmsFiles.some((file) => file.found);
+  const llmsTruncatedAny = llmsFiles.some((file) => file.truncated);
+  const llmsItems = buildLlmsItems(llmsFiles);
   const jsKnown = data.javascript.rendering_available !== false && data.javascript.js_reliant !== null;
   const jsPass = jsKnown && !data.javascript.js_reliant;
   const schemaPass = data.schema.script_count > 0 && data.schema.invalid_script_count === 0;
@@ -113,8 +162,9 @@ function renderReport(data) {
     },
     {
       icon: "≡", title: "LLM guidance", state: llmsPass ? "pass" : "warn", label: llmsPass ? "Passed" : "Improve",
-      summary: llmsPass ? "Valid LLM guidance is available" : "Add an llms.txt file",
-      detail: llmsPass ? "At least one guidance file contains a clear Markdown heading." : "A valid llms.txt helps AI systems understand your most important content.",
+      summary: llmsSummary,
+      detail: llmsDetail,
+      items: llmsItems,
     },
     {
       icon: "⌁", title: "JavaScript reliance", state: !jsKnown ? "warn" : jsPass ? "pass" : "fail", label: !jsKnown ? "Not tested" : jsPass ? "Passed" : "High reliance",
@@ -144,6 +194,15 @@ function renderReport(data) {
         ? "Canonical identity, attribution, and timestamps help AI systems verify this page."
         : `Missing: ${missingProvenanceSignals.join(", ")}.`,
       items: provenanceItems,
+    },
+    {
+      icon: "❖",
+      title: "Sitemap & feeds",
+      state: discoveryPass ? "pass" : (discovery.sitemap_found && !discovery.sitemap_valid ? "fail" : "warn"),
+      label: discoveryPass ? "Passed" : "Improve",
+      summary: discoverySummary,
+      detail: discoveryDetail,
+      items: discoveryItems,
     },
   ];
   checkGrid.innerHTML = cards.map(renderCard).join("");

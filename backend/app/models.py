@@ -17,6 +17,7 @@ class RobotsReport(BaseModel):
     found: bool
     passed: bool
     agents: list[AgentRule]
+    sitemaps: list[str] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -25,6 +26,13 @@ class LLMsFileReport(BaseModel):
     found: bool
     valid_markdown: bool
     has_h1: bool
+    content_type: str | None = None
+    byte_length: int | None = None
+    truncated: bool = False
+    has_blockquote_summary: bool = False
+    section_count: int = 0
+    link_count: int = 0
+    issues: list[str] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -87,5 +95,6 @@ class AuditResponse(BaseModel):
     schema_org: SchemaReport = Field(alias="schema")
     content_structure: ContentStructureReport
     provenance: ProvenanceReport
+    discovery: DiscoveryReport
 
     model_config = {"populate_by_name": True}
