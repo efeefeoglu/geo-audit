@@ -19,6 +19,13 @@ class Settings(BaseSettings):
     max_sitemaps_to_check: int = 5
     max_sitemap_index_children: int = 5
     max_feeds_to_check: int = 5
+    deep_audit_budget_seconds: float = 8.0
+    deep_max_sitemaps_to_check: int = 25
+    deep_max_feeds_to_check: int = 10
+    deep_max_hreflang_checks: int = 5
+    deep_max_author_profile_checks: int = 5
+    max_sitemap_decompressed_bytes: int = 10_485_760
+    max_feed_bytes: int = 2_000_000
 
     model_config = SettingsConfigDict(env_prefix="GEO_AUDIT_", env_file=".env")
 

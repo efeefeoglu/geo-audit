@@ -20,6 +20,7 @@ async def audit(payload: AuditRequest) -> AuditResponse:
         return await run_audit(
             str(payload.url),
             include_deep_verification=payload.include_deep_verification,
+            depth=payload.depth,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

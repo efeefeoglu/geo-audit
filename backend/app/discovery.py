@@ -1,0 +1,1162 @@
+import asyncio
+import heapq
+import io
+import json
+import re
+import time
+import xml.etree.ElementTree as ET
+import zlib
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import BinaryIO, Literal
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+from bs4 import BeautifulSoup
+
+from .config import Settings, settings
+from .models import DiscoveryReport, FeedLink, MarkdownAlternateLink, ValidationFinding
+from .provenance import normalize_url_for_comparison, rel_tokens
+from .security import validate_public_url
+
+UrlValidator = Callable[[str], Awaitable[None]]
+
+FEED_MEDIA_TYPES = frozenset({"application/rss+xml", "application/atom+xml", "application/feed+json"})
+ACCEPTED_FEED_RESPONSE_MEDIA_TYPES = frozenset(
+    {
+        "application/rss+xml",
+        "application/atom+xml",
+        "application/feed+json",
+        "application/xml",
+        "text/xml",
+        "application/rdf+xml",
+        "application/json",
+    }
+)
+MARKDOWN_MEDIA_TYPES = frozenset({"text/markdown", "text/x-markdown"})
+GZIP_MEDIA_TYPES = frozenset({"application/gzip", "application/x-gzip"})
+MAX_SITEMAP_REDIRECTS = 5
+UNSAFE_XML_PATTERN = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_UNSAFE_XML_BYTES_PATTERN = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_GZIP_MAGIC = b"\x1f\x8b"
+_STREAM_CHUNK_SIZE = 32_768
+_UNSAFE_OVERLAP_BYTES = 32
+
+
+class SitemapSizeLimitError(Exception):
+    """Raised when a sitemap stream exceeds the allowed decompressed byte ceiling."""
+
+
+class SitemapUnsafeXMLError(Exception):
+    """Raised when an XML stream contains disallowed DTD or ENTITY declarations."""
+
+
+class SitemapDecompressionError(Exception):
+    """Raised when a gzipped sitemap stream cannot be decompressed."""
+
+
+@dataclass
+class SitemapScanResult:
+    valid: bool
+    sitemap_type: Literal["urlset", "sitemapindex"] | None = None
+    url_count: int = 0
+    latest_lastmod: str | None = None
+    latest_dt: datetime | None = None
+    matched_target: bool = False
+    child_sitemaps: list[str] = field(default_factory=list)
+    error: str | None = None
+    error_code: str | None = None
+
+
+def _normalize_media_type(content_type: str | None) -> str | None:
+    if not content_type:
+        return None
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    return media_type or None
+
+
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def _parse_lastmod(value: str) -> datetime | None:
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    normalized = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+    if re.fullmatch(r"\d{4}", normalized):
+        normalized = f"{normalized}-01-01"
+    elif re.fullmatch(r"\d{4}-\d{2}", normalized):
+        normalized = f"{normalized}-01"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+class _BoundedXMLStream(io.RawIOBase):
+    """Streaming reader that enforces decompressed-byte caps and rejects XML DTD/ENTITY."""
+
+    def __init__(
+        self,
+        raw_stream: BinaryIO,
+        *,
+        max_decompressed_bytes: int,
+        is_gzip: bool = False,
+    ) -> None:
+        self._raw_stream = raw_stream
+        self._max_decompressed_bytes = max_decompressed_bytes
+        self._is_gzip: bool | None = True if is_gzip else None
+        self._decompressor: zlib.Decompress | None = (
+            zlib.decompressobj(16 + zlib.MAX_WBITS) if is_gzip else None
+        )
+        self._pending = bytearray()
+        self._total_output_bytes = 0
+        self._tail = b""
+        self._eof = False
+
+    def readable(self) -> bool:
+        return True
+
+    def _emit_checked(self, data: bytes) -> None:
+        if not data:
+            return
+        self._total_output_bytes += len(data)
+        if self._total_output_bytes > self._max_decompressed_bytes:
+            raise SitemapSizeLimitError(
+                f"Sitemap exceeded maximum decompressed size of {self._max_decompressed_bytes} bytes"
+            )
+        window = self._tail + data
+        if _UNSAFE_XML_BYTES_PATTERN.search(window):
+            raise SitemapUnsafeXMLError("XML DTD and entity declarations are not allowed")
+        self._tail = window[-_UNSAFE_OVERLAP_BYTES:]
+        self._pending.extend(data)
+
+    def _fill_pending(self, min_bytes: int) -> None:
+        while len(self._pending) < min_bytes and not self._eof:
+            if self._decompressor is not None and self._decompressor.unconsumed_tail:
+                remaining_allowance = (self._max_decompressed_bytes - self._total_output_bytes) + 1
+                try:
+                    out = self._decompressor.decompress(
+                        self._decompressor.unconsumed_tail,
+                        max(1, min(_STREAM_CHUNK_SIZE, remaining_allowance)),
+                    )
+                except zlib.error as exc:
+                    raise SitemapDecompressionError(f"Invalid gzip stream: {exc}") from exc
+                self._emit_checked(out)
+                continue
+
+            raw_chunk = self._raw_stream.read(_STREAM_CHUNK_SIZE)
+            if not raw_chunk:
+                if self._decompressor is not None:
+                    remaining_allowance = (self._max_decompressed_bytes - self._total_output_bytes) + 1
+                    try:
+                        flushed = self._decompressor.flush(max(1, remaining_allowance))
+                    except zlib.error as exc:
+                        raise SitemapDecompressionError(f"Invalid gzip stream: {exc}") from exc
+                    if flushed:
+                        self._emit_checked(flushed)
+                    if self._decompressor.unused_data:
+                        # Ignore trailing garbage only if stream finished cleanly
+                        pass
+                self._eof = True
+                break
+
+            if self._is_gzip is None:
+                self._is_gzip = raw_chunk.startswith(_GZIP_MAGIC)
+                if self._is_gzip:
+                    self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+
+            if self._decompressor is not None:
+                remaining_allowance = (self._max_decompressed_bytes - self._total_output_bytes) + 1
+                try:
+                    out = self._decompressor.decompress(
+                        raw_chunk,
+                        max(1, min(_STREAM_CHUNK_SIZE, remaining_allowance)),
+                    )
+                except zlib.error as exc:
+                    raise SitemapDecompressionError(f"Invalid gzip stream: {exc}") from exc
+                self._emit_checked(out)
+            else:
+                self._emit_checked(raw_chunk)
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            while not self._eof:
+                self._fill_pending(len(self._pending) + _STREAM_CHUNK_SIZE)
+            data = bytes(self._pending)
+            self._pending.clear()
+            return data
+        if size == 0:
+            return b""
+        self._fill_pending(size)
+        data = bytes(self._pending[:size])
+        del self._pending[:size]
+        return data
+
+    def readinto(self, buffer: bytearray | memoryview) -> int:
+        data = self.read(len(buffer))
+        n = len(data)
+        buffer[:n] = data
+        return n
+
+
+def scan_sitemap_stream(
+    raw_stream: BinaryIO,
+    *,
+    max_decompressed_bytes: int | None = None,
+    target_normalized_url: str | None = None,
+    is_gzip: bool = False,
+) -> SitemapScanResult:
+    """Stream-parse a plain or gzipped sitemap XML stream with bounded memory via ET.iterparse."""
+    limit = (
+        max_decompressed_bytes
+        if max_decompressed_bytes is not None
+        else settings.max_sitemap_decompressed_bytes
+    )
+    reader = _BoundedXMLStream(
+        raw_stream,
+        max_decompressed_bytes=limit,
+        is_gzip=is_gzip,
+    )
+
+    root_elem: ET.Element | None = None
+    sitemap_type: Literal["urlset", "sitemapindex"] | None = None
+    entry_tag: str | None = None
+    url_count = 0
+    latest_dt: datetime | None = None
+    latest_raw: str | None = None
+    matched_target = False
+    child_sitemaps: list[str] = []
+
+    try:
+        for event, elem in ET.iterparse(reader, events=("start", "end")):
+            tag_name = _local_tag(elem.tag)
+            if event == "start" and root_elem is None:
+                root_elem = elem
+                if tag_name == "urlset":
+                    sitemap_type = "urlset"
+                    entry_tag = "url"
+                elif tag_name == "sitemapindex":
+                    sitemap_type = "sitemapindex"
+                    entry_tag = "sitemap"
+                else:
+                    return SitemapScanResult(
+                        valid=False,
+                        error=f"Unsupported sitemap root element: {tag_name}",
+                        error_code="sitemap_parse_error",
+                    )
+                continue
+
+            if event == "end" and entry_tag is not None and tag_name == entry_tag:
+                has_loc = False
+                for field_elem in elem:
+                    field_tag = _local_tag(field_elem.tag)
+                    text = (field_elem.text or "").strip()
+                    if not text:
+                        continue
+                    if field_tag == "loc" and not has_loc:
+                        url_count += 1
+                        has_loc = True
+                        if sitemap_type == "urlset":
+                            if (
+                                target_normalized_url is not None
+                                and not matched_target
+                                and normalize_url_for_comparison(text) == target_normalized_url
+                            ):
+                                matched_target = True
+                        elif sitemap_type == "sitemapindex":
+                            child_sitemaps.append(text)
+                    elif field_tag == "lastmod":
+                        parsed_dt = _parse_lastmod(text)
+                        if parsed_dt is not None and (latest_dt is None or parsed_dt > latest_dt):
+                            latest_dt = parsed_dt
+                            latest_raw = text
+
+                elem.clear()
+                if root_elem is not None:
+                    root_elem.clear()
+    except SitemapSizeLimitError as exc:
+        return SitemapScanResult(
+            valid=False,
+            error=str(exc),
+            error_code="sitemap_decompressed_size_exceeded",
+        )
+    except SitemapUnsafeXMLError as exc:
+        return SitemapScanResult(
+            valid=False,
+            error=str(exc),
+            error_code="sitemap_unsafe_xml",
+        )
+    except SitemapDecompressionError as exc:
+        return SitemapScanResult(
+            valid=False,
+            error=str(exc),
+            error_code="sitemap_parse_error",
+        )
+    except ET.ParseError as exc:
+        if reader._total_output_bytes == 0:
+            return SitemapScanResult(
+                valid=False,
+                error="Sitemap XML is empty",
+                error_code="sitemap_parse_error",
+            )
+        return SitemapScanResult(
+            valid=False,
+            error=f"Malformed XML: {exc}",
+            error_code="sitemap_parse_error",
+        )
+
+    if root_elem is None or sitemap_type is None:
+        return SitemapScanResult(
+            valid=False,
+            error="Sitemap XML is empty",
+            error_code="sitemap_parse_error",
+        )
+
+    return SitemapScanResult(
+        valid=True,
+        sitemap_type=sitemap_type,
+        url_count=url_count,
+        latest_lastmod=latest_raw,
+        latest_dt=latest_dt,
+        matched_target=matched_target,
+        child_sitemaps=child_sitemaps,
+    )
+
+
+def parse_sitemap_xml(xml_text: str) -> tuple[bool, str | None, int, str | None, str | None]:
+    """Safely stream-parse a sitemap XML document via ET.iterparse.
+
+    Returns (sitemap_valid, sitemap_type, url_count, latest_lastmod, error).
+    """
+    cleaned = xml_text.lstrip("\ufeff").strip()
+    if not cleaned:
+        return False, None, 0, None, "Sitemap XML is empty"
+    result = scan_sitemap_stream(io.BytesIO(cleaned.encode("utf-8")))
+    return result.valid, result.sitemap_type, result.url_count, result.latest_lastmod, result.error
+
+
+def extract_feeds(html: str, final_url: str) -> list[FeedLink]:
+    head = BeautifulSoup(html, "html.parser").head
+    if head is None:
+        return []
+
+    feeds: list[FeedLink] = []
+    seen_urls: set[str] = set()
+    for link in head.find_all("link"):
+        tokens = rel_tokens(link.get("rel"))
+        if "alternate" not in tokens:
+            continue
+
+        raw_type = link.get("type")
+        if not isinstance(raw_type, str):
+            continue
+        media_type = raw_type.split(";", 1)[0].strip().lower()
+        if media_type not in FEED_MEDIA_TYPES:
+            continue
+
+        raw_href = link.get("href")
+        if not isinstance(raw_href, str) or not raw_href.strip():
+            continue
+        resolved_url = urljoin(final_url, raw_href.strip())
+        if resolved_url in seen_urls:
+            continue
+        seen_urls.add(resolved_url)
+
+        raw_title = link.get("title")
+        title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+        feeds.append(FeedLink(url=resolved_url, type=media_type, title=title))
+
+    return feeds
+
+
+def extract_markdown_alternates(html: str, final_url: str) -> list[MarkdownAlternateLink]:
+    head = BeautifulSoup(html, "html.parser").head
+    if head is None:
+        return []
+
+    links: list[MarkdownAlternateLink] = []
+    seen_urls: set[str] = set()
+    for link in head.find_all("link"):
+        tokens = rel_tokens(link.get("rel"))
+        if "alternate" not in tokens:
+            continue
+
+        raw_type = link.get("type")
+        if not isinstance(raw_type, str):
+            continue
+        media_type = raw_type.split(";", 1)[0].strip().lower()
+        if media_type not in MARKDOWN_MEDIA_TYPES:
+            continue
+
+        raw_href = link.get("href")
+        if not isinstance(raw_href, str) or not raw_href.strip():
+            continue
+        resolved_url = urljoin(final_url, raw_href.strip())
+        if resolved_url in seen_urls:
+            continue
+        seen_urls.add(resolved_url)
+
+        raw_title = link.get("title")
+        title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+        links.append(MarkdownAlternateLink(url=resolved_url, type=media_type, title=title))
+
+    return links
+
+
+def has_vary_accept(headers: httpx.Headers | Mapping[str, str] | None) -> bool:
+    if not headers:
+        return False
+    if hasattr(headers, "get_list"):
+        values = headers.get_list("vary")
+    else:
+        values = [val for key, val in headers.items() if key.lower() == "vary"]
+    for raw_val in values:
+        if not isinstance(raw_val, str):
+            continue
+        for token in raw_val.split(","):
+            if token.strip().lower() == "accept":
+                return True
+    return False
+
+
+def _child_sitemap_priority(child_url: str, final_url: str, index: int) -> tuple[int, int, int]:
+    child_parts = urlsplit(child_url)
+    target_parts = urlsplit(final_url)
+    same_host = 0 if (child_parts.hostname or "").lower() == (target_parts.hostname or "").lower() else 1
+
+    target_segments = [seg for seg in target_parts.path.lower().split("/") if seg]
+    child_path_lower = child_parts.path.lower()
+    child_segments = [seg for seg in child_path_lower.split("/") if seg]
+
+    prefix_score = 0
+    for c_seg, t_seg in zip(child_segments, target_segments):
+        if c_seg == t_seg:
+            prefix_score += 2
+        else:
+            break
+    if target_segments and any(seg in child_path_lower for seg in target_segments[:2]):
+        prefix_score += 1
+
+    return same_host, -prefix_score, index
+
+
+def validate_feed_payload(
+    payload_text: str,
+    declared_type: str,
+    response_content_type: str | None = None,
+) -> tuple[bool, str | None, str | None]:
+    """Validate an RSS, Atom, or JSON Feed payload body.
+
+    Returns (valid, error_code, error_message).
+    """
+    cleaned = payload_text.lstrip("\ufeff").strip()
+    if not cleaned:
+        return False, "feed_invalid_payload", "Feed payload is empty."
+
+    expects_json = (
+        declared_type == "application/feed+json"
+        or response_content_type in {"application/feed+json", "application/json"}
+        or cleaned.startswith("{")
+    )
+    if expects_json:
+        try:
+            parsed = json.loads(cleaned)
+        except (json.JSONDecodeError, TypeError) as exc:
+            return False, "feed_invalid_payload", f"Invalid JSON Feed syntax: {exc}"
+        if not isinstance(parsed, dict):
+            return False, "feed_invalid_payload", "JSON Feed root must be a JSON object."
+        version = parsed.get("version")
+        items = parsed.get("items")
+        if not isinstance(version, str) or not version.strip():
+            return False, "feed_invalid_payload", "JSON Feed is missing required 'version' string."
+        if not isinstance(items, list):
+            return False, "feed_invalid_payload", "JSON Feed is missing required 'items' array."
+        return True, None, None
+
+    if UNSAFE_XML_PATTERN.search(cleaned):
+        return False, "feed_unsafe_xml", "Feed XML contains disallowed DTD or ENTITY declarations."
+
+    try:
+        root = ET.fromstring(cleaned)
+    except ET.ParseError as exc:
+        return False, "feed_invalid_payload", f"Malformed feed XML: {exc}"
+
+    root_tag = _local_tag(root.tag)
+    if root_tag not in {"rss", "feed", "rdf"}:
+        return False, "feed_invalid_payload", f"Unsupported feed XML root element: <{root_tag}>."
+    return True, None, None
+
+
+async def _probe_feed(
+    client: httpx.AsyncClient,
+    feed: FeedLink,
+    *,
+    depth: Literal["standard", "deep"],
+    max_feed_bytes: int,
+    validate_url: UrlValidator,
+) -> tuple[FeedLink, list[ValidationFinding]]:
+    findings: list[ValidationFinding] = []
+    try:
+        current_url = feed.url
+        await validate_url(current_url)
+
+        async def _follow_redirects_head() -> httpx.Response:
+            nonlocal current_url
+            redirects = 0
+            while True:
+                resp = await client.head(current_url, follow_redirects=False)
+                if not resp.is_redirect:
+                    return resp
+                location = resp.headers.get("location")
+                if not location:
+                    return resp
+                redirects += 1
+                if redirects > MAX_SITEMAP_REDIRECTS:
+                    raise httpx.TooManyRedirects("Exceeded maximum feed redirects", request=resp.request)
+                next_url = urljoin(str(resp.url), location)
+                await validate_url(next_url)
+                current_url = next_url
+
+        async def _follow_redirects_get(*, read_body: bool) -> tuple[httpx.Response, bytes, bool]:
+            nonlocal current_url
+            redirects = 0
+            while True:
+                async with client.stream("GET", current_url, follow_redirects=False) as stream_resp:
+                    if stream_resp.is_redirect:
+                        location = stream_resp.headers.get("location")
+                        if not location:
+                            return stream_resp, b"", False
+                        redirects += 1
+                        if redirects > MAX_SITEMAP_REDIRECTS:
+                            raise httpx.TooManyRedirects(
+                                "Exceeded maximum feed redirects",
+                                request=stream_resp.request,
+                            )
+                        next_url = urljoin(str(stream_resp.url), location)
+                        await validate_url(next_url)
+                        current_url = next_url
+                        continue
+
+                    if not read_body:
+                        return stream_resp, b"", False
+
+                    chunks: list[bytes] = []
+                    total = 0
+                    truncated = False
+                    async for chunk in stream_resp.aiter_bytes():
+                        if not chunk:
+                            continue
+                        if total + len(chunk) > max_feed_bytes:
+                            remaining = max_feed_bytes - total
+                            if remaining > 0:
+                                chunks.append(chunk[:remaining])
+                            truncated = True
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                    return stream_resp, b"".join(chunks), truncated
+
+        body_bytes = b""
+        truncated = False
+        if depth == "deep":
+            response, body_bytes, truncated = await _follow_redirects_get(read_body=True)
+        else:
+            response = await _follow_redirects_head()
+            if response.status_code in (405, 501):
+                response, _, _ = await _follow_redirects_get(read_body=False)
+
+        status_code = int(response.status_code)
+        content_type = _normalize_media_type(response.headers.get("content-type"))
+        reachable = 200 <= status_code < 300
+        error = None if reachable else f"HTTP {status_code}"
+
+        if not reachable:
+            findings.append(
+                ValidationFinding(
+                    code="feed_unreachable",
+                    severity="warning",
+                    message=f"Feed '{feed.url}' is unreachable (HTTP {status_code}).",
+                    target=feed.url,
+                )
+            )
+        else:
+            if content_type is not None and content_type not in ACCEPTED_FEED_RESPONSE_MEDIA_TYPES:
+                findings.append(
+                    ValidationFinding(
+                        code="feed_unexpected_media_type",
+                        severity="warning",
+                        message=f"Feed '{feed.url}' returned unexpected Content-Type '{content_type}'.",
+                        target=feed.url,
+                    )
+                )
+            if depth == "deep":
+                if truncated:
+                    findings.append(
+                        ValidationFinding(
+                            code="feed_truncated",
+                            severity="warning",
+                            message=f"Feed '{feed.url}' exceeded {max_feed_bytes} bytes and was truncated before validation.",
+                            target=feed.url,
+                        )
+                    )
+                else:
+                    body_text = body_bytes.decode(response.encoding or "utf-8", errors="replace")
+                    valid_payload, err_code, err_msg = validate_feed_payload(
+                        body_text,
+                        feed.type,
+                        content_type,
+                    )
+                    if not valid_payload and err_code and err_msg:
+                        findings.append(
+                            ValidationFinding(
+                                code=err_code,
+                                severity="error",
+                                message=f"Feed '{feed.url}' payload validation failed: {err_msg}",
+                                target=feed.url,
+                            )
+                        )
+
+        updated = feed.model_copy(
+            update={
+                "reachable": reachable,
+                "status_code": status_code,
+                "content_type": content_type,
+                "error": error,
+            }
+        )
+        return updated, findings
+    except ValueError as exc:
+        findings.append(
+            ValidationFinding(
+                code="feed_ssrf_blocked",
+                severity="error",
+                message=f"Feed '{feed.url}' blocked by SSRF guard: {exc}",
+                target=feed.url,
+            )
+        )
+        return feed.model_copy(update={"reachable": False, "error": str(exc)}), findings
+    except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+        detail = str(exc) or "Request failed"
+        findings.append(
+            ValidationFinding(
+                code="feed_unreachable",
+                severity="warning",
+                message=f"Feed '{feed.url}' is unreachable ({detail}).",
+                target=feed.url,
+            )
+        )
+        return feed.model_copy(update={"reachable": False, "error": detail}), findings
+
+
+async def _probe_feeds(
+    client: httpx.AsyncClient,
+    feeds: list[FeedLink],
+    *,
+    depth: Literal["standard", "deep"],
+    max_feeds: int,
+    max_feed_bytes: int,
+    deadline: float | None,
+    validate_url: UrlValidator,
+) -> tuple[list[FeedLink], list[ValidationFinding], bool]:
+    if not feeds or max_feeds <= 0:
+        return feeds, [], False
+
+    to_probe = feeds[:max_feeds]
+    remaining_feeds = feeds[max_feeds:]
+    all_findings: list[ValidationFinding] = []
+    budget_exceeded = False
+
+    if depth == "standard" or deadline is None:
+        results = await asyncio.gather(
+            *(
+                _probe_feed(
+                    client,
+                    feed,
+                    depth=depth,
+                    max_feed_bytes=max_feed_bytes,
+                    validate_url=validate_url,
+                )
+                for feed in to_probe
+            )
+        )
+        probed = [item[0] for item in results]
+        for _, item_findings in results:
+            all_findings.extend(item_findings)
+        return [*probed, *remaining_feeds], all_findings, False
+
+    probed_list: list[FeedLink] = []
+    for idx, feed in enumerate(to_probe):
+        remaining_time = deadline - time.monotonic()
+        if remaining_time <= 0:
+            budget_exceeded = True
+            probed_list.extend(to_probe[idx:])
+            break
+        try:
+            updated, item_findings = await asyncio.wait_for(
+                _probe_feed(
+                    client,
+                    feed,
+                    depth=depth,
+                    max_feed_bytes=max_feed_bytes,
+                    validate_url=validate_url,
+                ),
+                timeout=remaining_time,
+            )
+            probed_list.append(updated)
+            all_findings.extend(item_findings)
+        except asyncio.TimeoutError:
+            budget_exceeded = True
+            probed_list.extend(to_probe[idx:])
+            break
+
+    return [*probed_list, *remaining_feeds], all_findings, budget_exceeded
+
+
+async def _fetch_and_scan_sitemap(
+    client: httpx.AsyncClient,
+    sitemap_url: str,
+    *,
+    target_normalized_url: str,
+    max_decompressed_bytes: int,
+    validate_url: UrlValidator,
+) -> tuple[str, bool, SitemapScanResult]:
+    try:
+        current_url = sitemap_url
+        await validate_url(current_url)
+        redirects = 0
+        while True:
+            async with client.stream("GET", current_url, follow_redirects=False) as response:
+                if response.is_redirect:
+                    location = response.headers.get("location")
+                    if not location:
+                        response.raise_for_status()
+                    redirects += 1
+                    if redirects > MAX_SITEMAP_REDIRECTS:
+                        raise httpx.TooManyRedirects(
+                            "Exceeded maximum sitemap redirects",
+                            request=response.request,
+                        )
+                    next_url = urljoin(str(response.url), location)
+                    await validate_url(next_url)
+                    current_url = next_url
+                    continue
+
+                response.raise_for_status()
+                final_sitemap_url = str(response.url) if getattr(response, "url", None) is not None else current_url
+                if final_sitemap_url != current_url:
+                    await validate_url(final_sitemap_url)
+
+                content_encoding = (response.headers.get("content-encoding") or "").strip().lower()
+                content_type = _normalize_media_type(response.headers.get("content-type"))
+                already_decoded_by_httpx = False
+                if response.is_stream_consumed:
+                    raw_bytes = response.content
+                    if len(raw_bytes) > max_decompressed_bytes:
+                        return (
+                            final_sitemap_url,
+                            True,
+                            SitemapScanResult(
+                                valid=False,
+                                error=f"Sitemap exceeded maximum size of {max_decompressed_bytes} bytes",
+                                error_code="sitemap_decompressed_size_exceeded",
+                            ),
+                        )
+                    already_decoded_by_httpx = content_encoding in {"gzip", "x-gzip"} and not raw_bytes.startswith(_GZIP_MAGIC)
+                else:
+                    use_raw = content_encoding in ("", "gzip", "x-gzip")
+                    raw_chunks: list[bytes] = []
+                    total_raw = 0
+                    iterator = response.aiter_raw() if use_raw else response.aiter_bytes()
+                    async for chunk in iterator:
+                        if not chunk:
+                            continue
+                        total_raw += len(chunk)
+                        if total_raw > max_decompressed_bytes:
+                            return (
+                                final_sitemap_url,
+                                True,
+                                SitemapScanResult(
+                                    valid=False,
+                                    error=f"Sitemap exceeded maximum size of {max_decompressed_bytes} bytes",
+                                    error_code="sitemap_decompressed_size_exceeded",
+                                ),
+                            )
+                        raw_chunks.append(chunk)
+                    raw_bytes = b"".join(raw_chunks)
+                break
+    except ValueError as exc:
+        return (
+            sitemap_url,
+            False,
+            SitemapScanResult(valid=False, error=str(exc), error_code="sitemap_ssrf_blocked"),
+        )
+    except httpx.HTTPStatusError as exc:
+        status_code = int(exc.response.status_code)
+        err_code = "sitemap_not_found" if status_code == 404 else "sitemap_http_error"
+        return (
+            sitemap_url,
+            False,
+            SitemapScanResult(valid=False, error=f"HTTP {status_code}", error_code=err_code),
+        )
+    except httpx.HTTPError as exc:
+        return (
+            sitemap_url,
+            False,
+            SitemapScanResult(valid=False, error=str(exc), error_code="sitemap_http_error"),
+        )
+
+    is_gzip = raw_bytes.startswith(_GZIP_MAGIC) or (
+        not already_decoded_by_httpx
+        and (
+            urlsplit(final_sitemap_url).path.lower().endswith(".gz")
+            or content_type in GZIP_MEDIA_TYPES
+            or content_encoding in {"gzip", "x-gzip"}
+        )
+    )
+    scan_result = scan_sitemap_stream(
+        io.BytesIO(raw_bytes),
+        max_decompressed_bytes=max_decompressed_bytes,
+        target_normalized_url=target_normalized_url,
+        is_gzip=is_gzip,
+    )
+    return final_sitemap_url, True, scan_result
+
+
+async def check_discovery(
+    client: httpx.AsyncClient,
+    root: str,
+    final_url: str,
+    raw_html: str,
+    declared_sitemaps: list[str],
+    response_headers: httpx.Headers | Mapping[str, str] | None = None,
+    *,
+    depth: Literal["standard", "deep"] = "standard",
+    deadline: float | None = None,
+    config: Settings | None = None,
+    validate_url: UrlValidator = validate_public_url,
+) -> DiscoveryReport:
+    cfg = config if config is not None else settings
+    extracted_feeds = extract_feeds(raw_html, final_url)
+    markdown_alternates = extract_markdown_alternates(raw_html, final_url)
+    vary_accept = has_vary_accept(response_headers)
+
+    max_feeds = cfg.deep_max_feeds_to_check if depth == "deep" else cfg.max_feeds_to_check
+    feeds, feed_findings, feed_budget_exceeded = await _probe_feeds(
+        client,
+        extracted_feeds,
+        depth=depth,
+        max_feeds=max_feeds,
+        max_feed_bytes=cfg.max_feed_bytes,
+        deadline=deadline if depth == "deep" else None,
+        validate_url=validate_url,
+    )
+    reachable_feed_count = sum(1 for feed in feeds if feed.reachable is True)
+
+    issues: list[str] = []
+    findings: list[ValidationFinding] = list(feed_findings)
+    for feed in feeds:
+        if feed.reachable is False:
+            detail = feed.error or (f"HTTP {feed.status_code}" if feed.status_code is not None else "unreachable")
+            issues.append(f"Feed '{feed.url}' is unreachable ({detail}).")
+    for f_finding in feed_findings:
+        if f_finding.code in {"feed_invalid_payload", "feed_unsafe_xml", "feed_truncated"}:
+            issues.append(f_finding.message)
+
+    if declared_sitemaps:
+        deduped_sitemaps: list[str] = []
+        for entry in declared_sitemaps:
+            resolved = urljoin(root, entry)
+            if resolved not in deduped_sitemaps:
+                deduped_sitemaps.append(resolved)
+        sitemap_source: Literal["robots", "default"] = "robots"
+    else:
+        deduped_sitemaps = [urljoin(root, "sitemap.xml")]
+        sitemap_source = "default"
+
+    normalized_final_url = normalize_url_for_comparison(final_url)
+    primary_sitemap_url = deduped_sitemaps[0]
+
+    sitemaps_checked = 0
+    sitemap_found = False
+    sitemap_valid = False
+    primary_sitemap_type: Literal["urlset", "sitemapindex"] | None = None
+    urlset_url_count = 0
+    fallback_index_count = 0
+    latest_dt: datetime | None = None
+    latest_lastmod: str | None = None
+    first_error: str | None = None
+    matched_final_url = False
+    inspected_any_urlset = False
+    incomplete_search = False
+    budget_exceeded = feed_budget_exceeded
+    visited_sitemaps: set[str] = set()
+
+    def _record_sitemap_error(target: str, scan: SitemapScanResult, *, is_child: bool = False) -> None:
+        nonlocal first_error, incomplete_search
+        err_msg = scan.error or "Unknown sitemap error"
+        if first_error is None:
+            first_error = err_msg
+        prefix = "Child sitemap" if is_child else "Sitemap"
+        issues.append(f"{prefix} '{target}' error: {err_msg}")
+        findings.append(
+            ValidationFinding(
+                code=scan.error_code or "sitemap_parse_error",
+                severity="error",
+                message=f"{prefix} '{target}' error: {err_msg}",
+                target=target,
+            )
+        )
+        incomplete_search = True
+
+    def _merge_lastmod(scan: SitemapScanResult) -> None:
+        nonlocal latest_dt, latest_lastmod
+        if scan.latest_dt is not None and (latest_dt is None or scan.latest_dt > latest_dt):
+            latest_dt = scan.latest_dt
+            latest_lastmod = scan.latest_lastmod
+        elif latest_lastmod is None and scan.latest_lastmod is not None:
+            latest_lastmod = scan.latest_lastmod
+
+    if depth == "standard":
+        capped = len(deduped_sitemaps) > cfg.max_sitemaps_to_check
+        incomplete_search = capped
+        if capped:
+            findings.append(
+                ValidationFinding(
+                    code="sitemap_traversal_capped",
+                    severity="warning",
+                    message=f"Declared sitemap list exceeded standard cap of {cfg.max_sitemaps_to_check}.",
+                    target=primary_sitemap_url,
+                )
+            )
+        top_candidates = deduped_sitemaps[: cfg.max_sitemaps_to_check]
+        child_candidates: list[str] = []
+
+        for candidate in top_candidates:
+            if candidate in visited_sitemaps:
+                continue
+            visited_sitemaps.add(candidate)
+            sitemaps_checked += 1
+            resolved_url, found, scan = await _fetch_and_scan_sitemap(
+                client,
+                candidate,
+                target_normalized_url=normalized_final_url,
+                max_decompressed_bytes=cfg.max_sitemap_decompressed_bytes,
+                validate_url=validate_url,
+            )
+            visited_sitemaps.add(resolved_url)
+
+            if found:
+                sitemap_found = True
+            if scan.error:
+                _record_sitemap_error(candidate, scan)
+                continue
+            if scan.valid:
+                if not sitemap_valid:
+                    primary_sitemap_url = resolved_url
+                    primary_sitemap_type = scan.sitemap_type
+                sitemap_valid = True
+                _merge_lastmod(scan)
+
+                if scan.sitemap_type == "urlset":
+                    inspected_any_urlset = True
+                    urlset_url_count += scan.url_count
+                    if scan.matched_target:
+                        matched_final_url = True
+                elif scan.sitemap_type == "sitemapindex":
+                    fallback_index_count += scan.url_count
+                    for child_loc in scan.child_sitemaps:
+                        resolved_child = urljoin(resolved_url, child_loc)
+                        if resolved_child not in visited_sitemaps and resolved_child not in child_candidates:
+                            child_candidates.append(resolved_child)
+
+        if child_candidates and not matched_final_url:
+            prioritized_children = [
+                url
+                for _, url in sorted(
+                    enumerate(child_candidates),
+                    key=lambda pair: _child_sitemap_priority(pair[1], final_url, pair[0]),
+                )
+            ]
+            if len(prioritized_children) > cfg.max_sitemap_index_children:
+                incomplete_search = True
+                findings.append(
+                    ValidationFinding(
+                        code="sitemap_traversal_capped",
+                        severity="warning",
+                        message=f"Sitemap index children exceeded standard cap of {cfg.max_sitemap_index_children}.",
+                        target=primary_sitemap_url,
+                    )
+                )
+            children_to_check = prioritized_children[: cfg.max_sitemap_index_children]
+
+            for child_url in children_to_check:
+                if matched_final_url:
+                    break
+                if child_url in visited_sitemaps:
+                    continue
+                visited_sitemaps.add(child_url)
+                sitemaps_checked += 1
+                resolved_child_url, _, scan = await _fetch_and_scan_sitemap(
+                    client,
+                    child_url,
+                    target_normalized_url=normalized_final_url,
+                    max_decompressed_bytes=cfg.max_sitemap_decompressed_bytes,
+                    validate_url=validate_url,
+                )
+                visited_sitemaps.add(resolved_child_url)
+
+                if scan.error:
+                    _record_sitemap_error(child_url, scan, is_child=True)
+                    continue
+                if scan.valid:
+                    _merge_lastmod(scan)
+                    if scan.sitemap_type == "urlset":
+                        inspected_any_urlset = True
+                        urlset_url_count += scan.url_count
+                        if scan.matched_target:
+                            matched_final_url = True
+                    elif scan.sitemap_type == "sitemapindex":
+                        incomplete_search = True
+    else:
+        # Deep mode: prioritized traversal across nested <sitemapindex> trees up to deep_max_sitemaps_to_check
+        max_deep_sitemaps = max(1, cfg.deep_max_sitemaps_to_check)
+        queue: list[tuple[tuple[int, int, int, int], str, bool]] = []
+        enqueued: set[str] = set()
+        seq = 0
+
+        for idx, candidate in enumerate(deduped_sitemaps):
+            if candidate not in enqueued:
+                enqueued.add(candidate)
+                heapq.heappush(queue, ((0, 0, 0, idx), candidate, False))
+                seq += 1
+
+        while queue and not matched_final_url:
+            if sitemaps_checked >= max_deep_sitemaps:
+                incomplete_search = True
+                findings.append(
+                    ValidationFinding(
+                        code="sitemap_traversal_capped",
+                        severity="warning",
+                        message=f"Deep sitemap traversal reached the configured cap of {max_deep_sitemaps} sitemaps.",
+                        target=primary_sitemap_url,
+                    )
+                )
+                break
+
+            if deadline is not None:
+                remaining_time = deadline - time.monotonic()
+                if remaining_time <= 0:
+                    budget_exceeded = True
+                    incomplete_search = True
+                    break
+            else:
+                remaining_time = None
+
+            _, candidate, is_child = heapq.heappop(queue)
+            if candidate in visited_sitemaps:
+                continue
+            visited_sitemaps.add(candidate)
+            sitemaps_checked += 1
+
+            try:
+                coro = _fetch_and_scan_sitemap(
+                    client,
+                    candidate,
+                    target_normalized_url=normalized_final_url,
+                    max_decompressed_bytes=cfg.max_sitemap_decompressed_bytes,
+                    validate_url=validate_url,
+                )
+                resolved_url, found, scan = (
+                    await asyncio.wait_for(coro, timeout=remaining_time)
+                    if remaining_time is not None
+                    else await coro
+                )
+            except asyncio.TimeoutError:
+                budget_exceeded = True
+                incomplete_search = True
+                break
+
+            visited_sitemaps.add(resolved_url)
+            if found:
+                sitemap_found = True
+            if scan.error:
+                _record_sitemap_error(candidate, scan, is_child=is_child)
+                continue
+            if scan.valid:
+                if not sitemap_valid:
+                    primary_sitemap_url = resolved_url
+                    primary_sitemap_type = scan.sitemap_type
+                sitemap_valid = True
+                _merge_lastmod(scan)
+
+                if scan.sitemap_type == "urlset":
+                    inspected_any_urlset = True
+                    urlset_url_count += scan.url_count
+                    if scan.matched_target:
+                        matched_final_url = True
+                elif scan.sitemap_type == "sitemapindex":
+                    fallback_index_count += scan.url_count
+                    for child_loc in scan.child_sitemaps:
+                        resolved_child = urljoin(resolved_url, child_loc)
+                        if resolved_child not in visited_sitemaps and resolved_child not in enqueued:
+                            enqueued.add(resolved_child)
+                            same_host, neg_prefix, _ = _child_sitemap_priority(resolved_child, final_url, seq)
+                            heapq.heappush(queue, ((1, same_host, neg_prefix, seq), resolved_child, True))
+                            seq += 1
+
+    if budget_exceeded:
+        msg = "Deep discovery stopped early because the wall-clock time budget expired."
+        issues.append(msg)
+        findings.append(
+            ValidationFinding(
+                code="discovery_budget_exceeded",
+                severity="warning",
+                message=msg,
+                target=primary_sitemap_url,
+            )
+        )
+
+    if matched_final_url:
+        final_url_in_sitemap: bool | None = True
+    elif incomplete_search or not inspected_any_urlset:
+        final_url_in_sitemap = None
+    else:
+        final_url_in_sitemap = False
+        not_found_msg = f"Audited URL ({final_url}) was not found in inspected sitemaps."
+        issues.append(not_found_msg)
+        findings.append(
+            ValidationFinding(
+                code="sitemap_url_not_found",
+                severity="warning",
+                message=not_found_msg,
+                target=final_url,
+            )
+        )
+
+    total_url_count = urlset_url_count if urlset_url_count > 0 else fallback_index_count
+    passed = sitemap_valid and total_url_count > 0
+    return DiscoveryReport(
+        sitemap_url=primary_sitemap_url,
+        sitemap_source=sitemap_source,
+        sitemap_found=sitemap_found,
+        sitemap_valid=sitemap_valid,
+        sitemap_type=primary_sitemap_type,
+        url_count=total_url_count,
+        latest_lastmod=latest_lastmod,
+        sitemaps_checked=sitemaps_checked,
+        final_url_in_sitemap=final_url_in_sitemap,
+        feeds=feeds,
+        reachable_feed_count=reachable_feed_count,
+        markdown_alternates=markdown_alternates,
+        vary_accept=vary_accept,
+        passed=passed,
+        issues=issues,
+        findings=findings,
+        error=None if sitemap_valid else first_error,
+    )

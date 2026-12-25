@@ -6,6 +6,14 @@ from pydantic import AnyHttpUrl, BaseModel, Field
 class AuditRequest(BaseModel):
     url: AnyHttpUrl
     include_deep_verification: bool = False
+    depth: Literal["standard", "deep"] = "standard"
+
+
+class ValidationFinding(BaseModel):
+    code: str
+    severity: Literal["error", "warning", "info"]
+    message: str
+    target: str | None = None
 
 
 class AgentRule(BaseModel):
@@ -212,6 +220,7 @@ class ProvenanceReport(BaseModel):
     same_as: list[str] = Field(default_factory=list)
     entity_ids: list[str] = Field(default_factory=list)
     issues: list[str] = Field(default_factory=list)
+    findings: list[ValidationFinding] = Field(default_factory=list)
 
 
 class FeedLink(BaseModel):
@@ -246,6 +255,7 @@ class DiscoveryReport(BaseModel):
     vary_accept: bool = False
     passed: bool
     issues: list[str] = Field(default_factory=list)
+    findings: list[ValidationFinding] = Field(default_factory=list)
     error: str | None = None
 
 
