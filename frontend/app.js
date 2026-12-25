@@ -40,9 +40,58 @@ function renderCard({ icon, title, state, label, summary, detail, items = [] }) 
   </article>`;
 }
 
+function formatLlmsFilePath(url) {
+  try {
+    return new URL(url).pathname || url;
+  } catch {
+    return url;
+  }
+}
+
+function buildLlmsItems(files = []) {
+  const items = [];
+  for (const file of files) {
+    const path = formatLlmsFilePath(file.url);
+    if (!file.found) {
+      items.push(`${path}: ${file.error || "Not found"}`);
+      continue;
+    }
+
+    if (file.valid_markdown) {
+      const details = [];
+      if (file.section_count > 0) {
+        details.push(`${file.section_count} section${file.section_count === 1 ? "" : "s"}`);
+      }
+      if (file.link_count > 0) {
+        details.push(`${file.link_count} link${file.link_count === 1 ? "" : "s"}`);
+      }
+      items.push(details.length ? `${path}: Valid (${details.join(", ")})` : `${path}: Valid`);
+    } else if (Array.isArray(file.issues) && file.issues.length) {
+      for (const issue of file.issues) {
+        items.push(`${path}: ${issue}`);
+      }
+    } else {
+      items.push(`${path}: ${file.error || "Invalid Markdown"}`);
+    }
+
+    if (file.truncated) {
+      const sizeLabel =
+        typeof file.byte_length === "number"
+          ? `${file.byte_length.toLocaleString()} bytes total`
+          : "response size limit exceeded";
+      items.push(`${path}: Truncated (${sizeLabel}; parsed partial file)`);
+    }
+  }
+  return items;
+}
+
 function renderReport(data) {
   const robotsPass = data.robots.passed;
   const llmsPass = data.llms.passed;
+  const llmsFiles = Array.isArray(data.llms.files) ? data.llms.files : [];
+  const llmsFoundAny = llmsFiles.some((file) => file.found);
+  const llmsTruncatedAny = llmsFiles.some((file) => file.truncated);
+  const llmsItems = buildLlmsItems(llmsFiles);
   const jsKnown = data.javascript.rendering_available !== false && data.javascript.js_reliant !== null;
   const jsPass = jsKnown && !data.javascript.js_reliant;
   const schemaPass = data.schema.script_count > 0 && data.schema.invalid_script_count === 0;
@@ -83,6 +132,19 @@ function renderReport(data) {
 
   const allowedAgents = data.robots.agents.filter((agent) => agent.status === "allowed").map((agent) => agent.agent);
   const detectedTypes = data.schema.types.length ? data.schema.types : ["No schema types found"];
+  const llmsSummary = llmsPass
+    ? "Valid LLM guidance is available"
+    : llmsFoundAny
+      ? "LLM guidance file needs fixes"
+      : "Add an llms.txt file";
+  const llmsDetail = llmsPass
+    ? llmsTruncatedAny
+      ? "Valid Markdown guidance was detected, but at least one file was truncated during inspection."
+      : "At least one guidance file passed content-type and Markdown structure checks."
+    : llmsFoundAny
+      ? "One or more fetched files failed content-type or Markdown structure validation."
+      : "A valid llms.txt helps AI systems understand your most important content.";
+
   const provenanceAuthors = Array.isArray(provenance.authors) ? provenance.authors : [];
   const provenancePublishers = Array.isArray(provenance.publishers) ? provenance.publishers : [];
   const provenanceSameAs = Array.isArray(provenance.same_as) ? provenance.same_as : [];
@@ -101,32 +163,6 @@ function renderReport(data) {
   if (provenance.last_modified) provenanceItems.push(`Last-Modified: ${provenance.last_modified}`);
   provenanceSameAs.forEach((url) => provenanceItems.push(`sameAs: ${url}`));
   if (!provenanceItems.length) provenanceItems.push("No provenance signals found");
-
-  const feeds = Array.isArray(discovery.feeds) ? discovery.feeds : [];
-  const entryNoun = discovery.sitemap_type === "sitemapindex" ? "child sitemap" : "URL";
-  const lastmodCopy = discovery.latest_lastmod
-    ? `Latest <lastmod>: ${discovery.latest_lastmod}.`
-    : "No <lastmod> dates found.";
-  const feedCopy = feeds.length
-    ? `${feeds.length} syndication feed${feeds.length === 1 ? "" : "s"} detected in <head>.`
-    : "No RSS, Atom, or JSON Feed links detected in <head>.";
-  const discoverySummary = discoveryPass
-    ? `Valid ${discovery.sitemap_type} with ${discovery.url_count} ${entryNoun}${discovery.url_count === 1 ? "" : "s"}`
-    : discovery.sitemap_found && !discovery.sitemap_valid
-      ? "Fix malformed sitemap XML"
-      : discovery.sitemap_found && discovery.url_count === 0
-        ? "Add URLs to your XML sitemap"
-        : "Add a valid XML sitemap";
-  const discoveryDetail = discoveryPass
-    ? `${lastmodCopy} ${feedCopy}`
-    : `${discovery.error ? `Sitemap check failed (${discovery.error}).` : "No valid XML sitemap was found."} ${feedCopy}`;
-  const discoveryItems = [
-    discovery.sitemap_source === "robots" ? "Source: robots.txt" : "Source: /sitemap.xml fallback",
-    ...(feeds.length
-      ? feeds.map((feed) => (feed.title ? `${feed.title} (${feed.type})` : `${feed.type}: ${feed.url}`))
-      : ["No feed links found"]),
-  ];
-
   const cards = [
     {
       icon: "◎", title: "AI crawler access", state: robotsPass ? "pass" : "fail", label: robotsPass ? "Passed" : "Blocked",
@@ -136,8 +172,9 @@ function renderReport(data) {
     },
     {
       icon: "≡", title: "LLM guidance", state: llmsPass ? "pass" : "warn", label: llmsPass ? "Passed" : "Improve",
-      summary: llmsPass ? "Valid LLM guidance is available" : "Add an llms.txt file",
-      detail: llmsPass ? "At least one guidance file contains a clear Markdown heading." : "A valid llms.txt helps AI systems understand your most important content.",
+      summary: llmsSummary,
+      detail: llmsDetail,
+      items: llmsItems,
     },
     {
       icon: "⌁", title: "JavaScript reliance", state: !jsKnown ? "warn" : jsPass ? "pass" : "fail", label: !jsKnown ? "Not tested" : jsPass ? "Passed" : "High reliance",
