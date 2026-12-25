@@ -118,6 +118,10 @@ function buildSchemaCard(schema) {
 function renderReport(data) {
   const robotsPass = data.robots.passed;
   const llmsPass = data.llms.passed;
+  const llmsFiles = Array.isArray(data.llms.files) ? data.llms.files : [];
+  const llmsFoundAny = llmsFiles.some((file) => file.found);
+  const llmsTruncatedAny = llmsFiles.some((file) => file.truncated);
+  const llmsItems = buildLlmsItems(llmsFiles);
   const jsKnown = data.javascript.rendering_available !== false && data.javascript.js_reliant !== null;
   const jsPass = jsKnown && !data.javascript.js_reliant;
   const schemaPass =
@@ -126,7 +130,7 @@ function renderReport(data) {
       : data.schema.script_count > 0 && data.schema.invalid_script_count === 0;
   const provenance = data.provenance || {};
   const provenancePass = Boolean(provenance.passed);
-  const results = [robotsPass, llmsPass, jsKnown ? jsPass : null, schemaPass, provenancePass];
+  const results = [robotsPass, llmsPass, jsKnown ? jsPass : null, schemaPass, structurePass, provenancePass];
   const evaluated = results.filter((value) => value !== null);
   const passed = evaluated.filter(Boolean).length;
   const attention = evaluated.length - passed;
@@ -167,15 +171,16 @@ function renderReport(data) {
   if (!provenanceItems.length) provenanceItems.push("No provenance signals found");
   const cards = [
     {
-      icon: "◎", title: "AI crawler access", state: robotsPass ? "pass" : "fail", label: robotsPass ? "Passed" : "Blocked",
-      summary: robotsPass ? "AI crawlers can access your site" : "One or more AI crawlers are restricted",
-      detail: data.robots.found ? "Based on the rules published in your robots.txt file." : "No robots.txt was found, so crawlers are allowed by default.",
-      items: allowedAgents,
+      icon: "◎", title: "AI crawler access", state: robotsPass ? "pass" : "fail", label: robotsLabel,
+      summary: robotsSummary,
+      detail: robotsDetail,
+      bodyHtml: renderRobotsBody(data.robots),
     },
     {
       icon: "≡", title: "LLM guidance", state: llmsPass ? "pass" : "warn", label: llmsPass ? "Passed" : "Improve",
-      summary: llmsPass ? "Valid LLM guidance is available" : "Add an llms.txt file",
-      detail: llmsPass ? "At least one guidance file contains a clear Markdown heading." : "A valid llms.txt helps AI systems understand your most important content.",
+      summary: llmsSummary,
+      detail: llmsDetail,
+      items: llmsItems,
     },
     {
       icon: "⌁", title: "JavaScript reliance", state: !jsKnown ? "warn" : jsPass ? "pass" : "fail", label: !jsKnown ? "Not tested" : jsPass ? "Passed" : "High reliance",
@@ -184,12 +189,31 @@ function renderReport(data) {
     },
     buildSchemaCard(data.schema),
     {
+      icon: "▤", title: "Content structure", state: structureState, label: structureLabel,
+      summary: structurePass
+        ? "Semantic HTML structure is clear"
+        : `${structureIssues.length} structural issue${structureIssues.length === 1 ? "" : "s"} found`,
+      detail: structure
+        ? `${structureDensityPct}% main-content density · ${structure.h1_count} H1 · ${structure.list_count} list${structure.list_count === 1 ? "" : "s"} · ${structure.data_table_count} table${structure.data_table_count === 1 ? "" : "s"} · ${structure.faq_count} FAQ${structure.faq_count === 1 ? "" : "s"}.`
+        : "Content structure metrics were not returned.",
+      items: structureItems,
+    },
+    {
       icon: "◈", title: "Provenance & freshness", state: provenancePass ? "pass" : "warn", label: provenancePass ? "Passed" : "Improve",
       summary: provenancePass ? "Authorship, canonical URL, and freshness verified" : "Missing provenance or freshness signals",
       detail: provenancePass
         ? "Canonical identity, attribution, and timestamps help AI systems verify this page."
         : `Missing: ${missingProvenanceSignals.join(", ")}.`,
       items: provenanceItems,
+    },
+    {
+      icon: "❖",
+      title: "Sitemap & feeds",
+      state: discoveryPass ? "pass" : (discovery.sitemap_found && !discovery.sitemap_valid ? "fail" : "warn"),
+      label: discoveryPass ? "Passed" : "Improve",
+      summary: discoverySummary,
+      detail: discoveryDetail,
+      items: discoveryItems,
     },
   ];
   checkGrid.innerHTML = cards.map(renderCard).join("");

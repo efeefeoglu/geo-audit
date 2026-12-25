@@ -10,6 +10,13 @@ class AuditRequest(BaseModel):
 class AgentRule(BaseModel):
     agent: str
     status: Literal["allowed", "blocked", "unknown"]
+    category: Literal["search", "training"] = "search"
+
+
+class PageDirective(BaseModel):
+    source: Literal["x-robots-tag", "meta"]
+    directive: Literal["noindex", "noai", "noimageai", "nosnippet", "none"]
+    target: str | None = None
 
 
 class RobotsReport(BaseModel):
@@ -17,6 +24,10 @@ class RobotsReport(BaseModel):
     found: bool
     passed: bool
     agents: list[AgentRule]
+    evaluated_url: str | None = None
+    search_passed: bool = True
+    training_passed: bool = True
+    page_directives: list[PageDirective] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -25,6 +36,13 @@ class LLMsFileReport(BaseModel):
     found: bool
     valid_markdown: bool
     has_h1: bool
+    content_type: str | None = None
+    byte_length: int | None = None
+    truncated: bool = False
+    has_blockquote_summary: bool = False
+    section_count: int = 0
+    link_count: int = 0
+    issues: list[str] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -62,6 +80,23 @@ class SchemaReport(BaseModel):
     issues: list[str] = Field(default_factory=list)
 
 
+class ContentStructureReport(BaseModel):
+    landmarks: dict[str, int]
+    has_primary_landmark: bool
+    heading_counts: dict[str, int]
+    h1_count: int
+    skipped_heading_levels: list[str]
+    heading_hierarchy_valid: bool
+    list_count: int
+    data_table_count: int
+    faq_count: int
+    total_word_count: int
+    main_content_word_count: int
+    content_density: float
+    passed: bool
+    issues: list[str]
+
+
 class ProvenanceReport(BaseModel):
     passed: bool
     canonical_url: str | None = None
@@ -81,6 +116,8 @@ class AuditResponse(BaseModel):
     llms: LLMsReport
     javascript: JavaScriptReport
     schema_org: SchemaReport = Field(alias="schema")
+    content_structure: ContentStructureReport
     provenance: ProvenanceReport
+    discovery: DiscoveryReport
 
     model_config = {"populate_by_name": True}
