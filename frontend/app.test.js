@@ -5,6 +5,8 @@ const path = require("node:path");
 
 const {
   RENDER_ERROR_MESSAGE,
+  AUDIT_PILLARS,
+  AUDIT_CATEGORY_REGISTRY,
   escapeHtml,
   buildRobotsCard,
   buildLlmsCard,
@@ -13,6 +15,7 @@ const {
   buildContentStructureCard,
   buildProvenanceCard,
   buildDiscoveryCard,
+  applyFilter,
   renderReport,
   initApp,
 } = require("./app.js");
@@ -90,18 +93,81 @@ function createFakeDom(apiUrl = "/") {
   const apiMeta = createFakeElement("meta");
   apiMeta.content = apiUrl;
 
+  const filterPillAll = createFakeElement("button");
+  filterPillAll.setAttribute("data-filter", "all");
+  filterPillAll.setAttribute("aria-pressed", "true");
+  const filterPillAttention = createFakeElement("button");
+  filterPillAttention.setAttribute("data-filter", "attention");
+  filterPillAttention.setAttribute("aria-pressed", "false");
+  const filterPillPassed = createFakeElement("button");
+  filterPillPassed.setAttribute("data-filter", "passed");
+  filterPillPassed.setAttribute("aria-pressed", "false");
+  const filterPills = [filterPillAll, filterPillAttention, filterPillPassed];
+
+  const checkGrid = createFakeElement("div");
+  let parsedSections = [];
+  let parsedCards = [];
+  let emptyStateEl = null;
+
+  function syncGridChildren(html) {
+    parsedSections = [];
+    parsedCards = [];
+    emptyStateEl = html.includes('id="filter-empty-state"') ? createFakeElement("p") : null;
+    if (emptyStateEl) emptyStateEl.hidden = true;
+
+    const sectionRegex = /<section class="pillar-section" data-pillar="([^"]+)"[^>]*>([\s\S]*?)<\/section>/g;
+    let sectionMatch;
+    while ((sectionMatch = sectionRegex.exec(html)) !== null) {
+      const sectionEl = createFakeElement("section");
+      sectionEl.setAttribute("data-pillar", sectionMatch[1]);
+      const sectionCards = [];
+      const cardRegex = /<article class="check-card[^"]*"(?: data-category="([^"]*)")? data-filter-status="([^"]*)"/g;
+      let cardMatch;
+      while ((cardMatch = cardRegex.exec(sectionMatch[2])) !== null) {
+        const cardEl = createFakeElement("article");
+        cardEl.setAttribute("data-category", cardMatch[1] || "");
+        cardEl.setAttribute("data-filter-status", cardMatch[2] || "");
+        sectionCards.push(cardEl);
+        parsedCards.push(cardEl);
+      }
+      sectionEl.querySelectorAll = (sel) => (sel === ".check-card" ? sectionCards : []);
+      parsedSections.push(sectionEl);
+    }
+  }
+
+  let rawGridHtml = "";
+  Object.defineProperty(checkGrid, "innerHTML", {
+    get() {
+      return rawGridHtml;
+    },
+    set(val) {
+      rawGridHtml = String(val);
+      syncGridChildren(rawGridHtml);
+    },
+  });
+
+  const responseOutput = createFakeElement("pre");
+  responseOutput.focused = false;
+  responseOutput.focus = () => {
+    responseOutput.focused = true;
+  };
+
   const elements = {
     "#audit-form": createFakeElement("form"),
     "#website-url": createFakeElement("input"),
     "#submit-button": submitButton,
     "#result-panel": createFakeElement("section"),
-    "#response-output": createFakeElement("pre"),
+    "#response-output": responseOutput,
     "#status-message": createFakeElement("p"),
     "#copy-button": createFakeElement("button"),
     "#report-content": createFakeElement("div"),
     "#score-card": createFakeElement("section"),
+    "#filter-bar": createFakeElement("div"),
+    "#filter-count-all": createFakeElement("span"),
+    "#filter-count-attention": createFakeElement("span"),
+    "#filter-count-passed": createFakeElement("span"),
     "#result-url": createFakeElement("p"),
-    "#check-grid": createFakeElement("div"),
+    "#check-grid": checkGrid,
     "#technical-details": createFakeElement("details"),
     "#score-value": createFakeElement("strong"),
     "#score-ring": createFakeElement("div"),
@@ -118,8 +184,19 @@ function createFakeDom(apiUrl = "/") {
 
   return {
     elements,
+    filterPills,
+    getParsedSections: () => parsedSections,
+    getParsedCards: () => parsedCards,
+    getEmptyState: () => emptyStateEl,
     querySelector(selector) {
+      if (selector === "#filter-empty-state") return emptyStateEl;
       return elements[selector] || null;
+    },
+    querySelectorAll(selector) {
+      if (selector === "#filter-bar .filter-pill") return filterPills;
+      if (selector === "#check-grid .check-card") return parsedCards;
+      if (selector === "#check-grid .pillar-section") return parsedSections;
+      return [];
     },
   };
 }
@@ -280,19 +357,26 @@ test("renderReport renders all 7 category cards and calculates 71/100 score (5 p
   assert.equal(dom.elements["#score-ring"].style.getPropertyValue("--score"), "71%");
 
   const gridHtml = dom.elements["#check-grid"].innerHTML;
+  assert.ok(gridHtml.includes("Access &amp; discovery"), "Expected Access & discovery pillar heading");
+  assert.ok(gridHtml.includes("Content &amp; trust"), "Expected Content & trust pillar heading");
+
   const expectedTitles = [
     "AI crawler access",
-    "LLM guidance",
+    "Sitemap &amp; feeds",
     "JavaScript reliance",
+    "LLM guidance",
     "Structured data",
     "Content structure",
     "Provenance &amp; freshness",
-    "Sitemap &amp; feeds",
   ];
   for (const title of expectedTitles) {
-    assert.ok(gridHtml.includes(`<h3>${title}</h3>`), `Expected card title ${title} in check-grid`);
+    assert.ok(gridHtml.includes(`<h4>${title}</h4>`), `Expected card title ${title} in check-grid`);
   }
-  assert.equal((gridHtml.match(/<article class="check-card">/g) || []).length, 7);
+  assert.equal((gridHtml.match(/<article class="check-card/g) || []).length, 7);
+  assert.equal((gridHtml.match(/<details class="card-diagnostics">/g) || []).length, 7);
+  assert.equal(dom.elements["#filter-count-all"].textContent, "7");
+  assert.equal(dom.elements["#filter-count-attention"].textContent, "2");
+  assert.equal(dom.elements["#filter-count-passed"].textContent, "5");
 });
 
 test("renderReport evaluates 6 categories when JavaScript rendering is unavailable", () => {
@@ -339,8 +423,9 @@ test("buildRobotsCard surfaces blocking page directives when crawlers are allowe
   assert.match(card.summary, /page-level directives/i);
   assert.match(card.detail, /noindex/);
   assert.match(card.detail, /noai/);
-  assert.ok(card.items.some((i) => i.tone === "fail" && i.text.includes("noindex")));
-  assert.ok(card.items.some((i) => i.tone === "fail" && i.text.includes("noai")));
+  assert.ok(card.items.some((i) => i.tone === "fail" && i.text.includes("2 page directives")));
+  assert.ok(card.diagnostics.some((d) => d.tone === "fail" && d.label.includes("noindex")));
+  assert.ok(card.diagnostics.some((d) => d.tone === "fail" && d.label.includes("noai")));
 });
 
 test("buildRobotsCard distinguishes search and training crawlers without red chips on a passed card", () => {
@@ -359,9 +444,12 @@ test("buildRobotsCard distinguishes search and training crawlers without red chi
   });
 
   assert.equal(card.state, "pass");
-  assert.ok(card.items.some((i) => i.text === "Search · GPTBot Allowed" && i.tone === "pass"));
-  assert.ok(card.items.some((i) => i.text === "Training · CCBot Blocked" && i.tone === "neutral"));
+  assert.ok(card.items.some((i) => i.text === "Search crawlers · Allowed" && i.tone === "pass"));
+  assert.ok(card.items.some((i) => i.text === "Training · 1 blocked" && i.tone === "neutral"));
   assert.equal(card.items.filter((i) => i.tone === "fail").length, 0);
+  assert.ok(card.diagnostics.some((d) => d.label === "Search · GPTBot" && d.value === "Allowed" && d.tone === "pass"));
+  assert.ok(card.diagnostics.some((d) => d.label === "Training · CCBot" && d.value === "Blocked" && d.tone === "neutral"));
+  assert.equal(card.diagnostics.filter((d) => d.tone === "fail").length, 0);
 });
 
 test("buildLlmsCard evaluates valid_markdown, surfaces issues and truncation, and avoids missing-file copy", () => {
@@ -399,7 +487,8 @@ test("buildLlmsCard evaluates valid_markdown, surfaces issues and truncation, an
   assert.match(card.detail, /truncated/i);
   assert.ok(card.items.some((i) => i.text.includes("Invalid Markdown") && i.tone === "fail"));
   assert.ok(card.items.some((i) => i.text.includes("Truncated") && i.tone === "warn"));
-  assert.ok(card.items.some((i) => i.text === "Missing Markdown links" && i.tone === "fail"));
+  assert.ok(card.diagnostics.some((d) => d.text === "Missing Markdown links" && d.tone === "fail"));
+  assert.ok(card.diagnostics.some((d) => d.text && d.text.includes("truncated") && d.tone === "warn"));
   assert.ok(!card.items.some((i) => i.text.includes("· Valid") && i.tone === "pass"));
 });
 
@@ -425,8 +514,9 @@ test("buildSchemaCard reports missing context, incomplete entities, and rendered
   assert.doesNotMatch(incompleteCard.detail, /No JSON-LD structured data was detected/i);
   assert.match(incompleteCard.detail, /@context/);
   assert.ok(incompleteCard.items.some((i) => i.text === "0/1 valid @context" && i.tone === "fail"));
-  assert.ok(incompleteCard.items.some((i) => i.text === "Article missing headline, author" && i.tone === "fail"));
-  assert.ok(incompleteCard.items.some((i) => i.text === "No entity links" && i.tone === "warn"));
+  assert.ok(incompleteCard.items.some((i) => i.text === "Article · Missing headline, author" && i.tone === "fail"));
+  assert.ok(incompleteCard.diagnostics.some((d) => d.label === "Entity links" && d.value === "None detected" && d.tone === "warn"));
+  assert.ok(incompleteCard.diagnostics.some((d) => d.label === "Article" && d.value === "Missing headline, author" && d.tone === "fail"));
 
   const renderedOnlyCard = buildSchemaCard(
     {
@@ -447,6 +537,7 @@ test("buildSchemaCard reports missing context, incomplete entities, and rendered
   assert.doesNotMatch(renderedOnlyCard.detail, /No JSON-LD structured data was detected/i);
   assert.match(renderedOnlyCard.summary, /JavaScript rendering/i);
   assert.ok(renderedOnlyCard.items.some((i) => i.text.includes("Rendered-only · Article, BreadcrumbList") && i.tone === "warn"));
+  assert.ok(renderedOnlyCard.diagnostics.some((d) => d.label === "Rendered-only types" && d.value === "Article, BreadcrumbList"));
 });
 
 test("buildContentStructureCard, buildProvenanceCard, and buildDiscoveryCard surface failing states accurately", () => {
@@ -468,7 +559,7 @@ test("buildContentStructureCard, buildProvenanceCard, and buildDiscoveryCard sur
   });
   assert.equal(structureCard.state, "warn");
   assert.ok(structureCard.items.some((i) => i.text.includes("Missing <main>/<article>") && i.tone === "fail"));
-  assert.ok(structureCard.items.some((i) => i.text.includes("Skipped headings · h1 -> h3") && i.tone === "warn"));
+  assert.ok(structureCard.diagnostics.some((d) => d.label === "Skipped headings" && d.value.includes("h1 -> h3") && d.tone === "warn"));
   assert.ok(structureCard.items.some((i) => i.text === "1 FAQ" && i.tone === "pass"));
 
   const provenanceCard = buildProvenanceCard({
@@ -593,5 +684,168 @@ test("frontend/index.html hero .lede mentions all seven audit categories includi
     "feed",
   ]) {
     assert.ok(ledeText.includes(term), `Expected hero .lede to mention "${term}"`);
+  }
+});
+
+test("AUDIT_CATEGORY_REGISTRY matches all 7 AuditResponse report sections in backend/app/models.py", () => {
+  const modelsPath = path.join(__dirname, "..", "backend", "app", "models.py");
+  const modelsSource = fs.readFileSync(modelsPath, "utf8");
+  const auditResponseMatch = modelsSource.match(/class AuditResponse\(BaseModel\):([\s\S]*?)(?:\nclass |\n*$)/);
+  assert.ok(auditResponseMatch, "Expected AuditResponse class in backend/app/models.py");
+
+  const sectionFields = [];
+  for (const line of auditResponseMatch[1].split("\n")) {
+    const fieldMatch = line.match(/^\s+([a-z_]+):\s+\w+Report(?:\s*=\s*Field\(alias="([^"]+)"\))?/);
+    if (fieldMatch) {
+      sectionFields.push(fieldMatch[2] || fieldMatch[1]);
+    }
+  }
+
+  assert.equal(sectionFields.length, 7, "Expected 7 report fields in backend AuditResponse");
+  const registeredKeys = AUDIT_CATEGORY_REGISTRY.map((entry) => entry.key);
+  assert.deepEqual([...registeredKeys].sort(), [...sectionFields].sort());
+
+  const validPillarIds = new Set(AUDIT_PILLARS.map((pillar) => pillar.id));
+  for (const entry of AUDIT_CATEGORY_REGISTRY) {
+    assert.ok(validPillarIds.has(entry.pillar), `Expected valid pillar for ${entry.key}`);
+    assert.equal(typeof entry.evaluate, "function");
+    assert.equal(typeof entry.build, "function");
+  }
+});
+
+test("cards are grouped into Access & discovery (3) and Content & trust (4) pillar sections", () => {
+  const dom = createFakeDom();
+  const fixture = createBaseAuditFixture();
+  renderReport(fixture, dom);
+
+  const sections = dom.getParsedSections();
+  assert.equal(sections.length, 2);
+  assert.equal(sections[0].getAttribute("data-pillar"), "access");
+  assert.equal(sections[1].getAttribute("data-pillar"), "content");
+
+  const accessCategories = sections[0].querySelectorAll(".check-card").map((c) => c.getAttribute("data-category"));
+  const contentCategories = sections[1].querySelectorAll(".check-card").map((c) => c.getAttribute("data-category"));
+  assert.deepEqual(accessCategories, ["robots", "discovery", "javascript"]);
+  assert.deepEqual(contentCategories, ["llms", "schema", "content_structure", "provenance"]);
+});
+
+test("filter bar transitions update aria-pressed, hide non-matching cards and empty pillars, and reset to All on new audit", () => {
+  const dom = createFakeDom();
+  const fixture = createBaseAuditFixture();
+  renderReport(fixture, dom);
+
+  // Initial state: All active, all 7 cards visible, both pillars visible
+  assert.equal(dom.filterPills[0].getAttribute("aria-pressed"), "true");
+  assert.equal(dom.filterPills[1].getAttribute("aria-pressed"), "false");
+  assert.equal(dom.filterPills[2].getAttribute("aria-pressed"), "false");
+  assert.equal(dom.getParsedCards().filter((c) => !c.hidden).length, 7);
+  assert.equal(dom.getParsedSections().filter((s) => !s.hidden).length, 2);
+
+  // Filter by Needs attention -> only llms and schema visible, Access & discovery pillar hidden
+  applyFilter("attention", dom);
+  assert.equal(dom.filterPills[0].getAttribute("aria-pressed"), "false");
+  assert.equal(dom.filterPills[1].getAttribute("aria-pressed"), "true");
+  assert.equal(dom.filterPills[2].getAttribute("aria-pressed"), "false");
+  const attentionVisible = dom.getParsedCards().filter((c) => !c.hidden).map((c) => c.getAttribute("data-category"));
+  assert.deepEqual(attentionVisible, ["llms", "schema"]);
+  assert.equal(dom.getParsedSections()[0].hidden, true);
+  assert.equal(dom.getParsedSections()[1].hidden, false);
+  assert.equal(dom.getEmptyState().hidden, true);
+
+  // Filter by Passed -> 5 passing cards visible, both pillars visible
+  applyFilter("passed", dom);
+  assert.equal(dom.filterPills[2].getAttribute("aria-pressed"), "true");
+  assert.equal(dom.getParsedCards().filter((c) => !c.hidden).length, 5);
+  assert.equal(dom.getParsedSections()[0].hidden, false);
+  assert.equal(dom.getParsedSections()[1].hidden, false);
+
+  // New audit resets filter to All
+  renderReport(fixture, dom);
+  assert.equal(dom.filterPills[0].getAttribute("aria-pressed"), "true");
+  assert.equal(dom.filterPills[1].getAttribute("aria-pressed"), "false");
+  assert.equal(dom.filterPills[2].getAttribute("aria-pressed"), "false");
+  assert.equal(dom.getParsedCards().filter((c) => !c.hidden).length, 7);
+});
+
+test("per-card error isolation renders an inline fallback error card with raw JSON link while other 6 cards render normally", async () => {
+  const dom = createFakeDom("https://api.example.test");
+  const fixture = createBaseAuditFixture();
+  const brokenRegistry = AUDIT_CATEGORY_REGISTRY.map((entry) =>
+    entry.key === "schema"
+      ? {
+          ...entry,
+          build() {
+            throw new Error("Simulated schema adapter crash");
+          },
+        }
+      : entry,
+  );
+
+  const win = createFakeWindow(async () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return fixture;
+    },
+  }));
+
+  const loggedErrors = [];
+  const origConsoleError = console.error;
+  console.error = (...args) => loggedErrors.push(args);
+
+  try {
+    const app = initApp(dom, win, (data, doc) => renderReport(data, doc, brokenRegistry));
+    dom.elements["#website-url"].value = "https://example.com";
+    await app.handleSubmit({ preventDefault() {} });
+
+    assert.equal(loggedErrors.length, 1);
+    assert.equal(dom.elements["#status-message"].className, "status-message success");
+    assert.equal(dom.elements["#score-card"].hidden, false);
+    assert.equal(dom.elements["#filter-bar"].hidden, false);
+    assert.equal(dom.elements["#check-grid"].hidden, false);
+
+    const gridHtml = dom.elements["#check-grid"].innerHTML;
+    assert.equal((gridHtml.match(/<article class="check-card/g) || []).length, 7);
+    assert.ok(gridHtml.includes("check-card--error"), "Expected fallback error card class");
+    assert.ok(gridHtml.includes("Render error"), "Expected Render error badge");
+    assert.ok(gridHtml.includes("Simulated schema adapter crash"), "Expected error message in diagnostics");
+    assert.ok(gridHtml.includes('data-action="inspect-json"'), "Expected Inspect raw JSON button");
+
+    // Raw JSON panel and Copy JSON remain functional
+    assert.equal(dom.elements["#copy-button"].hidden, false);
+    assert.equal(dom.elements["#copy-button"].disabled, false);
+
+    // Clicking Inspect raw JSON opens technical details and focuses response output
+    const gridClickListener = dom.elements["#check-grid"].getListener("click");
+    const fakeActionBtn = { closest: (sel) => (sel === '[data-action="inspect-json"]' ? fakeActionBtn : null) };
+    gridClickListener({ target: fakeActionBtn });
+    assert.equal(dom.elements["#technical-details"].open, true);
+    assert.equal(dom.elements["#response-output"].focused, true);
+  } finally {
+    console.error = origConsoleError;
+  }
+});
+
+test("single malformed null sub-report degrades only that card instead of failing the whole report", () => {
+  const dom = createFakeDom();
+  const fixture = createBaseAuditFixture();
+  fixture.provenance = null;
+
+  const loggedErrors = [];
+  const origConsoleError = console.error;
+  console.error = (...args) => loggedErrors.push(args);
+
+  try {
+    renderReport(fixture, dom);
+    assert.equal(loggedErrors.length, 1);
+    const gridHtml = dom.elements["#check-grid"].innerHTML;
+    assert.equal((gridHtml.match(/<article class="check-card/g) || []).length, 7);
+    assert.equal((gridHtml.match(/check-card--error/g) || []).length, 1);
+    // 4 passed out of 7 (provenance failed to render) -> 57/100
+    assert.equal(dom.elements["#passed-count"].textContent, 4);
+    assert.equal(dom.elements["#attention-count"].textContent, 3);
+    assert.equal(dom.elements["#score-value"].textContent, 57);
+  } finally {
+    console.error = origConsoleError;
   }
 });
