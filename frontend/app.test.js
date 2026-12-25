@@ -693,15 +693,19 @@ test("AUDIT_CATEGORY_REGISTRY matches all 7 AuditResponse report sections in bac
   const auditResponseMatch = modelsSource.match(/class AuditResponse\(BaseModel\):([\s\S]*?)(?:\nclass |\n*$)/);
   assert.ok(auditResponseMatch, "Expected AuditResponse class in backend/app/models.py");
 
+  const nonCategoryReportFields = new Set(["crawl_access"]);
   const sectionFields = [];
   for (const line of auditResponseMatch[1].split("\n")) {
     const fieldMatch = line.match(/^\s+([a-z_]+):\s+\w+Report(?:\s*=\s*Field\(alias="([^"]+)"\))?/);
     if (fieldMatch) {
-      sectionFields.push(fieldMatch[2] || fieldMatch[1]);
+      const fieldKey = fieldMatch[2] || fieldMatch[1];
+      if (!nonCategoryReportFields.has(fieldKey)) {
+        sectionFields.push(fieldKey);
+      }
     }
   }
 
-  assert.equal(sectionFields.length, 7, "Expected 7 report fields in backend AuditResponse");
+  assert.equal(sectionFields.length, 7, "Expected 7 scored category report fields in backend AuditResponse");
   const registeredKeys = AUDIT_CATEGORY_REGISTRY.map((entry) => entry.key);
   assert.deepEqual([...registeredKeys].sort(), [...sectionFields].sort());
 
