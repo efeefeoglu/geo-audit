@@ -1510,6 +1510,7 @@ def test_run_audit_and_api_endpoint_serialize_provenance_without_extra_requests(
         "https://example.com/sitemap.xml",
         "https://example.com/llms.txt",
         "https://example.com/llms-full.txt",
+        "https://example.com/.well-known/tdmrep.json",
     }
 
     client = TestClient(app)
@@ -1788,10 +1789,10 @@ def test_run_audit_records_multihop_redirects_and_intermediate_x_robots_tag(monk
     )
     assert report.robots.search_passed is False
     assert report.robots.passed is False
-    # No duplicate fetches of redirected URLs
+    # No duplicate fetches of redirected URLs (final_url is fetched once for HTML and once with Accept: text/markdown)
     assert requested_urls.count("https://example.com/old") == 1
     assert requested_urls.count("https://example.com/intermediate") == 1
-    assert requested_urls.count("https://example.com/docs/guide") == 1
+    assert requested_urls.count("https://example.com/docs/guide") == 2
 
 
 def test_run_audit_and_api_detect_waf_header_challenges_without_502(monkeypatch):

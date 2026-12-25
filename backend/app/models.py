@@ -191,6 +191,73 @@ class DiscoveryReport(BaseModel):
     error: str | None = None
 
 
+class ContentSignalDirective(BaseModel):
+    source: Literal["robots.txt", "http_header"]
+    user_agent: str | None = None
+    signals: dict[str, Literal["yes", "no"]] = Field(default_factory=dict)
+    raw: str
+
+
+class TDMSignal(BaseModel):
+    source: Literal["http_header", "html_meta", "tdmrep_json"]
+    reservation: Literal["reserved", "not_reserved"] | None = None
+    policy_url: str | None = None
+    matched_location: str | None = None
+    raw_reservation: str | None = None
+
+
+class TDMRepFileReport(BaseModel):
+    url: str
+    found: bool
+    valid: bool = False
+    rule_count: int = 0
+    matched_location: str | None = None
+    matched_reservation: Literal["reserved", "not_reserved"] | None = None
+    matched_policy_url: str | None = None
+    error: str | None = None
+
+
+class PolicyConflict(BaseModel):
+    layers: list[str] = Field(default_factory=list)
+    message: str
+
+
+class AIPolicyReport(BaseModel):
+    content_signals: list[ContentSignalDirective] = Field(default_factory=list)
+    malformed_content_signals: list[str] = Field(default_factory=list)
+    tdm_signals: list[TDMSignal] = Field(default_factory=list)
+    tdm_reservation: Literal["reserved", "not_reserved", "not_declared"] = "not_declared"
+    tdm_reservation_source: Literal["http_header", "html_meta", "tdmrep_json"] | None = None
+    tdm_policy_url: str | None = None
+    tdmrep_file: TDMRepFileReport
+    conflicts: list[PolicyConflict] = Field(default_factory=list)
+    has_policy_declarations: bool = False
+    passed: bool = True
+    issues: list[str] = Field(default_factory=list)
+
+
+class MarkdownAlternateLink(BaseModel):
+    url: str
+    type: str
+    title: str | None = None
+
+
+class MarkdownDeliveryReport(BaseModel):
+    probed_url: str
+    status_code: int | None = None
+    content_type: str | None = None
+    serves_markdown: bool = False
+    valid_markdown: bool = False
+    vary_accept: bool = False
+    markdown_tokens: int | None = None
+    byte_length: int | None = None
+    truncated: bool = False
+    alternate_links: list[MarkdownAlternateLink] = Field(default_factory=list)
+    passed: bool = False
+    issues: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
 class AuditResponse(BaseModel):
     requested_url: str
     final_url: str
@@ -202,5 +269,7 @@ class AuditResponse(BaseModel):
     content_structure: ContentStructureReport
     provenance: ProvenanceReport
     discovery: DiscoveryReport
+    ai_policy: AIPolicyReport
+    markdown_delivery: MarkdownDeliveryReport
 
     model_config = {"populate_by_name": True}

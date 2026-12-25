@@ -1,0 +1,626 @@
+import asyncio
+import json
+
+import httpx
+from fastapi.testclient import TestClient
+
+from app import auditor
+from app.ai_policy import (
+    build_ai_policy_report,
+    parse_content_signals_from_headers,
+    parse_content_signals_from_robots,
+    parse_tdm_from_headers,
+    parse_tdm_from_html,
+    parse_tdmrep_json,
+)
+from app.auditor import (
+    check_markdown_delivery,
+    extract_feeds,
+    extract_markdown_alternates,
+    fetch_tdmrep_file,
+    run_audit,
+)
+from app.main import app
+from app.models import AgentRule, RobotsReport, TDMRepFileReport
+
+
+def _mock_client(handler) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def _make_robots_report(
+    *,
+    found: bool = True,
+    search_passed: bool = True,
+    training_passed: bool = True,
+    blocked_agents: set[str] | None = None,
+) -> RobotsReport:
+    blocked = blocked_agents or set()
+    agents = []
+    for name, category in auditor.AI_AGENT_CATEGORIES.items():
+        if name in blocked:
+            status = "blocked"
+        elif category == "training" and not training_passed and not blocked:
+            status = "blocked"
+        elif category == "search" and not search_passed and not blocked:
+            status = "blocked"
+        else:
+            status = "allowed"
+        agents.append(AgentRule(agent=name, status=status, category=category))
+    return RobotsReport(
+        url="https://example.com/robots.txt",
+        found=found,
+        passed=search_passed,
+        agents=agents,
+        evaluated_url="https://example.com/docs",
+        search_passed=search_passed,
+        training_passed=training_passed,
+    )
+
+
+def _missing_tdmrep(url: str = "https://example.com/.well-known/tdmrep.json") -> TDMRepFileReport:
+    return TDMRepFileReport(url=url, found=False, valid=False, error="HTTP 404")
+
+
+# ---------------------------------------------------------------------------
+# Content-Signal parsing tests (robots.txt + HTTP headers + malformed values)
+# ---------------------------------------------------------------------------
+
+
+def test_parse_content_signals_from_robots_per_agent_scoping_and_merging():
+    robots_txt = "\ufeff# Global policy\n" """
+User-agent: *
+Content-Signal: ai-train=no, search=yes # inline comment
+Content-Signal: ai-input=yes
+Allow: /
+
+User-agent: GPTBot
+User-agent: ClaudeBot
+Content-Signal: ai-train = no, ai-input = no
+Disallow: /
+"""
+    directives, malformed = parse_content_signals_from_robots(robots_txt)
+    assert malformed == []
+    by_agent = {d.user_agent: d for d in directives}
+    assert set(by_agent.keys()) == {"*", "GPTBot", "ClaudeBot"}
+    assert by_agent["*"].source == "robots.txt"
+    assert by_agent["*"].signals == {"ai-train": "no", "search": "yes", "ai-input": "yes"}
+    assert by_agent["GPTBot"].signals == {"ai-train": "no", "ai-input": "no"}
+    assert by_agent["ClaudeBot"].signals == {"ai-train": "no", "ai-input": "no"}
+
+
+def test_parse_content_signals_from_headers_and_malformed_values():
+    headers = httpx.Headers(
+        [
+            ("Content-Signal", "ai-train=no, search=yes"),
+            ("Content-Signal", "ai-input=maybe, badtoken, unknown=yes, ai-input=no"),
+        ]
+    )
+    directives, malformed = parse_content_signals_from_headers(headers)
+    assert len(directives) == 1
+    assert directives[0].source == "http_header"
+    assert directives[0].user_agent is None
+    assert directives[0].signals == {"ai-train": "no", "search": "yes", "ai-input": "no"}
+    assert malformed == ["ai-input=maybe", "badtoken", "unknown=yes"]
+
+
+def test_parse_content_signals_from_robots_records_orphan_and_malformed():
+    robots_txt = """
+Content-Signal: ai-train=no
+User-agent: *
+Content-Signal: ai-train=invalid, search=yes,
+"""
+    directives, malformed = parse_content_signals_from_robots(robots_txt)
+    assert len(directives) == 1
+    assert directives[0].user_agent == "*"
+    assert directives[0].signals == {"search": "yes"}
+    assert any("Orphan Content-Signal" in item for item in malformed)
+    assert "ai-train=invalid" in malformed
+    assert any("Empty Content-Signal segment" in item for item in malformed)
+
+
+# ---------------------------------------------------------------------------
+# W3C TDM extraction, tdmrep.json matching, precedence, and conflicts
+# ---------------------------------------------------------------------------
+
+
+def test_parse_tdm_from_headers_and_html_meta():
+    headers = httpx.Headers(
+        {
+            "TDM-Reservation": "1",
+            "TDM-Policy": "https://example.com/policies/tdm.json",
+        }
+    )
+    header_signal, header_issues = parse_tdm_from_headers(headers, base_url="https://example.com/post")
+    assert header_issues == []
+    assert header_signal is not None
+    assert header_signal.source == "http_header"
+    assert header_signal.reservation == "reserved"
+    assert header_signal.policy_url == "https://example.com/policies/tdm.json"
+
+    html = """
+    <html>
+      <head>
+        <meta name="tdm-reservation" content="1" />
+        <meta name="tdm-policy" content="/legal/tdm-policy.json" />
+      </head>
+      <body><p>Article</p></body>
+    </html>
+    """
+    meta_signal, meta_issues = parse_tdm_from_html(html, base_url="https://example.com/blog/post")
+    assert meta_issues == []
+    assert meta_signal is not None
+    assert meta_signal.source == "html_meta"
+    assert meta_signal.reservation == "reserved"
+    assert meta_signal.policy_url == "https://example.com/legal/tdm-policy.json"
+
+
+def test_parse_tdm_rejects_invalid_values():
+    bad_headers = {"TDM-Reservation": "2", "TDM-Policy": "javascript:alert(1)"}
+    sig, issues = parse_tdm_from_headers(bad_headers, base_url="https://example.com/")
+    assert sig is None
+    assert len(issues) == 2
+
+    bad_html = '<head><meta name="tdm-reservation" content="yes" /></head>'
+    meta_sig, meta_issues = parse_tdm_from_html(bad_html, base_url="https://example.com/")
+    assert meta_sig is None
+    assert len(meta_issues) == 1
+
+
+def test_parse_tdmrep_json_pattern_matching_and_first_match_wins():
+    payload = json.dumps(
+        [
+            {
+                "location": "/docs/*.pdf$",
+                "tdm-reservation": 1,
+                "tdm-policy": "https://example.com/pdf-policy.json",
+            },
+            {
+                "location": "/docs/",
+                "tdm-reservation": 0,
+            },
+            {
+                "location": "/",
+                "tdm-reservation": 1,
+                "tdm-policy": "https://example.com/default-policy.json",
+            },
+        ]
+    )
+    pdf_report = parse_tdmrep_json(
+        payload,
+        "https://example.com/docs/guide.pdf",
+        "https://example.com/.well-known/tdmrep.json",
+    )
+    assert pdf_report.found is True
+    assert pdf_report.valid is True
+    assert pdf_report.rule_count == 3
+    assert pdf_report.matched_location == "/docs/*.pdf$"
+    assert pdf_report.matched_reservation == "reserved"
+    assert pdf_report.matched_policy_url == "https://example.com/pdf-policy.json"
+
+    docs_report = parse_tdmrep_json(
+        payload,
+        "https://example.com/docs/guide.html",
+        "https://example.com/.well-known/tdmrep.json",
+    )
+    assert docs_report.valid is True
+    assert docs_report.matched_location == "/docs/"
+    assert docs_report.matched_reservation == "not_reserved"
+    assert docs_report.matched_policy_url is None
+
+    invalid_json = parse_tdmrep_json(
+        "{not-json",
+        "https://example.com/docs/",
+        "https://example.com/.well-known/tdmrep.json",
+    )
+    assert invalid_json.found is True
+    assert invalid_json.valid is False
+    assert invalid_json.error is not None
+
+    invalid_rule = parse_tdmrep_json(
+        json.dumps([{"location": "/", "tdm-reservation": True}]),
+        "https://example.com/",
+        "https://example.com/.well-known/tdmrep.json",
+    )
+    assert invalid_rule.found is True
+    assert invalid_rule.valid is False
+    assert "tdm-reservation" in (invalid_rule.error or "")
+
+
+def test_w3c_tdm_precedence_http_header_over_meta_over_tdmrep_and_conflicts():
+    tdmrep = TDMRepFileReport(
+        url="https://example.com/.well-known/tdmrep.json",
+        found=True,
+        valid=True,
+        rule_count=1,
+        matched_location="/",
+        matched_reservation="reserved",
+        matched_policy_url="https://example.com/tdmrep-policy.json",
+    )
+    html_meta_not_reserved = '<head><meta name="tdm-reservation" content="0" /></head>'
+    header_reserved = httpx.Headers(
+        {
+            "TDM-Reservation": "1",
+            "TDM-Policy": "https://example.com/header-policy.json",
+        }
+    )
+
+    # HTTP header (1) beats HTML meta (0) and tdmrep.json (1)
+    report_header_wins = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers=header_reserved,
+        html=html_meta_not_reserved,
+        robots_text="User-agent: *\nContent-Signal: ai-train=yes\nAllow: /\n",
+        robots_report=_make_robots_report(found=True, training_passed=True),
+        tdmrep_file=tdmrep,
+    )
+    assert report_header_wins.tdm_reservation == "reserved"
+    assert report_header_wins.tdm_reservation_source == "http_header"
+    assert report_header_wins.tdm_policy_url == "https://example.com/header-policy.json"
+    assert report_header_wins.passed is False
+    conflict_layers = [tuple(c.layers) for c in report_header_wins.conflicts]
+    assert ("tdm:http_header", "tdm:html_meta") in conflict_layers
+    assert ("tdm:html_meta", "tdm:tdmrep_json") in conflict_layers
+    assert ("robots.txt", "tdm") in conflict_layers
+    assert ("content_signal:robots.txt", "tdm") in conflict_layers
+
+    # Without HTTP header, HTML meta (0) beats tdmrep.json (1)
+    report_meta_wins = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={},
+        html=html_meta_not_reserved,
+        robots_text=None,
+        robots_report=_make_robots_report(found=False),
+        tdmrep_file=tdmrep,
+    )
+    assert report_meta_wins.tdm_reservation == "not_reserved"
+    assert report_meta_wins.tdm_reservation_source == "html_meta"
+    assert report_meta_wins.tdm_policy_url is None
+    assert any(c.layers == ["tdm:html_meta", "tdm:tdmrep_json"] for c in report_meta_wins.conflicts)
+
+    # Without HTTP header or HTML meta, tdmrep.json (1) wins
+    report_tdmrep_wins = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={},
+        html="<html><head></head><body>Hi</body></html>",
+        robots_text="User-agent: GPTBot\nDisallow: /\n",
+        robots_report=_make_robots_report(found=True, training_passed=False),
+        tdmrep_file=tdmrep,
+    )
+    assert report_tdmrep_wins.tdm_reservation == "reserved"
+    assert report_tdmrep_wins.tdm_reservation_source == "tdmrep_json"
+    assert report_tdmrep_wins.tdm_policy_url == "https://example.com/tdmrep-policy.json"
+    assert report_tdmrep_wins.conflicts == []
+    assert report_tdmrep_wins.passed is True
+
+
+def test_cross_layer_conflicts_between_robots_and_content_signal():
+    report = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={"Content-Signal": "ai-train=yes, search=no"},
+        html="",
+        robots_text="User-agent: *\nContent-Signal: ai-train=no\nUser-agent: GPTBot\nDisallow: /\n",
+        robots_report=_make_robots_report(found=True, search_passed=True, training_passed=False, blocked_agents={"GPTBot"}),
+        tdmrep_file=_missing_tdmrep(),
+    )
+    assert report.passed is False
+    layers = [tuple(c.layers) for c in report.conflicts]
+    assert ("content_signal:http_header", "content_signal:robots.txt") in layers
+    assert ("robots.txt", "content_signal:http_header") in layers
+
+
+# ---------------------------------------------------------------------------
+# Markdown delivery negotiation, Vary: Accept, HTML disguise, alternate links
+# ---------------------------------------------------------------------------
+
+
+def test_extract_markdown_alternates_does_not_affect_extract_feeds():
+    html = """
+    <html>
+      <head>
+        <link rel="alternate" type="application/rss+xml" title="Blog RSS" href="/rss.xml" />
+        <link rel="alternate" type="application/atom+xml" title="Blog Atom" href="/atom.xml" />
+        <link rel="alternate" type="text/markdown" title="Markdown version" href="/docs/guide.md" />
+        <link rel="alternate" type="text/x-markdown; charset=utf-8" href="https://cdn.example.com/guide.md" />
+        <link rel="alternate" type="text/markdown" href="/docs/guide.md" />
+      </head>
+      <body><h1>Guide</h1></body>
+    </html>
+    """
+    md_links = extract_markdown_alternates(html, "https://example.com/docs/guide")
+    assert len(md_links) == 2
+    assert md_links[0].url == "https://example.com/docs/guide.md"
+    assert md_links[0].type == "text/markdown"
+    assert md_links[0].title == "Markdown version"
+    assert md_links[1].url == "https://cdn.example.com/guide.md"
+    assert md_links[1].type == "text/x-markdown"
+    assert md_links[1].title is None
+
+    feeds = extract_feeds(html, "https://example.com/docs/guide")
+    assert [f.type for f in feeds] == ["application/rss+xml", "application/atom+xml"]
+
+
+def test_check_markdown_delivery_valid_negotiation_and_vary_accept(monkeypatch):
+    async def allow_url(url: str) -> None:
+        return None
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+
+    captured_accept: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_accept.append(request.headers.get("accept", ""))
+        return httpx.Response(
+            200,
+            text="# Documentation\n\nClean **Markdown** response for agents.\n",
+            headers={
+                "Content-Type": "text/markdown; charset=utf-8",
+                "Vary": "Accept-Encoding, Accept",
+                "x-markdown-tokens": "42",
+            },
+        )
+
+    html = '<head><link rel="alternate" type="text/markdown" href="/docs.md" title="MD" /></head>'
+
+    async def _run():
+        async with _mock_client(handler) as client:
+            return await check_markdown_delivery(client, "https://example.com/docs", html)
+
+    report = asyncio.run(_run())
+    assert captured_accept == ["text/markdown"]
+    assert report.status_code == 200
+    assert report.content_type == "text/markdown"
+    assert report.serves_markdown is True
+    assert report.valid_markdown is True
+    assert report.vary_accept is True
+    assert report.markdown_tokens == 42
+    assert report.passed is True
+    assert report.issues == []
+    assert len(report.alternate_links) == 1
+    assert report.alternate_links[0].url == "https://example.com/docs.md"
+
+
+def test_check_markdown_delivery_flags_missing_vary_html_fallback_and_html_disguised_as_markdown(monkeypatch):
+    async def allow_url(url: str) -> None:
+        return None
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+
+    def missing_vary_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text="# Docs\n\nParagraph text.\n",
+            headers={"Content-Type": "text/markdown"},
+        )
+
+    def html_fallback_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text="<!doctype html><html><body><h1>Docs</h1></body></html>",
+            headers={"Content-Type": "text/html; charset=utf-8"},
+        )
+
+    def html_disguised_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text="<!DOCTYPE html><html><body><h1>Not actually markdown</h1></body></html>",
+            headers={"Content-Type": "text/markdown", "Vary": "Accept"},
+        )
+
+    async def _run_all():
+        async with _mock_client(missing_vary_handler) as c1:
+            r1 = await check_markdown_delivery(c1, "https://example.com/docs", "")
+        async with _mock_client(html_fallback_handler) as c2:
+            r2 = await check_markdown_delivery(c2, "https://example.com/docs", "")
+        async with _mock_client(html_disguised_handler) as c3:
+            r3 = await check_markdown_delivery(c3, "https://example.com/docs", "")
+        return r1, r2, r3
+
+    missing_vary, html_fallback, html_disguised = asyncio.run(_run_all())
+
+    assert missing_vary.serves_markdown is True
+    assert missing_vary.valid_markdown is True
+    assert missing_vary.vary_accept is False
+    assert missing_vary.passed is False
+    assert any("Vary: Accept" in issue for issue in missing_vary.issues)
+
+    assert html_fallback.serves_markdown is False
+    assert html_fallback.valid_markdown is False
+    assert html_fallback.passed is False
+    assert html_fallback.error is None
+    assert any("HTML fallback" in issue for issue in html_fallback.issues)
+
+    assert html_disguised.serves_markdown is True
+    assert html_disguised.valid_markdown is False
+    assert html_disguised.passed is False
+    assert any("disguised" in issue for issue in html_disguised.issues)
+
+
+# ---------------------------------------------------------------------------
+# SSRF protection on both new fetches + graceful 404/network degradation
+# ---------------------------------------------------------------------------
+
+
+def test_ssrf_blocks_private_redirect_on_tdmrep_and_markdown_probe(monkeypatch):
+    async def check_public(url: str) -> None:
+        if "127.0.0.1" in url or "169.254.169.254" in url:
+            raise ValueError("Private, loopback, or reserved network addresses are not allowed")
+
+    monkeypatch.setattr(auditor, "validate_public_url", check_public)
+
+    def redirect_to_loopback(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "http://127.0.0.1/secret"})
+
+    def redirect_to_metadata(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(301, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+
+    async def _run():
+        async with _mock_client(redirect_to_loopback) as c1:
+            tdmrep = await fetch_tdmrep_file(c1, "https://example.com/", "https://example.com/docs")
+        async with _mock_client(redirect_to_metadata) as c2:
+            md = await check_markdown_delivery(c2, "https://example.com/docs", "")
+        return tdmrep, md
+
+    tdmrep_report, md_report = asyncio.run(_run())
+    assert tdmrep_report.found is False
+    assert tdmrep_report.error == "Private, loopback, or reserved network addresses are not allowed"
+    assert md_report.passed is False
+    assert md_report.error == "Private, loopback, or reserved network addresses are not allowed"
+
+
+def test_run_audit_graceful_404_and_network_errors_and_no_duplicate_robots_fetch(monkeypatch):
+    robots_fetches = 0
+
+    async def allow_url(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return "<html><body><main><h1>Docs</h1><p>Content</p></main></body></html>"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal robots_fetches
+        url = str(request.url)
+        accept = request.headers.get("accept", "")
+        if url == "https://example.com/docs":
+            if accept == "text/markdown":
+                raise httpx.ConnectError("Connection reset by peer", request=request)
+            return httpx.Response(
+                200,
+                text=(
+                    '<html><head><link rel="alternate" type="text/markdown" href="/docs.md" /></head>'
+                    "<body><main><h1>Docs</h1><p>Content</p></main></body></html>"
+                ),
+                headers={"Content-Type": "text/html"},
+            )
+        if url == "https://example.com/robots.txt":
+            robots_fetches += 1
+            return httpx.Response(
+                200,
+                text="User-agent: *\nContent-Signal: search=yes, ai-train=no\nUser-agent: GPTBot\nDisallow: /\n",
+            )
+        if url == "https://example.com/.well-known/tdmrep.json":
+            return httpx.Response(404, text="Not Found")
+        return httpx.Response(404, text="Not Found")
+
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_async_client)
+
+    report = asyncio.run(run_audit("https://example.com/docs"))
+    assert robots_fetches == 1
+    assert report.ai_policy.tdmrep_file.found is False
+    assert report.ai_policy.tdmrep_file.error == "HTTP 404"
+    assert len(report.ai_policy.content_signals) == 1
+    assert report.ai_policy.content_signals[0].signals == {"search": "yes", "ai-train": "no"}
+    assert report.markdown_delivery.passed is False
+    assert report.markdown_delivery.error is not None
+    assert "Connection reset" in report.markdown_delivery.error
+    assert len(report.markdown_delivery.alternate_links) == 1
+
+
+def test_api_audit_serializes_ai_policy_and_markdown_delivery(monkeypatch):
+    page_html = """
+    <html>
+      <head>
+        <title>Agent Docs</title>
+        <meta name="tdm-reservation" content="1" />
+        <meta name="tdm-policy" content="https://example.com/tdm-policy.json" />
+        <link rel="alternate" type="text/markdown" title="Markdown" href="/docs/index.md" />
+      </head>
+      <body><main><h1>Agent Docs</h1><p>Structured docs for AI agents.</p></main></body>
+    </html>
+    """
+
+    async def allow_url(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return page_html
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        accept = request.headers.get("accept", "")
+        if url == "https://example.com/docs":
+            if accept == "text/markdown":
+                return httpx.Response(
+                    200,
+                    text="# Agent Docs\n\nStructured docs for AI agents.\n",
+                    headers={
+                        "Content-Type": "text/markdown; charset=utf-8",
+                        "Vary": "Accept",
+                        "x-markdown-tokens": "12",
+                    },
+                )
+            return httpx.Response(
+                200,
+                text=page_html,
+                headers={
+                    "Content-Type": "text/html",
+                    "Content-Signal": "ai-train=no, search=yes, ai-input=yes",
+                },
+            )
+        if url == "https://example.com/robots.txt":
+            return httpx.Response(
+                200,
+                text=(
+                    "User-agent: *\nAllow: /\n"
+                    "User-agent: GPTBot\nDisallow: /\n"
+                    "User-agent: ClaudeBot\nDisallow: /\n"
+                ),
+            )
+        if url == "https://example.com/.well-known/tdmrep.json":
+            return httpx.Response(
+                200,
+                text=json.dumps([{"location": "/docs", "tdm-reservation": 1}]),
+                headers={"Content-Type": "application/json"},
+            )
+        return httpx.Response(404, text="Not Found")
+
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_async_client)
+
+    client = TestClient(app)
+    response = client.post("/api/audit", json={"url": "https://example.com/docs"})
+    assert response.status_code == 200
+    payload = response.json()
+
+    assert "ai_policy" in payload
+    assert "markdown_delivery" in payload
+
+    ai_policy = payload["ai_policy"]
+    assert ai_policy["tdm_reservation"] == "reserved"
+    assert ai_policy["tdm_reservation_source"] == "html_meta"
+    assert ai_policy["tdm_policy_url"] == "https://example.com/tdm-policy.json"
+    assert ai_policy["tdmrep_file"]["found"] is True
+    assert ai_policy["tdmrep_file"]["valid"] is True
+    assert ai_policy["tdmrep_file"]["matched_location"] == "/docs"
+    assert ai_policy["has_policy_declarations"] is True
+    assert ai_policy["conflicts"] == []
+    assert ai_policy["passed"] is True
+
+    md = payload["markdown_delivery"]
+    assert md["serves_markdown"] is True
+    assert md["valid_markdown"] is True
+    assert md["vary_accept"] is True
+    assert md["markdown_tokens"] == 12
+    assert md["passed"] is True
+    assert md["alternate_links"] == [
+        {
+            "url": "https://example.com/docs/index.md",
+            "type": "text/markdown",
+            "title": "Markdown",
+        }
+    ]
