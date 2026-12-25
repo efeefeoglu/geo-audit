@@ -150,14 +150,44 @@ h2 { margin: 0; font-size: 1.25rem; }
   padding: 9px 13px;
   color: #255b36;
   background: #e4eee3;
+  transition: background 160ms, color 160ms, opacity 160ms;
 }
-.copy-button:hover { background: #d9e8d8; }
+.copy-button:hover:not(:disabled) { background: #d9e8d8; }
+.copy-button:disabled {
+  color: #8c968e;
+  background: #f1f3ef;
+  cursor: not-allowed;
+  opacity: 0.85;
+}
 
 .status-message { display: none; margin: 0; padding: 16px 26px; font-weight: 650; }
+.status-message.loading {
+  display: block;
+  color: #1f5e36;
+  background: #eef3ee;
+  border-bottom: 1px solid #dde5dd;
+}
+.status-message.loading::before {
+  content: "";
+  display: inline-block;
+  width: 15px;
+  height: 15px;
+  margin-right: 10px;
+  vertical-align: -2px;
+  border: 2px solid rgba(31, 106, 59, 0.25);
+  border-top-color: #1f6a3b;
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
 .status-message.error { display: block; color: #8b2929; background: #fff0ee; }
 .status-message.success { display: block; color: #2e6a40; background: #edf7ec; }
 
-.report-content { padding: 26px; }
+.report-content { padding: 26px; transition: opacity 160ms ease; }
+.report-content.is-stale {
+  opacity: 0.45;
+  pointer-events: none;
+  user-select: none;
+}
 
 .score-card {
   display: grid;
@@ -247,4 +277,5 @@ pre {
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; }
+  .status-message.loading::before { animation: none; }
 }
