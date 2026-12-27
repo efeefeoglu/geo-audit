@@ -26,6 +26,13 @@ class Settings(BaseSettings):
     deep_max_author_profile_checks: int = 5
     max_sitemap_decompressed_bytes: int = 10_485_760
     max_feed_bytes: int = 2_000_000
+    llms_max_links_to_check: int = 20
+    llms_link_check_concurrency: int = 5
+    llms_link_probe_timeout_seconds: float = 3.0
+    llms_link_max_redirect_hops: int = 3
+    llms_full_min_body_words: int = 20
+    llms_txt_token_budget: int = 10_000
+    llms_full_txt_token_budget: int = 100_000
 
     model_config = SettingsConfigDict(env_prefix="GEO_AUDIT_", env_file=".env")
 

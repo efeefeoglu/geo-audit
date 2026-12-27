@@ -108,6 +108,12 @@ class LLMsFileReport(BaseModel):
     has_blockquote_summary: bool = False
     section_count: int = 0
     link_count: int = 0
+    invalid_link_count: int = 0
+    checked_link_count: int = 0
+    broken_link_count: int = 0
+    described_link_count: int = 0
+    estimated_tokens: int = 0
+    exceeds_token_budget: bool = False
     issues: list[str] = Field(default_factory=list)
     error: str | None = None
 
