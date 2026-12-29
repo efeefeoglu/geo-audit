@@ -452,7 +452,14 @@ def extract_markdown_alternates(
 
             raw_title = link.get("title")
             title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
-            links.append(MarkdownAlternateLink(url=resolved_url, type=media_type, title=title))
+            links.append(
+                MarkdownAlternateLink(
+                    url=resolved_url,
+                    type=media_type,
+                    title=title,
+                    source="html_link",
+                )
+            )
 
     for parsed in parse_link_headers(response_headers, base_url=final_url):
         if "alternate" not in parsed.rel or not parsed.type:
@@ -463,7 +470,14 @@ def extract_markdown_alternates(
         if parsed.url in seen_urls:
             continue
         seen_urls.add(parsed.url)
-        links.append(MarkdownAlternateLink(url=parsed.url, type=media_type, title=parsed.title))
+        links.append(
+            MarkdownAlternateLink(
+                url=parsed.url,
+                type=media_type,
+                title=parsed.title,
+                source="http_link_header",
+            )
+        )
 
     return links
 

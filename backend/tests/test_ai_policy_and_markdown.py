@@ -574,6 +574,7 @@ def test_api_audit_serializes_ai_policy_and_markdown_delivery(monkeypatch):
                 text=page_html,
                 headers={
                     "Content-Type": "text/html",
+                    "Vary": "Accept",
                     "Content-Signal": "ai-train=no, search=yes, ai-input=yes",
                 },
             )
@@ -627,13 +628,18 @@ def test_api_audit_serializes_ai_policy_and_markdown_delivery(monkeypatch):
     assert md["serves_markdown"] is True
     assert md["valid_markdown"] is True
     assert md["vary_accept"] is True
+    assert md["html_vary_accept"] is True
     assert md["markdown_tokens"] == 12
+    assert md["delivery_mode"] == "negotiated"
+    assert md["negotiated_passed"] is True
+    assert md["alternate_passed"] is False
     assert md["passed"] is True
     assert md["alternate_links"] == [
         {
             "url": "https://example.com/docs/index.md",
             "type": "text/markdown",
             "title": "Markdown",
+            "source": "html_link",
         }
     ]
     assert ai_policy["deep_verification_performed"] is False
@@ -1015,6 +1021,10 @@ def test_default_audit_skips_external_deep_fetches_and_deep_verification_enables
     assert len(md["alternate_verifications"]) == 1
     assert md["alternate_verifications"][0]["reachable"] is True
     assert md["alternate_verifications"][0]["passed"] is True
+    assert md["negotiated_passed"] is False
+    assert md["alternate_passed"] is True
+    assert md["delivery_mode"] == "alternate"
+    assert md["passed"] is True
     assert md["parity"] is not None
     assert md["parity"]["source"] == "alternate"
     assert md["parity"]["passed"] is True
@@ -1412,6 +1422,303 @@ def test_unavailable_after_past_blocks_all_dimensions_and_future_does_not():
     for policy in non_blocking_report.effective_policies:
         assert policy.search == "allowed"
         assert policy.ai_input == "allowed"
+
+
+# ---------------------------------------------------------------------------
+# Dual-mode Markdown delivery, RFC 8288 HTTP Link headers, HTTP 406, & HTML Vary parity
+# ---------------------------------------------------------------------------
+
+
+def test_extract_markdown_alternates_parses_http_link_headers_deduplicates_and_handles_malformed():
+    html = """
+    <html>
+      <head>
+        <link rel="alternate" type="text/markdown" href="/docs/guide.md" title="HTML Guide" />
+      </head>
+    </html>
+    """
+    headers = httpx.Headers(
+        [
+            ("Link", '</docs/guide.md>; rel="alternate"; type="text/markdown"; title="Dup Header"'),
+            ("Link", '<guide-alt.md>; rel="alternate"; type="text/markdown; charset=utf-8"; title="Header Guide"'),
+            ("Link", '<https://cdn.example.com/extra.md>; rel="alternate canonical"; type="text/x-markdown"'),
+            ("Link", '</feed.xml>; rel="alternate"; type="application/rss+xml"'),
+            ("Link", 'malformed-no-brackets; rel="alternate", <unterminated'),
+        ]
+    )
+
+    links = extract_markdown_alternates(
+        html,
+        "https://example.com/docs/guide",
+        response_headers=headers,
+    )
+    assert len(links) == 3
+    assert links[0].url == "https://example.com/docs/guide.md"
+    assert links[0].source == "html_link"
+    assert links[0].title == "HTML Guide"
+
+    assert links[1].url == "https://example.com/docs/guide-alt.md"
+    assert links[1].type == "text/markdown"
+    assert links[1].title == "Header Guide"
+    assert links[1].source == "http_link_header"
+
+    assert links[2].url == "https://cdn.example.com/extra.md"
+    assert links[2].type == "text/x-markdown"
+    assert links[2].title is None
+    assert links[2].source == "http_link_header"
+
+
+def test_check_markdown_delivery_handles_http_406_as_unsupported_negotiation(monkeypatch):
+    async def allow_url(url: str) -> None:
+        return None
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("accept") == "text/markdown"
+        return httpx.Response(
+            406,
+            text="Not Acceptable",
+            headers={"Content-Type": "text/plain"},
+        )
+
+    async def _run():
+        async with _mock_client(handler) as client:
+            return await check_markdown_delivery(
+                client,
+                "https://example.com/docs",
+                "",
+                html_response_headers={"Content-Type": "text/html"},
+            )
+
+    report = asyncio.run(_run())
+    assert report.status_code == 406
+    assert report.serves_markdown is False
+    assert report.valid_markdown is False
+    assert report.html_vary_accept is False
+    assert report.negotiated_passed is False
+    assert report.alternate_passed is False
+    assert report.delivery_mode == "none"
+    assert report.passed is False
+    assert report.error is None
+    assert len(report.issues) >= 1
+    assert any("406" in issue and "negotiation" in issue.lower() for issue in report.issues)
+
+
+def test_check_markdown_delivery_fails_when_html_omits_vary_accept(monkeypatch):
+    async def allow_url(url: str) -> None:
+        return None
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text="# Documentation\n\nValid negotiated Markdown content.\n",
+            headers={
+                "Content-Type": "text/markdown; charset=utf-8",
+                "Vary": "Accept",
+            },
+        )
+
+    async def _run():
+        async with _mock_client(handler) as client:
+            return await check_markdown_delivery(
+                client,
+                "https://example.com/docs",
+                "",
+                html_response_headers={"Content-Type": "text/html; charset=utf-8"},
+            )
+
+    report = asyncio.run(_run())
+    assert report.serves_markdown is True
+    assert report.valid_markdown is True
+    assert report.vary_accept is True
+    assert report.html_vary_accept is False
+    assert report.negotiated_passed is False
+    assert report.delivery_mode == "none"
+    assert report.passed is False
+    assert any("HTML" in issue and "Vary: Accept" in issue for issue in report.issues)
+
+
+def test_api_audit_http_link_header_only_and_406_deep_alternate_passes(monkeypatch):
+    page_html = """
+    <html>
+      <head><title>API Guide</title></head>
+      <body>
+        <main>
+          <h1>API Guide</h1>
+          <p>Complete API guide explaining authentication, pagination, rate limits, and webhook verification for clients.</p>
+          <h2>Authentication</h2>
+          <p>Pass a bearer token in the Authorization header on every request to authenticated endpoints.</p>
+        </main>
+      </body>
+    </html>
+    """
+    alt_md = (
+        "# API Guide\n\n"
+        "Complete API guide explaining authentication, pagination, rate limits, and webhook verification for clients.\n\n"
+        "## Authentication\n\n"
+        "Pass a bearer token in the Authorization header on every request to authenticated endpoints.\n"
+    )
+    requested_urls: list[str] = []
+
+    async def allow_url(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return page_html
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        accept = request.headers.get("accept", "")
+        if url == "https://example.com/guide":
+            if accept == "text/markdown":
+                return httpx.Response(406, text="Not Acceptable", headers={"Content-Type": "text/plain"})
+            return httpx.Response(
+                200,
+                text=page_html,
+                headers={
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Link": '</guide.md>; rel="alternate"; type="text/markdown"; title="Markdown Guide"',
+                },
+            )
+        if url == "https://example.com/guide.md":
+            return httpx.Response(200, text=alt_md, headers={"Content-Type": "text/markdown"})
+        return httpx.Response(404, text="Not Found")
+
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_async_client)
+
+    client = TestClient(app)
+
+    # Standard audit exposes HTTP Link header alternate without fetching it
+    resp_std = client.post("/api/audit", json={"url": "https://example.com/guide"})
+    assert resp_std.status_code == 200
+    std = resp_std.json()
+    assert "https://example.com/guide.md" not in requested_urls
+    expected_link = {
+        "url": "https://example.com/guide.md",
+        "type": "text/markdown",
+        "title": "Markdown Guide",
+        "source": "http_link_header",
+    }
+    assert std["discovery"]["markdown_alternates"] == [expected_link]
+    assert std["markdown_delivery"]["alternate_links"] == [expected_link]
+    assert std["markdown_delivery"]["status_code"] == 406
+    assert std["markdown_delivery"]["serves_markdown"] is False
+    assert std["markdown_delivery"]["error"] is None
+    assert std["markdown_delivery"]["negotiated_passed"] is False
+    assert std["markdown_delivery"]["alternate_passed"] is False
+    assert std["markdown_delivery"]["delivery_mode"] == "none"
+    assert std["markdown_delivery"]["passed"] is False
+
+    # Deep audit verifies static alternate and passes in "alternate" mode
+    requested_urls.clear()
+    resp_deep = client.post(
+        "/api/audit",
+        json={"url": "https://example.com/guide", "include_deep_verification": True},
+    )
+    assert resp_deep.status_code == 200
+    deep = resp_deep.json()
+    assert "https://example.com/guide.md" in requested_urls
+    md = deep["markdown_delivery"]
+    assert md["status_code"] == 406
+    assert md["error"] is None
+    assert md["negotiated_passed"] is False
+    assert md["alternate_passed"] is True
+    assert md["delivery_mode"] == "alternate"
+    assert md["passed"] is True
+
+
+def test_api_audit_dual_mode_both_passes_and_ssrf_blocks_http_link_header_target(monkeypatch):
+    page_html = """
+    <html>
+      <head><title>Dual Mode Docs</title></head>
+      <body>
+        <main>
+          <h1>Dual Mode Docs</h1>
+          <p>Documentation available via both HTTP content negotiation and a static Markdown alternate file.</p>
+          <h2>Usage</h2>
+          <p>Send Accept: text/markdown or fetch the linked Markdown alternate directly.</p>
+        </main>
+      </body>
+    </html>
+    """
+    md_body = (
+        "# Dual Mode Docs\n\n"
+        "Documentation available via both HTTP content negotiation and a static Markdown alternate file.\n\n"
+        "## Usage\n\n"
+        "Send Accept: text/markdown or fetch the linked Markdown alternate directly.\n"
+    )
+
+    async def check_public(url: str) -> None:
+        if "127.0.0.1" in url:
+            raise ValueError("Private, loopback, or reserved network addresses are not allowed")
+
+    async def fake_render(url: str) -> str:
+        return page_html
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        accept = request.headers.get("accept", "")
+        if url == "https://example.com/dual":
+            if accept == "text/markdown":
+                return httpx.Response(
+                    200,
+                    text=md_body,
+                    headers={"Content-Type": "text/markdown", "Vary": "Accept"},
+                )
+            return httpx.Response(
+                200,
+                text=page_html,
+                headers=[
+                    ("Content-Type", "text/html"),
+                    ("Vary", "Accept"),
+                    ("Link", '</dual.md>; rel="alternate"; type="text/markdown"'),
+                    ("Link", '<http://127.0.0.1/internal.md>; rel="alternate"; type="text/markdown"'),
+                ],
+            )
+        if url == "https://example.com/dual.md":
+            return httpx.Response(200, text=md_body, headers={"Content-Type": "text/markdown"})
+        return httpx.Response(404, text="Not Found")
+
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", check_public)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_async_client)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/audit",
+        json={"url": "https://example.com/dual", "include_deep_verification": True},
+    )
+    assert resp.status_code == 200
+    md = resp.json()["markdown_delivery"]
+    assert md["vary_accept"] is True
+    assert md["html_vary_accept"] is True
+    assert md["negotiated_passed"] is True
+    assert md["alternate_passed"] is True
+    assert md["delivery_mode"] == "both"
+    assert md["passed"] is True
+    by_url = {av["url"]: av for av in md["alternate_verifications"]}
+    assert by_url["https://example.com/dual.md"]["passed"] is True
+    assert by_url["http://127.0.0.1/internal.md"]["passed"] is False
+    assert "Private, loopback, or reserved" in (by_url["http://127.0.0.1/internal.md"]["error"] or "")
+
 
 
 
