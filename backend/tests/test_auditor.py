@@ -3567,6 +3567,146 @@ def test_run_audit_llms_pass_rejects_bare_stub_and_broken_links(monkeypatch):
     assert any("broken" in issue.lower() for issue in llms_file.issues)
 
 
+def test_run_audit_surfaces_render_parity_findings_with_single_browser_render(monkeypatch):
+    raw_html = """
+    <html lang="en">
+      <head>
+        <title>Raw Product Page</title>
+        <meta name="description" content="Raw description" />
+        <link rel="canonical" href="https://example.com/product" />
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "Article",
+            "headline": "Raw Product Page"
+          }
+        </script>
+      </head>
+      <body>
+        <main>
+          <h1>Loading Product</h1>
+          <p>Server rendered shell text with enough words to pass ratio checks easily.</p>
+        </main>
+      </body>
+    </html>
+    """
+    rendered_html = """
+    <html lang="de">
+      <head>
+        <title>Hydrated Product Page</title>
+        <meta name="description" content="Hydrated description" />
+        <meta name="robots" content="noindex" />
+        <link rel="canonical" href="https://example.com/product-v2" />
+        <meta property="og:title" content="Hydrated Product Page" />
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "Article",
+            "headline": "Raw Product Page",
+            "author": {"@type": "Person", "name": "Ada Lovelace"},
+            "datePublished": "2026-03-01"
+          }
+        </script>
+      </head>
+      <body>
+        <main>
+          <h1>Hydrated Product Title</h1>
+          <p>Server rendered shell text with enough words to pass ratio checks easily.</p>
+          <table><thead><tr><th>Spec</th></tr></thead><tbody><tr><td>Fast</td></tr></tbody></table>
+          <details><summary>FAQ?</summary><p>Yes.</p></details>
+        </main>
+      </body>
+    </html>
+    """
+
+    render_calls: list[str] = []
+
+    async def allow_all(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        render_calls.append(url)
+        return rendered_html
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://example.com/product":
+            return httpx.Response(200, text=raw_html, headers={"Content-Type": "text/html"})
+        if url == "https://example.com/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n", headers={"Content-Type": "text/plain"})
+        return httpx.Response(404, text="Not Found")
+
+    original_async_client = httpx.AsyncClient
+
+    def mock_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_all)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", mock_async_client)
+
+    report = asyncio.run(run_audit("https://example.com/product"))
+
+    assert render_calls == ["https://example.com/product"]
+    assert report.javascript.rendering_available is True
+    assert report.javascript.primary_heading_parity is True
+    assert report.javascript.parity_passed is False
+    assert report.javascript.js_reliant is True
+    assert report.javascript.directive_parity is False
+    assert report.javascript.metadata_parity is False
+    assert report.javascript.schema_parity is False
+    assert report.javascript.structure_parity is False
+
+    codes = {f.code for f in report.javascript.findings}
+    assert "robots_meta_directive_added" in codes
+    assert "canonical_parity_mismatch" in codes
+    assert "title_parity_mismatch" in codes
+    assert "meta_description_parity_mismatch" in codes
+    assert "html_lang_parity_mismatch" in codes
+    assert "schema_properties_hydrated" in codes
+    assert "opengraph_parity_mismatch" in codes
+    assert "rendered_only_data_tables" in codes
+    assert "rendered_only_faqs" in codes
+    assert "heading_text_parity_mismatch" in codes
+
+
+def test_run_audit_leaves_parity_fields_unset_when_playwright_unavailable(monkeypatch):
+    raw_html = "<html><head><title>Page</title></head><body><main><h1>Page</h1><p>Hello world.</p></main></body></html>"
+
+    async def allow_all(url: str) -> None:
+        return None
+
+    async def fail_render(url: str) -> str:
+        raise PlaywrightError("Browser binary missing")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://example.com/page":
+            return httpx.Response(200, text=raw_html, headers={"Content-Type": "text/html"})
+        return httpx.Response(404, text="Not Found")
+
+    original_async_client = httpx.AsyncClient
+
+    def mock_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_all)
+    monkeypatch.setattr(auditor, "render_html", fail_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", mock_async_client)
+
+    report = asyncio.run(run_audit("https://example.com/page"))
+
+    assert report.javascript.rendering_available is False
+    assert report.javascript.parity_passed is None
+    assert report.javascript.directive_parity is None
+    assert report.javascript.metadata_parity is None
+    assert report.javascript.schema_parity is None
+    assert report.javascript.structure_parity is None
+    assert report.javascript.findings == []
+
+
+
 
 
 

@@ -74,6 +74,7 @@ from .provenance import (
     extract_provenance,
     verify_provenance_deep,
 )
+from .render_parity import analyze_render_parity
 from .robots_parser import RobotsTxtParser
 from .security import validate_public_url
 from .waf import detect_waf_barriers
@@ -1003,20 +1004,14 @@ async def render_html(url: str) -> str:
         raise RuntimeError("The browser timed out while rendering the page") from exc
 
 
-async def check_javascript(
+async def _check_javascript_with_snapshot(
     url: str,
     raw_html: str,
     *,
     raw_snapshot: DOMSnapshot | None = None,
     config: Settings | None = None,
-) -> tuple[JavaScriptReport, str | None]:
-    """Compare raw and rendered content without failing the entire audit.
-
-    Browser binaries are not available in every serverless runtime. The other
-    audit checks remain useful in that environment, so return an explicit
-    partial result instead of allowing Playwright's launch error to become an
-    opaque HTTP 500 response.
-    """
+) -> tuple[JavaScriptReport, str | None, DOMSnapshot | None]:
+    """Compare raw and rendered content and return the rendered DOMSnapshot for reuse."""
     cfg = config if config is not None else settings
     raw_content = raw_snapshot if raw_snapshot is not None else build_dom_snapshot(raw_html)
     raw_words = raw_content.total_word_count
@@ -1040,6 +1035,7 @@ async def check_javascript(
                 rendered_primary_heading_count=None,
                 primary_heading_parity=None,
             ),
+            None,
             None,
         )
 
@@ -1075,7 +1071,34 @@ async def check_javascript(
             primary_heading_parity=primary_heading_parity,
         ),
         rendered_html,
+        rendered_content,
     )
+
+
+async def check_javascript(
+    url: str,
+    raw_html: str,
+    *,
+    raw_snapshot: DOMSnapshot | None = None,
+    config: Settings | None = None,
+) -> tuple[JavaScriptReport, str | None]:
+    """Compare raw and rendered content without failing the entire audit.
+
+    Browser binaries are not available in every serverless runtime. The other
+    audit checks remain useful in that environment, so return an explicit
+    partial result instead of allowing Playwright's launch error to become an
+    opaque HTTP 500 response.
+    """
+    report, rendered_html, _ = await _check_javascript_with_snapshot(
+        url,
+        raw_html,
+        raw_snapshot=raw_snapshot,
+        config=config,
+    )
+    return report, rendered_html
+
+
+_DEFAULT_CHECK_JAVASCRIPT = check_javascript
 
 
 async def fetch_tdmrep_file(
@@ -1826,11 +1849,25 @@ async def run_audit(
             )
             return robots_report, discovery_report, robots_text
 
+        async def _javascript_with_snapshot() -> tuple[JavaScriptReport, str | None, DOMSnapshot | None]:
+            if check_javascript is _DEFAULT_CHECK_JAVASCRIPT:
+                return await _check_javascript_with_snapshot(
+                    final_url,
+                    raw_html,
+                    raw_snapshot=raw_snapshot,
+                )
+            js_report, js_rendered_html = await check_javascript(
+                final_url,
+                raw_html,
+                raw_snapshot=raw_snapshot,
+            )
+            return js_report, js_rendered_html, None
+
         raw_snapshot = build_dom_snapshot(raw_html)
         content_structure = analyze_content_structure(raw_snapshot)
         robots_discovery_task = _robots_and_discovery()
         llms_tasks = [check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt")]
-        javascript_task = check_javascript(final_url, raw_html, raw_snapshot=raw_snapshot)
+        javascript_task = _javascript_with_snapshot()
         tdmrep_task = fetch_tdmrep_file(client, root, final_url)
         markdown_task = check_markdown_delivery(
             client,
@@ -1843,7 +1880,7 @@ async def run_audit(
             (robots, discovery, robots_text),
             llms_txt,
             llms_full_txt,
-            (javascript, rendered_html),
+            (javascript, rendered_html, rendered_snapshot),
             tdmrep_file,
             markdown_delivery,
         ) = await asyncio.gather(
@@ -1869,6 +1906,43 @@ async def run_audit(
             headers=raw_response.headers,
             rendered_html=rendered_html,
         )
+
+        if javascript.rendering_available and rendered_html is not None:
+            raw_meta_directives = (
+                [d for d in robots.page_directives if d.source == "meta"]
+                if check_robots is _DEFAULT_CHECK_ROBOTS
+                else None
+            )
+            raw_tdm_meta = (
+                next((sig for sig in robots.tdm_signals if sig.source == "html_meta"), None)
+                if check_robots is _DEFAULT_CHECK_ROBOTS
+                else None
+            )
+            parity = analyze_render_parity(
+                raw_html,
+                rendered_html,
+                base_url=final_url,
+                raw_snapshot=raw_snapshot,
+                rendered_snapshot=rendered_snapshot,
+                raw_content_structure=content_structure,
+                raw_schema=schema_report,
+                raw_provenance=provenance_report,
+                raw_meta_directives=raw_meta_directives,
+                raw_tdm_meta=raw_tdm_meta,
+                has_raw_tdm_meta=check_robots is _DEFAULT_CHECK_ROBOTS,
+            )
+            parity_passed = parity.parity_passed and (javascript.primary_heading_parity is not False)
+            javascript = javascript.model_copy(
+                update={
+                    "parity_passed": parity_passed,
+                    "directive_parity": parity.directive_parity,
+                    "metadata_parity": parity.metadata_parity,
+                    "schema_parity": parity.schema_parity,
+                    "structure_parity": parity.structure_parity,
+                    "findings": parity.findings,
+                    "js_reliant": bool(javascript.js_reliant or not parity_passed),
+                }
+            )
 
         if depth == "deep":
             provenance_report = await verify_provenance_deep(
