@@ -26,6 +26,8 @@ class AgentRule(BaseModel):
     category: Literal["search", "training"] = "search"
     matched_rule: str | None = None
     matched_group: str | None = None
+    live_status: Literal["allowed", "blocked", "unknown"] | None = None
+    live_status_code: int | None = None
 
 
 class PageDirective(BaseModel):
@@ -50,6 +52,28 @@ class WafBarrier(BaseModel):
     detail: str | None = None
 
 
+class CrawlerProbeResult(BaseModel):
+    agent: str
+    category: Literal["search", "training"] = "search"
+    user_agent: str
+    status_code: int | None = None
+    final_url: str | None = None
+    redirect_count: int = 0
+    redirect_loop: bool = False
+    max_hops_exceeded: bool = False
+    waf_detected: bool = False
+    waf_barriers: list[WafBarrier] = Field(default_factory=list)
+    body_bytes: int | None = None
+    body_size_ratio: float | None = None
+    status_parity: bool | None = None
+    url_parity: bool | None = None
+    body_size_parity: bool | None = None
+    parity_passed: bool = True
+    accessible: bool = True
+    timed_out: bool = False
+    error: str | None = None
+
+
 class CrawlAccessReport(BaseModel):
     initial_url: str
     final_url: str
@@ -60,6 +84,8 @@ class CrawlAccessReport(BaseModel):
     max_hops_exceeded: bool = False
     waf_detected: bool = False
     waf_barriers: list[WafBarrier] = Field(default_factory=list)
+    crawler_probes: list[CrawlerProbeResult] = Field(default_factory=list)
+    probe_parity_passed: bool = True
     passed: bool = True
     error: str | None = None
 

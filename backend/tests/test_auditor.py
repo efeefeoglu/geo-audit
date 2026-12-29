@@ -1805,10 +1805,12 @@ def test_run_audit_records_multihop_redirects_and_intermediate_x_robots_tag(monk
     )
     assert report.robots.search_passed is False
     assert report.robots.passed is False
-    # No duplicate fetches of redirected URLs (final_url is fetched once for HTML and once with Accept: text/markdown)
-    assert requested_urls.count("https://example.com/old") == 1
-    assert requested_urls.count("https://example.com/intermediate") == 1
-    assert requested_urls.count("https://example.com/docs/guide") == 2
+    # Baseline GeoAuditBot/1.0 has no duplicate fetches of redirected URLs
+    # (plus 1 bounded probe per configured crawler agent)
+    probe_count = len(auditor.settings.crawler_probe_agents)
+    assert requested_urls.count("https://example.com/old") == 1 + probe_count
+    assert requested_urls.count("https://example.com/intermediate") == 1 + probe_count
+    assert requested_urls.count("https://example.com/docs/guide") == 2 + probe_count
 
 
 def test_run_audit_and_api_detect_waf_header_challenges_without_502(monkeypatch):
@@ -1920,8 +1922,10 @@ def test_plain_http_403_still_returns_502_and_normal_page_has_no_waf_false_posit
     monkeypatch.setattr(auditor, "render_html", fake_render)
     real_async_client = httpx.AsyncClient
 
-    # 1. Plain 403 without WAF challenge markers still raises HTTP 502 from API
+    # 1. Plain 403 without WAF challenge markers now completes with structured block in CrawlAccessReport
     def plain_403_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://plain403.example/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
         return httpx.Response(403, text="<html><body>Forbidden</body></html>")
 
     def patched_403(*args, **kwargs):
@@ -1931,7 +1935,24 @@ def test_plain_http_403_still_returns_502_and_normal_page_has_no_waf_false_posit
     monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_403)
     client = TestClient(app)
     resp = client.post("/api/audit", json={"url": "https://plain403.example/"})
-    assert resp.status_code == 502
+    assert resp.status_code == 200
+    payload_403 = resp.json()
+    assert payload_403["crawl_access"]["final_status_code"] == 403
+    assert payload_403["crawl_access"]["waf_detected"] is True
+    assert payload_403["crawl_access"]["passed"] is False
+    assert payload_403["crawl_access"]["waf_barriers"][0]["signal_type"] == "status_code"
+
+    # Unrecognized HTTP 500 still raises HTTP 502 from API
+    def plain_500_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="Internal Server Error")
+
+    def patched_500(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(plain_500_handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_500)
+    resp_500 = client.post("/api/audit", json={"url": "https://plain500.example/"})
+    assert resp_500.status_code == 502
 
     # 2. Normal 200 page mentioning Cloudflare & normal meta-refresh has zero WAF barriers
     normal_html = (
@@ -2636,16 +2657,17 @@ def test_api_audit_populates_passive_signals_on_robots_and_discovery_without_ext
         }
     ]
 
-    # Exact outbound requests including bounded feed reachability probe
+    # Exact outbound requests including bounded feed reachability probe and bounded crawler probes
+    probe_count = len(auditor.settings.crawler_probe_agents)
     requested_urls = [url for url, _ in requests_made]
-    assert len(requests_made) == 8
+    assert len(requests_made) == 8 + probe_count
     assert requested_urls.count("https://example.com/robots.txt") == 1
     assert requested_urls.count("https://example.com/sitemap.xml") == 1
     assert requested_urls.count("https://example.com/llms.txt") == 1
     assert requested_urls.count("https://example.com/llms-full.txt") == 1
     assert requested_urls.count("https://example.com/.well-known/tdmrep.json") == 1
     assert requested_urls.count("https://example.com/feed.xml") == 1
-    assert requested_urls.count("https://example.com/docs/page") == 2
+    assert requested_urls.count("https://example.com/docs/page") == 2 + probe_count
 
 
 def test_provenance_canonical_alignment_classification():

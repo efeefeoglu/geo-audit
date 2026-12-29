@@ -50,6 +50,7 @@ from .models import (
     AuditResponse,
     ContentStructureReport,
     CrawlAccessReport,
+    CrawlerProbeResult,
     DiscoveryReport,
     EntityCheck,
     JavaScriptReport,
@@ -80,10 +81,26 @@ from .render_parity import analyze_render_parity
 from .robots_parser import RobotsTxtParser
 from .security import validate_public_url
 from .token_budget import BPE_ENCODING_NAME, classify_token_budget_tier, count_bpe_tokens
-from .waf import detect_waf_barriers
+from .waf import ACCESS_BLOCK_STATUS_CODES, detect_waf_barriers
 
 AI_AGENTS = tuple(AI_AGENT_CATEGORIES)
 _AI_AGENT_CATEGORY_BY_LOWER = {name.lower(): category for name, category in AI_AGENT_CATEGORIES.items()}
+CRAWLER_PROBE_USER_AGENTS: dict[str, str] = {
+    "Googlebot": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+    "OAI-SearchBot": "OAI-SearchBot/1.0; +https://openai.com/searchbot",
+    "PerplexityBot": (
+        "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; "
+        "PerplexityBot/1.0; +https://perplexity.ai/perplexitybot)"
+    ),
+    "ClaudeBot": (
+        "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; "
+        "ClaudeBot/1.0; +claudebot@anthropic.com)"
+    ),
+    "GPTBot": (
+        "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; "
+        "GPTBot/1.0; +https://openai.com/gptbot)"
+    ),
+}
 _EXTRA_ROBOT_META_NAMES = frozenset({"googlebot", "bingbot", "applebot", "duckduckbot", "slurp", "yandex", "baiduspider"})
 TRACKED_PAGE_DIRECTIVES = frozenset({"noindex", "noai", "noimageai", "nosnippet", "none"})
 BLOCKING_SEARCH_DIRECTIVES = frozenset({"noindex", "noai", "none"})
@@ -297,18 +314,92 @@ def _has_blocking_directive(
     return False
 
 
+def _probe_live_status(probe: CrawlerProbeResult) -> Literal["allowed", "blocked", "unknown"]:
+    if probe.timed_out or (probe.error is not None and probe.status_code is None and not probe.waf_detected):
+        return "unknown"
+    return "allowed" if probe.accessible else "blocked"
+
+
+def _attach_live_probe_status(
+    agents: list[AgentRule],
+    crawler_probes: Sequence[CrawlerProbeResult] | None = None,
+) -> list[AgentRule]:
+    if not crawler_probes:
+        return agents
+    probes_by_lower = {probe.agent.lower(): probe for probe in crawler_probes}
+    updated: list[AgentRule] = []
+    for agent in agents:
+        probe = probes_by_lower.get(agent.agent.lower())
+        if probe is None:
+            updated.append(agent)
+        else:
+            updated.append(
+                agent.model_copy(
+                    update={
+                        "live_status": _probe_live_status(probe),
+                        "live_status_code": probe.status_code,
+                    }
+                )
+            )
+    return updated
+
+
 def _evaluate_robots_pass(
     agents: list[AgentRule],
     directives: list[PageDirective],
     waf_barriers: list[WafBarrier] | None = None,
+    crawler_probes: Sequence[CrawlerProbeResult] | None = None,
 ) -> tuple[bool, bool, bool]:
-    if waf_barriers:
-        return False, False, False
+    probes_by_lower = {probe.agent.lower(): probe for probe in (crawler_probes or ())}
+
+    def _category_live_allowed(category: Literal["search", "training"]) -> bool:
+        category_probes = [
+            probes_by_lower[agent.agent.lower()]
+            for agent in agents
+            if agent.category == category and agent.agent.lower() in probes_by_lower
+        ]
+        if category_probes:
+            return all(probe.accessible for probe in category_probes)
+        return not bool(waf_barriers)
+
     search_allowed = all(agent.status == "allowed" for agent in agents if agent.category == "search")
     training_allowed = all(agent.status == "allowed" for agent in agents if agent.category == "training")
-    search_passed = search_allowed and not _has_blocking_directive(directives, "search")
-    training_passed = training_allowed and not _has_blocking_directive(directives, "training")
+    search_passed = (
+        search_allowed
+        and not _has_blocking_directive(directives, "search")
+        and _category_live_allowed("search")
+    )
+    training_passed = (
+        training_allowed
+        and not _has_blocking_directive(directives, "training")
+        and _category_live_allowed("training")
+    )
     return search_passed, search_passed, training_passed
+
+
+def _apply_crawler_probes_to_robots(
+    robots: RobotsReport,
+    crawler_probes: Sequence[CrawlerProbeResult] | None,
+) -> RobotsReport:
+    if not crawler_probes:
+        return robots
+    updated_agents = _attach_live_probe_status(list(robots.agents), crawler_probes)
+    if robots.error is not None:
+        return robots.model_copy(update={"agents": updated_agents})
+    passed, search_passed, training_passed = _evaluate_robots_pass(
+        updated_agents,
+        robots.page_directives,
+        robots.waf_barriers,
+        crawler_probes,
+    )
+    return robots.model_copy(
+        update={
+            "agents": updated_agents,
+            "passed": passed,
+            "search_passed": search_passed,
+            "training_passed": training_passed,
+        }
+    )
 
 
 def _resolve_passive_tdm(
@@ -331,6 +422,7 @@ async def _check_robots_with_text(
     *,
     response_history: Iterable[httpx.Response] | None = None,
     waf_barriers: list[WafBarrier] | None = None,
+    crawler_probes: Sequence[CrawlerProbeResult] | None = None,
 ) -> tuple[RobotsReport, str | None]:
     root = _site_root(target_url)
     url = urljoin(root, "robots.txt")
@@ -367,8 +459,14 @@ async def _check_robots_with_text(
                     matched_group=matched_group,
                 )
             )
+        agents = _attach_live_probe_status(agents, crawler_probes)
         sitemaps = [entry.strip() for entry in protego_parser.sitemaps if entry and entry.strip()]
-        passed, search_passed, training_passed = _evaluate_robots_pass(agents, page_directives, barriers)
+        passed, search_passed, training_passed = _evaluate_robots_pass(
+            agents,
+            page_directives,
+            barriers,
+            crawler_probes,
+        )
         return (
             RobotsReport(
                 url=url,
@@ -422,11 +520,19 @@ async def _check_robots_with_text(
         )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
-            agents = [
-                AgentRule(agent=agent, status="allowed", category=AI_AGENT_CATEGORIES[agent])
-                for agent in AI_AGENTS
-            ]
-            passed, search_passed, training_passed = _evaluate_robots_pass(agents, page_directives, barriers)
+            agents = _attach_live_probe_status(
+                [
+                    AgentRule(agent=agent, status="allowed", category=AI_AGENT_CATEGORIES[agent])
+                    for agent in AI_AGENTS
+                ],
+                crawler_probes,
+            )
+            passed, search_passed, training_passed = _evaluate_robots_pass(
+                agents,
+                page_directives,
+                barriers,
+                crawler_probes,
+            )
             return (
                 RobotsReport(
                     url=url,
@@ -514,6 +620,7 @@ async def check_robots(
     *,
     response_history: Iterable[httpx.Response] | None = None,
     waf_barriers: list[WafBarrier] | None = None,
+    crawler_probes: Sequence[CrawlerProbeResult] | None = None,
 ) -> RobotsReport:
     report, _ = await _check_robots_with_text(
         client,
@@ -522,6 +629,7 @@ async def check_robots(
         html,
         response_history=response_history,
         waf_barriers=waf_barriers,
+        crawler_probes=crawler_probes,
     )
     return report
 
@@ -1877,11 +1985,19 @@ def _merge_waf_barriers(existing: list[WafBarrier], incoming: Iterable[WafBarrie
             existing.append(barrier)
 
 
+def _response_body_bytes(response: object, fallback_text: str = "") -> int:
+    content = getattr(response, "content", None)
+    if isinstance(content, (bytes, bytearray)):
+        return len(content)
+    return len(fallback_text.encode("utf-8", errors="replace"))
+
+
 async def _fetch_with_redirect_control(
     client: httpx.AsyncClient,
     url: str,
     *,
     max_redirects: int | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> tuple[httpx.Response, str, list[httpx.Response], CrawlAccessReport]:
     """Walk redirects hop-by-hop with SSRF validation, loop detection, and WAF inspection."""
     hop_limit = max_redirects if max_redirects is not None else min(MAX_REDIRECT_HOPS, settings.max_redirect_hops)
@@ -1896,7 +2012,13 @@ async def _fetch_with_redirect_control(
 
     while True:
         try:
-            response, raw_html, _, _ = await _get_text(client, current_url)
+            if headers:
+                try:
+                    response, raw_html, _, _ = await _get_text(client, current_url, headers=headers)
+                except TypeError:
+                    response, raw_html, _, _ = await _get_text(client, current_url)
+            else:
+                response, raw_html, _, _ = await _get_text(client, current_url)
         except httpx.HTTPStatusError as exc:
             response = exc.response
             hop_url = str(response.url) if getattr(response, "request", None) is not None else current_url
@@ -1937,7 +2059,7 @@ async def _fetch_with_redirect_control(
             raw_html, _, _ = _decode_response_text(response)
             detected = detect_waf_barriers(response, raw_html)
             _merge_waf_barriers(waf_barriers, detected)
-            if response.status_code >= 400 and not waf_barriers:
+            if response.status_code >= 400 and not waf_barriers and response.status_code not in ACCESS_BLOCK_STATUS_CODES:
                 raise
             final_url = hop_url
             break
@@ -1948,21 +2070,203 @@ async def _fetch_with_redirect_control(
         final_url = hop_url
         break
 
+    final_status_code = int(getattr(response, "status_code", 200))
     waf_detected = bool(waf_barriers)
     crawl_access = CrawlAccessReport(
         initial_url=url,
         final_url=final_url,
-        final_status_code=int(getattr(response, "status_code", 200)),
+        final_status_code=final_status_code,
         redirect_count=len(redirect_hops),
         redirect_hops=redirect_hops,
         redirect_loop=redirect_loop,
         max_hops_exceeded=max_hops_exceeded,
         waf_detected=waf_detected,
         waf_barriers=waf_barriers,
-        passed=not redirect_loop and not max_hops_exceeded and not waf_detected,
+        passed=(
+            not redirect_loop
+            and not max_hops_exceeded
+            and not waf_detected
+            and final_status_code not in ACCESS_BLOCK_STATUS_CODES
+        ),
         error=access_error,
     )
     return response, raw_html, hop_responses, crawl_access
+
+
+def _crawler_probe_user_agent(agent: str) -> str:
+    return CRAWLER_PROBE_USER_AGENTS.get(agent, agent)
+
+
+async def _probe_crawler_agent(
+    client: httpx.AsyncClient,
+    url: str,
+    agent: str,
+    *,
+    baseline_status_code: int,
+    baseline_final_url: str,
+    baseline_body_bytes: int,
+    max_redirects: int,
+    timeout_seconds: float,
+    min_body_size_ratio: float,
+) -> CrawlerProbeResult:
+    category = AI_AGENT_CATEGORIES.get(agent, _AI_AGENT_CATEGORY_BY_LOWER.get(agent.lower(), "search"))
+    user_agent = _crawler_probe_user_agent(agent)
+
+    if timeout_seconds <= 0:
+        return CrawlerProbeResult(
+            agent=agent,
+            category=category,
+            user_agent=user_agent,
+            parity_passed=False,
+            accessible=False,
+            timed_out=True,
+            error="Crawler probe skipped because audit timeout budget was exhausted",
+        )
+
+    async def _execute_probe() -> tuple[httpx.Response, str, list[httpx.Response], CrawlAccessReport]:
+        await validate_public_url(url)
+        return await _fetch_with_redirect_control(
+            client,
+            url,
+            max_redirects=max_redirects,
+            headers={"User-Agent": user_agent},
+        )
+
+    try:
+        response, probe_html, _, probe_access = await asyncio.wait_for(_execute_probe(), timeout=timeout_seconds)
+    except (asyncio.TimeoutError, httpx.TimeoutException):
+        return CrawlerProbeResult(
+            agent=agent,
+            category=category,
+            user_agent=user_agent,
+            parity_passed=False,
+            accessible=False,
+            timed_out=True,
+            error=f"Crawler probe timed out after {timeout_seconds:.1f}s",
+        )
+    except ValueError as exc:
+        return CrawlerProbeResult(
+            agent=agent,
+            category=category,
+            user_agent=user_agent,
+            parity_passed=False,
+            accessible=False,
+            error=str(exc),
+        )
+    except httpx.HTTPStatusError as exc:
+        err_response = exc.response
+        err_status = int(err_response.status_code)
+        err_url = str(err_response.url) if getattr(err_response, "request", None) is not None else url
+        err_body_bytes = _response_body_bytes(err_response)
+        ratio = round(err_body_bytes / baseline_body_bytes, 3) if baseline_body_bytes > 0 else None
+        return CrawlerProbeResult(
+            agent=agent,
+            category=category,
+            user_agent=user_agent,
+            status_code=err_status,
+            final_url=err_url,
+            body_bytes=err_body_bytes,
+            body_size_ratio=ratio,
+            status_parity=err_status == baseline_status_code,
+            url_parity=err_url == baseline_final_url,
+            body_size_parity=(ratio >= min_body_size_ratio) if ratio is not None else None,
+            parity_passed=False,
+            accessible=False,
+            error=f"HTTP {err_status}",
+        )
+    except httpx.HTTPError as exc:
+        return CrawlerProbeResult(
+            agent=agent,
+            category=category,
+            user_agent=user_agent,
+            parity_passed=False,
+            accessible=False,
+            error=str(exc) or "Crawler probe request failed",
+        )
+
+    probe_body_bytes = _response_body_bytes(response, probe_html)
+    body_size_ratio = round(probe_body_bytes / baseline_body_bytes, 3) if baseline_body_bytes > 0 else None
+    status_parity = probe_access.final_status_code == baseline_status_code
+    url_parity = probe_access.final_url == baseline_final_url
+    if baseline_body_bytes > 0:
+        body_size_parity: bool | None = body_size_ratio is not None and body_size_ratio >= min_body_size_ratio
+    else:
+        body_size_parity = True
+
+    accessible = (
+        probe_access.passed
+        and not probe_access.waf_detected
+        and 200 <= probe_access.final_status_code < 400
+    )
+    parity_passed = (
+        accessible
+        and status_parity
+        and url_parity
+        and (body_size_parity is not False)
+        and probe_access.error is None
+    )
+
+    return CrawlerProbeResult(
+        agent=agent,
+        category=category,
+        user_agent=user_agent,
+        status_code=probe_access.final_status_code,
+        final_url=probe_access.final_url,
+        redirect_count=probe_access.redirect_count,
+        redirect_loop=probe_access.redirect_loop,
+        max_hops_exceeded=probe_access.max_hops_exceeded,
+        waf_detected=probe_access.waf_detected,
+        waf_barriers=probe_access.waf_barriers,
+        body_bytes=probe_body_bytes,
+        body_size_ratio=body_size_ratio,
+        status_parity=status_parity,
+        url_parity=url_parity,
+        body_size_parity=body_size_parity,
+        parity_passed=parity_passed,
+        accessible=accessible,
+        timed_out=False,
+        error=probe_access.error,
+    )
+
+
+async def _run_crawler_probes(
+    client: httpx.AsyncClient,
+    url: str,
+    baseline_crawl_access: CrawlAccessReport,
+    baseline_body_bytes: int,
+    *,
+    config: Settings | None = None,
+    deadline: float | None = None,
+) -> tuple[list[CrawlerProbeResult], bool]:
+    """Run bounded concurrent per-crawler probes and evaluate parity against baseline fetch."""
+    cfg = config if config is not None else settings
+    agents = list(dict.fromkeys(agent.strip() for agent in cfg.crawler_probe_agents if agent and agent.strip()))
+    if not agents:
+        return [], True
+
+    semaphore = asyncio.Semaphore(max(1, cfg.crawler_probe_concurrency))
+
+    async def _bounded_probe(agent: str) -> CrawlerProbeResult:
+        async with semaphore:
+            per_probe_timeout = cfg.crawler_probe_timeout_seconds
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                per_probe_timeout = min(per_probe_timeout, max(0.0, remaining))
+            return await _probe_crawler_agent(
+                client,
+                url,
+                agent,
+                baseline_status_code=baseline_crawl_access.final_status_code,
+                baseline_final_url=baseline_crawl_access.final_url,
+                baseline_body_bytes=baseline_body_bytes,
+                max_redirects=cfg.crawler_probe_max_redirect_hops,
+                timeout_seconds=per_probe_timeout,
+                min_body_size_ratio=cfg.crawler_probe_min_body_size_ratio,
+            )
+
+    probes = list(await asyncio.gather(*(_bounded_probe(agent) for agent in agents)))
+    probe_parity_passed = all(probe.parity_passed for probe in probes)
+    return probes, probe_parity_passed
 
 
 async def run_audit(
@@ -1973,6 +2277,7 @@ async def run_audit(
     llms_link_check_mode: LLMsLinkCheckMode = "sampled",
 ) -> AuditResponse:
     audit_start = time.monotonic()
+    probe_deadline = audit_start + settings.request_timeout_seconds
     deep_deadline = audit_start + settings.deep_audit_budget_seconds if depth == "deep" else None
     await validate_public_url(url)
     timeout = httpx.Timeout(settings.request_timeout_seconds)
@@ -1985,6 +2290,7 @@ async def run_audit(
             client,
             url,
         )
+        baseline_body_bytes = _response_body_bytes(raw_response, raw_html)
         waf_barriers = list(crawl_access.waf_barriers)
         final_url = crawl_access.final_url
         root = _site_root(final_url)
@@ -2052,6 +2358,13 @@ async def run_audit(
             content_structure=content_structure,
             html_headings=raw_snapshot.primary_headings,
         )
+        crawler_probes_task = _run_crawler_probes(
+            client,
+            url,
+            crawl_access,
+            baseline_body_bytes,
+            deadline=probe_deadline,
+        )
         (
             (robots, discovery, robots_text),
             llms_txt,
@@ -2059,13 +2372,25 @@ async def run_audit(
             (javascript, rendered_html, rendered_snapshot),
             tdmrep_file,
             markdown_delivery,
+            (crawler_probes, probe_parity_passed),
         ) = await asyncio.gather(
             robots_discovery_task,
             *llms_tasks,
             javascript_task,
             tdmrep_task,
             markdown_task,
+            crawler_probes_task,
         )
+
+        crawl_access = crawl_access.model_copy(
+            update={
+                "crawler_probes": crawler_probes,
+                "probe_parity_passed": probe_parity_passed,
+                "passed": crawl_access.passed and probe_parity_passed,
+            }
+        )
+        if check_robots is _DEFAULT_CHECK_ROBOTS and crawler_probes:
+            robots = _apply_crawler_probes_to_robots(robots, crawler_probes)
 
         ai_policy = build_ai_policy_report(
             final_url=final_url,

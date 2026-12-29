@@ -7,6 +7,17 @@ class Settings(BaseSettings):
     max_response_bytes: int = 2_000_000
     max_redirect_hops: int = 10
     user_agent: str = "GeoAuditBot/1.0"
+    crawler_probe_agents: tuple[str, ...] = (
+        "Googlebot",
+        "OAI-SearchBot",
+        "PerplexityBot",
+        "ClaudeBot",
+        "GPTBot",
+    )
+    crawler_probe_concurrency: int = 5
+    crawler_probe_timeout_seconds: float = 4.0
+    crawler_probe_max_redirect_hops: int = 5
+    crawler_probe_min_body_size_ratio: float = 0.5
     min_content_density: float = 0.3
     max_paragraph_words: int = 150
     max_words_per_heading: int = 300

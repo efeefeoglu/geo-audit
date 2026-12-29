@@ -37,12 +37,20 @@ AI_AGENT_CATEGORIES: dict[str, Literal["search", "training"]] = {
     "Claude-SearchBot": "search",
     "Claude-User": "search",
     "Amazonbot": "search",
+    "Googlebot": "search",
+    "Bingbot": "search",
+    "DuckAssistBot": "search",
+    "MistralAI-User": "search",
+    "Meta-ExternalFetcher": "search",
+    "Google-CloudVertexBot": "search",
     "GPTBot": "training",
     "ClaudeBot": "training",
     "Google-Extended": "training",
     "Applebot-Extended": "training",
     "Meta-ExternalAgent": "training",
     "CCBot": "training",
+    "Bytespider": "training",
+    "cohere-ai": "training",
 }
 VALID_CONTENT_SIGNAL_KEYS = frozenset({"ai-train", "search", "ai-input"})
 VALID_CONTENT_SIGNAL_VALUES = frozenset({"yes", "no"})

@@ -7,8 +7,16 @@ from typing import Any
 from .models import WafBarrier
 
 CHALLENGE_STATUS_CODES = frozenset({403, 429, 503})
+ACCESS_BLOCK_STATUS_CODES = frozenset({401, 402, 403, 429})
 INTERSTITIAL_STATUS_CODES = frozenset({200, 202, 403, 429, 503})
 MAX_WAF_HTML_SCAN_BYTES = 65_536
+
+_ACCESS_BLOCK_LABELS: dict[int, tuple[str, str]] = {
+    401: ("auth-required", "authentication required"),
+    402: ("payment-required", "payment required"),
+    403: ("forbidden", "access forbidden"),
+    429: ("rate-limited", "rate limited"),
+}
 
 _META_REFRESH_RE = re.compile(
     r"""<meta\b[^>]*http-equiv\s*=\s*["']?\s*refresh\s*["']?[^>]*>""",
@@ -95,6 +103,34 @@ def _header_get(headers: Mapping[str, str] | None, name: str) -> str | None:
         if key.lower() == name_lower:
             return value
     return None
+
+
+def _infer_block_provider(headers: Mapping[str, str] | None) -> str:
+    if not headers:
+        return "unknown"
+    if _header_get(headers, "x-vercel-id") or _header_get(headers, "x-vercel-error"):
+        return "vercel"
+    if _header_get(headers, "cf-ray"):
+        return "cloudflare"
+    if _header_get(headers, "x-akamai-request-id") or _header_get(headers, "akamai-grn"):
+        return "akamai"
+    if _header_get(headers, "x-fastly-request-id"):
+        return "fastly"
+    server = (_header_get(headers, "server") or "").lower()
+    if "cloudflare" in server:
+        return "cloudflare"
+    if "vercel" in server:
+        return "vercel"
+    if "fastly" in server:
+        return "fastly"
+    if "akamai" in server or "ghost" in server:
+        return "akamai"
+    if "nginx" in server:
+        return "nginx"
+    via = (_header_get(headers, "via") or "").lower()
+    if "varnish" in via and _header_get(headers, "x-served-by"):
+        return "fastly"
+    return "unknown"
 
 
 def detect_waf_barriers(response: Any, html: str = "") -> list[WafBarrier]:
@@ -240,5 +276,16 @@ def detect_waf_barriers(response: Any, html: str = "") -> list[WafBarrier]:
                     f"http-{status_code}:cloudflare-block",
                     f"Cloudflare returned HTTP {status_code} with an explicit challenge/block page.",
                 )
+
+    # 4. Generic HTTP 401, 402, 403, and 429 access blocks without known WAF markers
+    if status_code in ACCESS_BLOCK_STATUS_CODES and not barriers:
+        provider = _infer_block_provider(headers)
+        slug, reason = _ACCESS_BLOCK_LABELS[status_code]
+        _add(
+            provider,
+            "status_code",
+            f"http-{status_code}:{slug}",
+            f"Target returned HTTP {status_code} ({reason}) without recognized WAF challenge headers.",
+        )
 
     return barriers
