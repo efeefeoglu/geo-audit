@@ -430,6 +430,8 @@ def analyze_content_structure(
         if main_content_word_count > 0
         else 0.0
     )
+    iframe_count = snapshot.iframe_count
+    primary_iframe_count = snapshot.primary_iframe_count
 
     findings: list[ContentStructureFinding] = []
     if not has_primary_landmark:
@@ -614,6 +616,25 @@ def analyze_content_structure(
                 ),
             )
         )
+    if iframe_count > 0 and main_content_word_count < cfg.iframe_sparse_primary_word_threshold:
+        if main_content_word_count == 0:
+            iframe_message = (
+                f"Found {iframe_count} visible <iframe> element(s) with no readable primary text; "
+                "content embedded in iframes may be invisible to AI crawlers."
+            )
+        else:
+            iframe_message = (
+                f"Found {iframe_count} visible <iframe> element(s) alongside sparse primary text "
+                f"({main_content_word_count} words); primary content trapped inside iframes "
+                "may be missed by AI crawlers."
+            )
+        findings.append(
+            ContentStructureFinding(
+                code="iframe_content_trap",
+                severity="warning",
+                message=iframe_message,
+            )
+        )
     if data_nosnippet_word_count > 0:
         excluded_pct = round(data_nosnippet_word_ratio * 100)
         if data_nosnippet_word_ratio >= cfg.data_nosnippet_error_ratio:
@@ -733,4 +754,6 @@ def analyze_content_structure(
         data_nosnippet_count=data_nosnippet_count,
         data_nosnippet_word_count=data_nosnippet_word_count,
         data_nosnippet_word_ratio=data_nosnippet_word_ratio,
+        iframe_count=iframe_count,
+        primary_iframe_count=primary_iframe_count,
     )

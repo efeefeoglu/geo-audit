@@ -42,7 +42,7 @@ from .discovery import (
     has_vary_accept as _has_vary_accept,
     parse_sitemap_xml,
 )
-from .dom_snapshot import DOMSnapshot, WORD_RE, build_dom_snapshot
+from .dom_snapshot import DOMSnapshot, HEADING_TAGS, LANDMARK_TAGS, WORD_RE, build_dom_snapshot
 from .metadata_extractor import (
     ENTITY_LINK_FIELDS,
     ENTITY_REQUIRED_PROPERTIES,
@@ -54,6 +54,7 @@ from .models import (
     AITxtReport,
     AgentRule,
     AuditResponse,
+    ContentStructureFinding,
     ContentStructureReport,
     CrawlAccessReport,
     CrawlerProbeResult,
@@ -128,6 +129,21 @@ ALLOWED_LLMS_MEDIA_TYPES = frozenset(
 MARKDOWN_MEDIA_TYPES = frozenset({"text/markdown", "text/x-markdown"})
 HTML_MEDIA_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 JSON_MEDIA_TYPES = frozenset({"application/json", "application/ld+json", "application/odrl+json"})
+TEXTUAL_APPLICATION_MEDIA_TYPES = frozenset(
+    {
+        "application/xhtml+xml",
+        "application/json",
+        "application/ld+json",
+        "application/odrl+json",
+        "application/xml",
+        "application/javascript",
+        "application/x-javascript",
+        "application/ecmascript",
+        "application/yaml",
+        "application/x-yaml",
+        "application/octet-stream",
+    }
+)
 ALLOWED_TDM_POLICY_MEDIA_TYPES = frozenset(
     {
         "application/json",
@@ -167,10 +183,33 @@ def _body_word_count(html: str) -> int:
     return build_dom_snapshot(html).total_word_count
 
 
+def _is_binary_media_type(media_type: str | None) -> bool:
+    if not media_type:
+        return False
+    if media_type.startswith("text/"):
+        return False
+    if media_type in TEXTUAL_APPLICATION_MEDIA_TYPES:
+        return False
+    if media_type.endswith("+json") or media_type.endswith("+xml"):
+        return False
+    return True
+
+
+def _is_html_response(media_type: str | None, body_text: str) -> bool:
+    if media_type in HTML_MEDIA_TYPES:
+        return True
+    if media_type is None or media_type == "text/plain":
+        return _looks_like_html(body_text)
+    return False
+
+
 def _decode_response_text(response: httpx.Response) -> tuple[str, int, bool]:
     raw_content = response.content
     byte_length = len(raw_content)
     truncated = byte_length > settings.max_response_bytes
+    media_type = _normalize_media_type(_get_header(getattr(response, "headers", None), "content-type"))
+    if _is_binary_media_type(media_type):
+        return "", byte_length, truncated
     content = raw_content[: settings.max_response_bytes]
     return content.decode(response.encoding or "utf-8", errors="replace"), byte_length, truncated
 
@@ -1419,6 +1458,110 @@ def extract_schema(html: str, rendered_html: str | None = None, base_url: str = 
     return schema_report
 
 
+_SERIALIZE_DOM_WITH_SHADOW_JS = """() => {
+  const rootEl = document.documentElement;
+  if (!rootEl) {
+    return null;
+  }
+
+  const escapeAttr = (value) =>
+    String(value)
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+
+  const escapeText = (value) =>
+    String(value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+
+  const formatStartTag = (el) => {
+    const tag = el.tagName.toLowerCase();
+    let attrs = "";
+    for (const attr of Array.from(el.attributes || [])) {
+      attrs += ` ${attr.name}="${escapeAttr(attr.value)}"`;
+    }
+    return `<${tag}${attrs}>`;
+  };
+
+  const doctypePrefix = () => {
+    const dt = document.doctype;
+    if (!dt) return "";
+    return `<!DOCTYPE ${dt.name}>\\n`;
+  };
+
+  const collectOpenShadowRoots = (root, out) => {
+    if (!root) return;
+    if (root.nodeType === 1 && root.shadowRoot && root.shadowRoot.mode === "open") {
+      out.push(root.shadowRoot);
+      collectOpenShadowRoots(root.shadowRoot, out);
+    }
+    const elements = typeof root.querySelectorAll === "function" ? root.querySelectorAll("*") : [];
+    for (const el of elements) {
+      if (el.shadowRoot && el.shadowRoot.mode === "open") {
+        out.push(el.shadowRoot);
+        collectOpenShadowRoots(el.shadowRoot, out);
+      }
+    }
+  };
+
+  if (typeof rootEl.getHTML === "function") {
+    const shadowRoots = [];
+    collectOpenShadowRoots(rootEl, shadowRoots);
+    const inner = rootEl.getHTML({ serializableShadowRoots: true, shadowRoots });
+    return `${doctypePrefix()}${formatStartTag(rootEl)}${inner}</html>`;
+  }
+
+  const VOID_TAGS = new Set([
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+  ]);
+  const RAW_TEXT_TAGS = new Set(["script", "style"]);
+
+  const serializeNode = (node) => {
+    if (!node) return "";
+    if (node.nodeType === 3) {
+      return escapeText(node.nodeValue || "");
+    }
+    if (node.nodeType === 8) {
+      return `<!--${node.nodeValue || ""}-->`;
+    }
+    if (node.nodeType !== 1) {
+      return "";
+    }
+    const tag = node.tagName.toLowerCase();
+    const startTag = formatStartTag(node);
+    if (VOID_TAGS.has(tag)) {
+      return startTag;
+    }
+    let inner = "";
+    if (node.shadowRoot && node.shadowRoot.mode === "open") {
+      let shadowInner = "";
+      for (const child of Array.from(node.shadowRoot.childNodes || [])) {
+        shadowInner += serializeNode(child);
+      }
+      inner += `<template shadowrootmode="open">${shadowInner}</template>`;
+    }
+    if (RAW_TEXT_TAGS.has(tag)) {
+      inner += node.textContent || "";
+    } else if (tag === "template" && node.content) {
+      for (const child of Array.from(node.content.childNodes || [])) {
+        inner += serializeNode(child);
+      }
+    } else {
+      for (const child of Array.from(node.childNodes || [])) {
+        inner += serializeNode(child);
+      }
+    }
+    return `${startTag}${inner}</${tag}>`;
+  };
+
+  return `${doctypePrefix()}${serializeNode(rootEl)}`;
+}"""
+
+
 async def render_html(url: str) -> str:
     try:
         async with async_playwright() as playwright:
@@ -1426,6 +1569,9 @@ async def render_html(url: str) -> str:
             try:
                 page = await browser.new_page()
                 await page.goto(url, wait_until="networkidle", timeout=settings.browser_timeout_ms)
+                serialized = await page.evaluate(_SERIALIZE_DOM_WITH_SHADOW_JS)
+                if isinstance(serialized, str) and serialized.strip():
+                    return serialized
                 return await page.content()
             finally:
                 await browser.close()
@@ -2257,11 +2403,15 @@ async def _fetch_with_redirect_control(
         break
 
     final_status_code = int(getattr(response, "status_code", 200))
+    media_type = _normalize_media_type(_get_header(getattr(response, "headers", None), "content-type"))
+    is_html = _is_html_response(media_type, raw_html)
     waf_detected = bool(waf_barriers)
     crawl_access = CrawlAccessReport(
         initial_url=url,
         final_url=final_url,
         final_status_code=final_status_code,
+        content_type=media_type,
+        is_html=is_html,
         redirect_count=len(redirect_hops),
         redirect_hops=redirect_hops,
         redirect_loop=redirect_loop,
@@ -2480,6 +2630,9 @@ async def run_audit(
         waf_barriers = list(crawl_access.waf_barriers)
         final_url = crawl_access.final_url
         root = _site_root(final_url)
+        media_type = crawl_access.content_type
+        is_html = crawl_access.is_html
+        html_for_parsing = raw_html if is_html else ""
 
         async def _robots_and_discovery() -> tuple[RobotsReport, DiscoveryReport, str | None]:
             robots_kwargs: dict[str, object] = {}
@@ -2492,7 +2645,7 @@ async def run_audit(
                     client,
                     final_url,
                     raw_response.headers,
-                    raw_html,
+                    html_for_parsing,
                     **robots_kwargs,
                 )
             else:
@@ -2500,7 +2653,7 @@ async def run_audit(
                     client,
                     final_url,
                     raw_response.headers,
-                    raw_html,
+                    html_for_parsing,
                     **robots_kwargs,
                 )
                 robots_text = None
@@ -2508,13 +2661,174 @@ async def run_audit(
                 client,
                 root,
                 final_url,
-                raw_html,
+                html_for_parsing,
                 robots_report.sitemaps,
                 response_headers=raw_response.headers,
                 depth=depth,
                 deadline=deep_deadline,
             )
             return robots_report, discovery_report, robots_text
+
+        if not is_html:
+            media_label = media_type or "unknown"
+            non_html_structure_msg = (
+                f"Target URL returned non-HTML Content-Type '{media_label}'; "
+                "HTML content structure analysis was skipped."
+            )
+            content_structure = ContentStructureReport(
+                landmarks={tag: 0 for tag in LANDMARK_TAGS},
+                has_primary_landmark=False,
+                heading_counts={tag: 0 for tag in HEADING_TAGS},
+                h1_count=0,
+                skipped_heading_levels=[],
+                heading_hierarchy_valid=False,
+                list_count=0,
+                data_table_count=0,
+                faq_count=0,
+                total_word_count=0,
+                main_content_word_count=0,
+                content_density=0.0,
+                passed=False,
+                issues=[non_html_structure_msg],
+                chunkability_score=0,
+                score_breakdown={},
+                findings=[
+                    ContentStructureFinding(
+                        code="non_html_content_type",
+                        severity="warning",
+                        message=non_html_structure_msg,
+                    )
+                ],
+            )
+            javascript = JavaScriptReport(
+                raw_word_count=0,
+                rendered_word_count=None,
+                raw_to_rendered_ratio=None,
+                js_reliant=None,
+                rendering_available=False,
+                error=(
+                    f"Target URL returned non-HTML Content-Type '{media_label}'; "
+                    "browser rendering and JavaScript checks were skipped."
+                ),
+            )
+            schema_report = SchemaReport(
+                script_count=0,
+                types=[],
+                key_entities={entity: False for entity in KEY_ENTITIES},
+                invalid_script_count=0,
+                passed=False,
+                issues=[
+                    f"Target URL returned non-HTML Content-Type '{media_label}'; "
+                    "schema extraction was skipped."
+                ],
+            )
+            provenance_report = ProvenanceReport(
+                passed=False,
+                issues=[
+                    f"Target URL returned non-HTML Content-Type '{media_label}'; "
+                    "HTML provenance extraction was skipped."
+                ],
+            )
+            markdown_delivery = MarkdownDeliveryReport(
+                probed_url=final_url,
+                status_code=crawl_access.final_status_code,
+                content_type=media_type,
+                serves_markdown=media_type in MARKDOWN_MEDIA_TYPES,
+                passed=False,
+                issues=[
+                    f"Target URL returned non-HTML Content-Type '{media_label}'; "
+                    "Markdown parity checks were skipped."
+                ],
+            )
+
+            robots_discovery_task = _robots_and_discovery()
+            llms_tasks = [check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt")]
+            tdmrep_task = fetch_tdmrep_file(client, root, final_url)
+            ai_txt_task = fetch_ai_txt_file(client, root, final_url)
+            crawler_probes_task = _run_crawler_probes(
+                client,
+                url,
+                crawl_access,
+                baseline_body_bytes,
+                deadline=probe_deadline,
+            )
+            (
+                (robots, discovery, robots_text),
+                llms_txt,
+                llms_full_txt,
+                tdmrep_file,
+                ai_txt_file,
+                (crawler_probes, probe_parity_passed),
+            ) = await asyncio.gather(
+                robots_discovery_task,
+                *llms_tasks,
+                tdmrep_task,
+                ai_txt_task,
+                crawler_probes_task,
+            )
+
+            crawl_access = crawl_access.model_copy(
+                update={
+                    "crawler_probes": crawler_probes,
+                    "probe_parity_passed": probe_parity_passed,
+                    "passed": crawl_access.passed and probe_parity_passed,
+                }
+            )
+            if check_robots is _DEFAULT_CHECK_ROBOTS and crawler_probes:
+                robots = _apply_crawler_probes_to_robots(robots, crawler_probes)
+
+            ai_policy = build_ai_policy_report(
+                final_url=final_url,
+                response_headers=raw_response.headers,
+                html="",
+                robots_text=robots_text,
+                robots_report=robots,
+                tdmrep_file=tdmrep_file,
+                ai_txt_file=ai_txt_file,
+            )
+
+            if include_deep_verification:
+                remaining_budget = max(0.1, settings.request_timeout_seconds - (time.monotonic() - audit_start))
+                declared_policy_urls: list[str] = []
+                if ai_policy.tdm_policy_url:
+                    declared_policy_urls.append(ai_policy.tdm_policy_url)
+                for sig in ai_policy.tdm_signals:
+                    if sig.policy_url and sig.policy_url not in declared_policy_urls:
+                        declared_policy_urls.append(sig.policy_url)
+                policy_verifications = await verify_tdm_policy_urls(
+                    client,
+                    declared_policy_urls,
+                    timeout=remaining_budget,
+                )
+                ai_policy_issues = list(ai_policy.issues)
+                for pv in policy_verifications:
+                    if not pv.passed:
+                        detail = pv.error or "; ".join(pv.issues) or "verification failed"
+                        ai_policy_issues.append(f"TDM-Policy URL '{pv.url}' failed verification: {detail}")
+                ai_policy = ai_policy.model_copy(
+                    update={
+                        "policy_verifications": policy_verifications,
+                        "deep_verification_performed": True,
+                        "issues": ai_policy_issues,
+                        "passed": ai_policy.passed and all(pv.passed for pv in policy_verifications),
+                    }
+                )
+
+            llms_files = [llms_txt, llms_full_txt]
+            return AuditResponse(
+                requested_url=url,
+                final_url=final_url,
+                robots=robots,
+                crawl_access=crawl_access,
+                llms=LLMsReport(passed=_evaluate_llms_report_passed(llms_files), files=llms_files),
+                javascript=javascript,
+                schema=schema_report,
+                content_structure=content_structure,
+                provenance=provenance_report,
+                discovery=discovery,
+                ai_policy=ai_policy,
+                markdown_delivery=markdown_delivery,
+            )
 
         async def _javascript_with_snapshot() -> tuple[JavaScriptReport, str | None, DOMSnapshot | None]:
             if check_javascript is _DEFAULT_CHECK_JAVASCRIPT:

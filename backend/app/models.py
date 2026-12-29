@@ -90,6 +90,8 @@ class CrawlAccessReport(BaseModel):
     initial_url: str
     final_url: str
     final_status_code: int
+    content_type: str | None = None
+    is_html: bool = True
     redirect_count: int = 0
     redirect_hops: list[RedirectHop] = Field(default_factory=list)
     redirect_loop: bool = False
@@ -309,6 +311,8 @@ class ContentStructureReport(BaseModel):
     data_nosnippet_count: int = 0
     data_nosnippet_word_count: int = 0
     data_nosnippet_word_ratio: float = 0.0
+    iframe_count: int = 0
+    primary_iframe_count: int = 0
 
 
 class HreflangLink(BaseModel):
