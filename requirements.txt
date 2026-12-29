@@ -8,3 +8,4 @@ protego==0.7.0
 pydantic-settings==2.10.1
 extruct==0.18.0
 tiktoken==0.14.0
+mcp==1.30.0
