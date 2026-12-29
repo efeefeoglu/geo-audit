@@ -1,17 +1,12 @@
-import asyncio
-import hashlib
 import hmac
-import json
-import os
 import re
-from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import httpx
 from mcp.server.fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from .auditor import run_audit
 from .config import settings
 
 
@@ -24,45 +19,16 @@ def hostname(domain: str) -> str:
     return name
 
 
-def local_report(key: str, data: str | None) -> str | None:
-    directory = Path(settings.report_dir)
-    path = directory / (hashlib.sha256(key.encode()).hexdigest() + ".json")
-    if data is None:
-        try:
-            return path.read_text(encoding="utf8")
-        except FileNotFoundError:
-            return None
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=directory, mode="w", encoding="utf8", delete=False) as temp:
-        temp.write(data)
-    os.replace(temp.name, path)
-    return None
-
-
-async def report_store(domain: str, data: str | None = None) -> str | None:
-    key = "geo:report:" + hostname(domain)
-    url, token = settings.redis_rest_url, settings.redis_rest_token
-    if not (url or token or os.getenv("VERCEL")):
-        return await asyncio.to_thread(local_report, key, data)
-    if not url.startswith("https://") or not token:
-        raise RuntimeError("Configure Redis REST storage")
-    command = ["GET", key] if data is None else ["SET", key, data]
-    async with httpx.AsyncClient(timeout=5) as client:
-        response = await client.post(url, headers={"Authorization": f"Bearer {token}"}, json=command)
-        response.raise_for_status()
-        return response.json()["result"]
-
-
 async def get_report(domain: str) -> dict[str, object]:
-    """Read the latest saved Geo Audit report for an exact hostname, e.g. example.com."""
+    """Run a fresh Geo Audit on the HTTPS root of a domain such as example.com."""
     name = hostname(domain)
     try:
-        data = await report_store(name)
-    except (OSError, RuntimeError, httpx.HTTPError, ValueError, KeyError):
-        raise RuntimeError("Report storage unavailable") from None
-    if data is None:
-        raise ValueError("No saved report for this domain")
-    return json.loads(data)
+        report = await run_audit(f"https://{name}/")
+    except httpx.TimeoutException:
+        raise RuntimeError("Audit timed out") from None
+    except (httpx.HTTPError, RuntimeError, ValueError):
+        raise RuntimeError("Unable to audit this domain") from None
+    return report.model_dump(mode="json", by_alias=True)
 
 
 class ReportEndpoint:

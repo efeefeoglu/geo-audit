@@ -28,12 +28,8 @@ docker build -t geo-audit-api .
 docker run --rm -p 8000:8000 geo-audit-api
 ```
 
-## Saved reports over MCP
+## On-demand audits over MCP
 
-Set `GEO_AUDIT_MCP_API_KEY` to a long random secret on the server. Leave it unset to disable saving and MCP access. Keep the key out of frontend code.
+Set `GEO_AUDIT_MCP_API_KEY` to a long random secret on the server. Leave it unset to disable MCP access. Keep the key out of frontend code.
 
-On Vercel, set `GEO_AUDIT_REDIS_REST_URL` and `GEO_AUDIT_REDIS_REST_TOKEN` to an Upstash Redis HTTPS REST endpoint and write-capable token. Redeploy after setting these variables. Locally, omitting both uses `.geo-reports/` under the working directory (override with `GEO_AUDIT_REPORT_DIR`). Keep this directory private and outside the web root.
-
-Connect a Streamable HTTP client to `/api/mcp` with `Authorization: Bearer <key>`. Call `get_report` with `{"domain":"example.com"}`. The MCP result contains the full audit JSON in `structuredContent`. Missing or invalid names return tool errors without starting a crawl.
-
-Each successful public `/api/audit` request can replace the saved report for the requested hostname, including requests for different paths or audit depths. Subdomains are separate. Reports persist until replaced or deleted. Anyone with the key can retrieve any saved report, including URLs and query strings. Storage failures are logged and leave the interactive audit available.
+Connect a Streamable HTTP client to `/api/mcp` with `Authorization: Bearer <key>`. Call `get_report` with `{"domain":"example.com"}`. Every call runs a new standard audit of `https://example.com/` and returns the full audit JSON in `structuredContent`. Allow time for the audit to complete. No report storage is required.

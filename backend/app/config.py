@@ -3,9 +3,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     mcp_api_key: str = ""
-    redis_rest_url: str = ""
-    redis_rest_token: str = ""
-    report_dir: str = ".geo-reports"
     request_timeout_seconds: float = 15.0
     browser_timeout_ms: int = 20_000
     max_response_bytes: int = 2_000_000
