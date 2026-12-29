@@ -3706,6 +3706,77 @@ def test_run_audit_leaves_parity_fields_unset_when_playwright_unavailable(monkey
     assert report.javascript.findings == []
 
 
+def test_run_audit_propagates_http_link_headers_end_to_end(monkeypatch):
+    raw_html = """
+    <html lang="en">
+      <head>
+        <title>Header Driven Page</title>
+        <meta property="og:url" content="https://example.com/wrong-og" />
+        <meta name="author" content="Grace Hopper" />
+        <meta property="article:published_time" content="2025-06-01" />
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "Article",
+            "headline": "Header Driven Page",
+            "author": {"@type": "Person", "name": "Grace Hopper"},
+            "datePublished": "2025-06-01"
+          }
+        </script>
+      </head>
+      <body><main><h1>Header Driven Page</h1><p>Content served with RFC 8288 Link headers.</p></main></body>
+    </html>
+    """
+    page_headers = httpx.Headers(
+        [
+            ("Content-Type", "text/html"),
+            ("Link", '</guide>; rel="canonical"'),
+            ("Link", '</guide.md>; rel="alternate"; type="text/markdown"; title="Markdown Guide"'),
+            ("Link", '</rss.xml>; rel="alternate"; type="application/rss+xml"; title="Site RSS"'),
+            ("Link", '<https://creativecommons.org/licenses/by/4.0/>; rel="license"'),
+        ]
+    )
+
+    async def allow_all(url: str) -> None:
+        return None
+
+    async def fail_render(url: str) -> str:
+        raise PlaywrightError("Browser binary missing")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://example.com/guide":
+            return httpx.Response(200, text=raw_html, headers=page_headers)
+        if url == "https://example.com/rss.xml":
+            return httpx.Response(
+                200,
+                text='<rss version="2.0"><channel><title>Site RSS</title><item><title>Item</title></item></channel></rss>',
+                headers={"Content-Type": "application/rss+xml"},
+            )
+        return httpx.Response(404, text="Not Found")
+
+    original_async_client = httpx.AsyncClient
+
+    def mock_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_all)
+    monkeypatch.setattr(auditor, "render_html", fail_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", mock_async_client)
+
+    report = asyncio.run(run_audit("https://example.com/guide"))
+
+    assert report.provenance.canonical_url == "https://example.com/guide"
+    assert report.provenance.canonical_status == "match"
+    assert report.provenance.license_urls == ["https://creativecommons.org/licenses/by/4.0/"]
+    assert any("og:url" in issue and "https://example.com/guide" in issue for issue in report.schema_org.issues)
+    assert [f.url for f in report.discovery.feeds] == ["https://example.com/rss.xml"]
+    assert [m.url for m in report.discovery.markdown_alternates] == ["https://example.com/guide.md"]
+    assert [m.url for m in report.markdown_delivery.alternate_links] == ["https://example.com/guide.md"]
+
+
+
 
 
 

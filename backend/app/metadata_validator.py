@@ -64,6 +64,15 @@ ENTITY_REQUIRED_PROPERTIES: dict[str, tuple[str, ...]] = {
 
 ENTITY_LINK_FIELDS = ("@id", "sameAs", "publisher", "author")
 
+_SITE_LEVEL_URL_EXEMPT_TYPES = frozenset(
+    {
+        "WebSite",
+        "Organization",
+        "Person",
+        "BreadcrumbList",
+    }
+)
+
 _MAIN_ENTITY_FIELDS = frozenset({"mainEntity", "mainEntityOfPage"})
 _TITLE_NORM_RE = re.compile(r"[^\w\s]")
 _SLASH_DATE_RE = re.compile(r"^(\d{4})/(\d{1,2})/(\d{1,2})$")
@@ -160,6 +169,8 @@ class ExtractedMetadata:
     structured_modified_date: str | None = None
     structured_same_as: list[str] = field(default_factory=list)
     structured_entity_ids: list[str] = field(default_factory=list)
+    structured_license_urls: list[str] = field(default_factory=list)
+    structured_acquire_license_urls: list[str] = field(default_factory=list)
     meta_authors: list[str] = field(default_factory=list)
     meta_publishers: list[str] = field(default_factory=list)
     meta_published_date: str | None = None
@@ -1039,6 +1050,24 @@ def _extract_party_names_from_node(value: object) -> Iterable[str]:
             yield from _extract_party_names_from_node(item)
 
 
+def _collect_schema_urls(value: object, target: list[str], *, base_url: str) -> None:
+    if isinstance(value, str):
+        normalized = normalize_http_url(value, base_url=base_url)
+        if normalized:
+            append_unique(target, normalized)
+    elif isinstance(value, dict):
+        for field_name in ("url", "@id"):
+            raw = value.get(field_name)
+            if isinstance(raw, str):
+                normalized = normalize_http_url(raw, base_url=base_url)
+                if normalized:
+                    append_unique(target, normalized)
+                    break
+    elif isinstance(value, list):
+        for item in value:
+            _collect_schema_urls(item, target, base_url=base_url)
+
+
 def _extract_structured_provenance(
     entities: Iterable[NormalizedEntity],
     *,
@@ -1050,6 +1079,8 @@ def _extract_structured_provenance(
     same_as: list[str],
     entity_ids: list[str],
     dates: dict[str, str | None],
+    license_urls: list[str] | None = None,
+    acquire_license_urls: list[str] | None = None,
 ) -> None:
     for entity in entities:
         node = entity.node
@@ -1107,6 +1138,12 @@ def _extract_structured_provenance(
                 normalized = normalize_http_url(cand)
                 if normalized:
                     append_unique(same_as, normalized)
+
+        if license_urls is not None and "license" in node:
+            _collect_schema_urls(node["license"], license_urls, base_url=base_url)
+
+        if acquire_license_urls is not None and "acquireLicensePage" in node:
+            _collect_schema_urls(node["acquireLicensePage"], acquire_license_urls, base_url=base_url)
 
 
 def _normalize_title_text(text: str) -> str:
@@ -1396,21 +1433,25 @@ def validate_metadata_graph(
         primary_label = primary_types[0] if primary_types else "entity"
         fmt_label = "JSON-LD" if primary_entity.source_format == "json-ld" else primary_entity.source_format
 
-        entity_url = _extract_primary_entity_url(
-            primary_node,
-            graph.id_index,
-            base_url=base_url,
+        is_site_level_entity = bool(primary_types) and any(
+            entity_type in _SITE_LEVEL_URL_EXEMPT_TYPES for entity_type in primary_types
         )
-        if entity_url:
-            norm_entity_url = normalize_url_for_comparison(entity_url)
-            if canonical_url and norm_entity_url != normalize_url_for_comparison(canonical_url):
-                issues.append(
-                    f"Primary {fmt_label} {primary_label} URL ({entity_url}) conflicts with canonical URL ({canonical_url})."
-                )
-            if og_url and norm_entity_url != normalize_url_for_comparison(og_url):
-                issues.append(
-                    f"Primary {fmt_label} {primary_label} URL ({entity_url}) conflicts with og:url ({og_url})."
-                )
+        if not is_site_level_entity:
+            entity_url = _extract_primary_entity_url(
+                primary_node,
+                graph.id_index,
+                base_url=base_url,
+            )
+            if entity_url:
+                norm_entity_url = normalize_url_for_comparison(entity_url)
+                if canonical_url and norm_entity_url != normalize_url_for_comparison(canonical_url):
+                    issues.append(
+                        f"Primary {fmt_label} {primary_label} URL ({entity_url}) conflicts with canonical URL ({canonical_url})."
+                    )
+                if og_url and norm_entity_url != normalize_url_for_comparison(og_url):
+                    issues.append(
+                        f"Primary {fmt_label} {primary_label} URL ({entity_url}) conflicts with og:url ({og_url})."
+                    )
 
         entity_headline = _extract_primary_entity_headline(primary_node)
         if entity_headline:
@@ -1479,6 +1520,8 @@ def validate_metadata_graph(
     structured_publishers: list[str] = []
     structured_same_as: list[str] = []
     structured_entity_ids: list[str] = []
+    structured_license_urls: list[str] = []
+    structured_acquire_license_urls: list[str] = []
     structured_dates: dict[str, str | None] = {"published": None, "modified": None}
 
     _extract_structured_provenance(
@@ -1491,6 +1534,8 @@ def validate_metadata_graph(
         same_as=structured_same_as,
         entity_ids=structured_entity_ids,
         dates=structured_dates,
+        license_urls=structured_license_urls,
+        acquire_license_urls=structured_acquire_license_urls,
     )
 
     meta_authors: list[str] = []
@@ -1550,6 +1595,8 @@ def validate_metadata_graph(
         structured_modified_date=structured_dates["modified"],
         structured_same_as=structured_same_as,
         structured_entity_ids=structured_entity_ids,
+        structured_license_urls=structured_license_urls,
+        structured_acquire_license_urls=structured_acquire_license_urls,
         meta_authors=meta_authors,
         meta_publishers=meta_publishers,
         meta_published_date=meta_published_date,

@@ -589,3 +589,142 @@ def test_single_beautifulsoup_parse_per_page(monkeypatch):
     assert prov_only.passed is True
     assert prov_only.authors == ["Dr. Sam"]
     assert prov_only.published_date == "2025-05-01"
+
+
+def test_site_level_jsonld_entities_exempt_from_subpage_url_conflicts():
+    subpage_html = """
+    <html lang="en">
+      <head>
+        <title>Deep Dive Blog Post</title>
+        <link rel="canonical" href="https://example.com/blog/deep-dive" />
+        <meta property="og:url" content="https://example.com/blog/deep-dive" />
+        <meta property="og:title" content="Deep Dive Blog Post" />
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@graph": [
+              {
+                "@type": "WebSite",
+                "name": "Example Site",
+                "url": "https://example.com/"
+              },
+              {
+                "@type": "Organization",
+                "name": "Example Corp",
+                "url": "https://example.com/"
+              },
+              {
+                "@type": "Person",
+                "name": "Jane Doe",
+                "url": "https://example.com/authors/jane"
+              },
+              {
+                "@type": "BreadcrumbList",
+                "url": "https://example.com/blog",
+                "itemListElement": [
+                  {"@type": "ListItem", "position": 1, "name": "Blog", "item": "https://example.com/blog"}
+                ]
+              },
+              {
+                "@type": "Article",
+                "headline": "Deep Dive Blog Post",
+                "url": "https://example.com/blog/deep-dive",
+                "author": {"@type": "Person", "name": "Jane Doe"},
+                "datePublished": "2025-06-01"
+              }
+            ]
+          }
+        </script>
+      </head>
+    </html>
+    """
+    clean = extract_page_metadata(subpage_html, base_url="https://example.com/blog/deep-dive")
+    assert clean.schema_report.passed is True
+    assert not any("conflicts with" in issue for issue in clean.schema_report.issues)
+
+    # A conflicting Article or Product URL on the same subpage MUST still emit a conflict
+    conflicting_article_html = subpage_html.replace(
+        '"url": "https://example.com/blog/deep-dive"',
+        '"url": "https://example.com/blog/different-post"',
+    )
+    bad_article = extract_page_metadata(
+        conflicting_article_html,
+        base_url="https://example.com/blog/deep-dive",
+    )
+    assert any(
+        "Primary JSON-LD Article URL" in issue and "conflicts with canonical URL" in issue
+        for issue in bad_article.schema_report.issues
+    )
+    assert any(
+        "Primary JSON-LD Article URL" in issue and "conflicts with og:url" in issue
+        for issue in bad_article.schema_report.issues
+    )
+
+    conflicting_product_html = """
+    <html lang="en">
+      <head>
+        <title>Widget Pro</title>
+        <link rel="canonical" href="https://example.com/products/widget-pro" />
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "Product",
+            "name": "Widget Pro",
+            "url": "https://example.com/products/old-widget",
+            "offers": {"@type": "Offer", "price": "19.99", "priceCurrency": "USD"}
+          }
+        </script>
+      </head>
+    </html>
+    """
+    bad_product = extract_page_metadata(
+        conflicting_product_html,
+        base_url="https://example.com/products/widget-pro",
+    )
+    assert any(
+        "Primary JSON-LD Product URL" in issue and "conflicts with canonical URL" in issue
+        for issue in bad_product.schema_report.issues
+    )
+
+
+def test_extract_page_metadata_http_link_canonical_and_duplicate_conflict():
+    # Header-only canonical used for og:url conflict detection
+    html_no_canonical = """
+    <html lang="en">
+      <head>
+        <title>Header Canonical Page</title>
+        <meta property="og:url" content="https://example.com/wrong-og-url" />
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "Article",
+            "headline": "Header Canonical Page",
+            "author": {"@type": "Person", "name": "Ada"},
+            "datePublished": "2025-06-01"
+          }
+        </script>
+      </head>
+    </html>
+    """
+    extracted = extract_page_metadata(
+        html_no_canonical,
+        base_url="https://example.com/header-page",
+        headers={"Link": '</header-page>; rel="canonical"'},
+    )
+    assert any(
+        "og:url" in issue and "https://example.com/header-page" in issue
+        for issue in extracted.schema_report.issues
+    )
+
+    # Duplicate conflicting HTML canonicals emit a conflict issue
+    dup_html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/a" />
+        <link rel="canonical" href="https://example.com/b" />
+      </head>
+    </html>
+    """
+    dup_extracted = extract_page_metadata(dup_html, base_url="https://example.com/a")
+    assert any("conflicting canonical" in issue.lower() for issue in dup_extracted.schema_report.issues)
+

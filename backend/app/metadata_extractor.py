@@ -20,8 +20,10 @@ import logging
 from collections.abc import Mapping
 
 import extruct
+import httpx
 from bs4 import BeautifulSoup
 
+from .http_links import parse_link_headers
 from .metadata_validator import (
     ENTITY_LINK_FIELDS,
     ENTITY_REQUIRED_PROPERTIES,
@@ -38,7 +40,7 @@ from .metadata_validator import (
     normalize_rdfa_items,
     validate_metadata_graph,
 )
-from .provenance import normalize_http_url, rel_tokens
+from .provenance import normalize_http_url, normalize_url_for_comparison, rel_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -141,11 +143,12 @@ def _extract_supplementary_meta_and_scripts(
     soup: BeautifulSoup,
     *,
     base_url: str = "",
+    headers: httpx.Headers | Mapping[str, str] | None = None,
 ) -> dict[str, object]:
     """Lightweight single-pass BeautifulSoup scan for non-extruct meta tags and JSON-LD script stats.
 
     Collects:
-    - ``<title>`` and ``<link rel="canonical">``
+    - ``<title>`` and ``<link rel="canonical">`` (plus HTTP ``Link`` canonicals)
     - Twitter Cards (``twitter:*``)
     - Google Scholar citation tags (``citation_*``)
     - Fallback ``og:*`` / ``article:*`` and ``dc.*`` / ``dcterms.*`` meta tags
@@ -154,7 +157,7 @@ def _extract_supplementary_meta_and_scripts(
       entire page's JSON-LD due to one malformed sibling script)
     """
     html_title: str | None = None
-    canonical_url: str | None = None
+    html_canonicals: list[str] = []
     twitter_cards: dict[str, str] = {}
     twitter_authors: list[str] = []
     twitter_publishers: list[str] = []
@@ -178,9 +181,11 @@ def _extract_supplementary_meta_and_scripts(
             if text:
                 html_title = text
 
-        elif tag_name == "link" and canonical_url is None:
+        elif tag_name == "link":
             if "canonical" in rel_tokens(tag.get("rel")):
-                canonical_url = normalize_http_url(tag.get("href"), base_url=base_url)
+                resolved_canonical = normalize_http_url(tag.get("href"), base_url=base_url)
+                if resolved_canonical:
+                    html_canonicals.append(resolved_canonical)
 
         elif tag_name == "meta":
             raw_prop = tag.get("property")
@@ -259,6 +264,34 @@ def _extract_supplementary_meta_and_scripts(
 
             soup_jsonld_blocks.append(parsed)
 
+    header_canonicals: list[str] = [
+        link.url
+        for link in parse_link_headers(headers, base_url=base_url)
+        if "canonical" in link.rel
+    ]
+
+    distinct_canonicals: list[str] = []
+    seen_canonical_norms: set[str] = set()
+    for candidate in (*html_canonicals, *header_canonicals):
+        norm = normalize_url_for_comparison(candidate)
+        if norm not in seen_canonical_norms:
+            seen_canonical_norms.add(norm)
+            distinct_canonicals.append(candidate)
+
+    canonical_url: str | None = distinct_canonicals[0] if distinct_canonicals else None
+    if len(distinct_canonicals) > 1:
+        html_norms = {normalize_url_for_comparison(u) for u in html_canonicals}
+        header_norms = {normalize_url_for_comparison(u) for u in header_canonicals}
+        if html_norms and header_norms and html_norms != header_norms:
+            script_issues.append(
+                f'Conflicting canonical URLs declared between HTML <link rel="canonical"> '
+                f"({html_canonicals[0]}) and HTTP Link header ({header_canonicals[0]})."
+            )
+        else:
+            script_issues.append(
+                f"Multiple conflicting canonical URLs declared: {', '.join(distinct_canonicals)}."
+            )
+
     return {
         "html_title": html_title,
         "canonical_url": canonical_url,
@@ -282,6 +315,7 @@ def extract_page_metadata(
     html: str,
     *,
     base_url: str = "",
+    headers: httpx.Headers | Mapping[str, str] | None = None,
     rendered_html: str | None = None,
     soup: BeautifulSoup | None = None,
 ) -> ExtractedMetadata:
@@ -290,7 +324,11 @@ def extract_page_metadata(
     parsed_soup = soup if soup is not None else BeautifulSoup(raw_html, "html.parser")
 
     extruct_data = _extract_with_extruct(raw_html, base_url=base_url)
-    meta_scan = _extract_supplementary_meta_and_scripts(parsed_soup, base_url=base_url)
+    meta_scan = _extract_supplementary_meta_and_scripts(
+        parsed_soup,
+        base_url=base_url,
+        headers=headers,
+    )
 
     extruct_jsonld = extruct_data.get("json-ld", [])
     soup_jsonld_blocks: list[object] = meta_scan["soup_jsonld_blocks"]  # type: ignore[assignment]
