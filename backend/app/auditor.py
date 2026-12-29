@@ -2145,20 +2145,42 @@ async def verify_markdown_alternates(
     return list(await asyncio.gather(*(_bounded(link) for link in deduped)))
 
 
+def _compute_delivery_mode(
+    negotiated_passed: bool,
+    alternate_passed: bool,
+) -> Literal["negotiated", "alternate", "both", "none"]:
+    if negotiated_passed and alternate_passed:
+        return "both"
+    if negotiated_passed:
+        return "negotiated"
+    if alternate_passed:
+        return "alternate"
+    return "none"
+
+
 async def check_markdown_delivery(
     client: httpx.AsyncClient,
     final_url: str,
     raw_html: str,
     *,
     response_headers: httpx.Headers | Mapping[str, str] | None = None,
+    html_response_headers: httpx.Headers | Mapping[str, str] | None = None,
     content_structure: ContentStructureReport | None = None,
     html_headings: Sequence[tuple[int, str]] | None = None,
     config: Settings | None = None,
 ) -> MarkdownDeliveryReport:
+    effective_html_headers = (
+        html_response_headers if html_response_headers is not None else response_headers
+    )
+    html_vary_accept: bool | None = (
+        _has_vary_accept(effective_html_headers)
+        if effective_html_headers is not None
+        else None
+    )
     alternate_links = extract_markdown_alternates(
         raw_html,
         final_url,
-        response_headers=response_headers,
+        response_headers=effective_html_headers,
     )
     try:
         await validate_public_url(final_url)
@@ -2181,22 +2203,57 @@ async def check_markdown_delivery(
     except ValueError as exc:
         return MarkdownDeliveryReport(
             probed_url=final_url,
+            html_vary_accept=html_vary_accept,
             alternate_links=alternate_links,
+            delivery_mode="none",
+            negotiated_passed=False,
+            alternate_passed=False,
             passed=False,
             error=str(exc),
         )
     except httpx.HTTPStatusError as exc:
+        status_code = int(exc.response.status_code)
+        if status_code == 406:
+            resp_headers = getattr(exc.response, "headers", None)
+            resp_url = getattr(exc.response, "url", None)
+            return MarkdownDeliveryReport(
+                probed_url=str(resp_url) if resp_url is not None else final_url,
+                status_code=406,
+                content_type=_normalize_media_type(resp_headers.get("content-type")) if resp_headers else None,
+                serves_markdown=False,
+                valid_markdown=False,
+                vary_accept=_has_vary_accept(resp_headers) if resp_headers else False,
+                html_vary_accept=html_vary_accept,
+                alternate_links=alternate_links,
+                delivery_mode="none",
+                negotiated_passed=False,
+                alternate_passed=False,
+                passed=False,
+                issues=[
+                    "Server returned HTTP 406 Not Acceptable for Accept: text/markdown "
+                    "(content negotiation for Markdown is not supported)"
+                ],
+                error=None,
+            )
         return MarkdownDeliveryReport(
             probed_url=final_url,
-            status_code=int(exc.response.status_code),
+            status_code=status_code,
+            html_vary_accept=html_vary_accept,
             alternate_links=alternate_links,
+            delivery_mode="none",
+            negotiated_passed=False,
+            alternate_passed=False,
             passed=False,
-            error=f"HTTP {exc.response.status_code}",
+            error=f"HTTP {status_code}",
         )
     except httpx.HTTPError as exc:
         return MarkdownDeliveryReport(
             probed_url=final_url,
+            html_vary_accept=html_vary_accept,
             alternate_links=alternate_links,
+            delivery_mode="none",
+            negotiated_passed=False,
+            alternate_passed=False,
             passed=False,
             error=str(exc),
         )
@@ -2242,6 +2299,11 @@ async def check_markdown_delivery(
 
         if not vary_accept:
             issues.append("Missing Vary: Accept header on Markdown response")
+        if html_vary_accept is False:
+            issues.append(
+                "Missing Vary: Accept header on baseline HTML response "
+                "(risk of cache poisoning when negotiating Markdown)"
+            )
 
         cs = content_structure
         headings = html_headings
@@ -2268,7 +2330,13 @@ async def check_markdown_delivery(
                     ):
                         issues.append(parity_issue)
 
-    passed = valid_markdown and vary_accept and (parity is None or parity.passed)
+    negotiated_passed = (
+        valid_markdown
+        and vary_accept
+        and (html_vary_accept is not False)
+        and (parity is None or parity.passed)
+    )
+    delivery_mode = _compute_delivery_mode(negotiated_passed, False)
     return MarkdownDeliveryReport(
         probed_url=probed_final_url,
         status_code=status_code,
@@ -2276,12 +2344,16 @@ async def check_markdown_delivery(
         serves_markdown=serves_markdown,
         valid_markdown=valid_markdown,
         vary_accept=vary_accept,
+        html_vary_accept=html_vary_accept,
         markdown_tokens=markdown_tokens,
         byte_length=byte_length,
         truncated=truncated,
         alternate_links=alternate_links,
         parity=parity,
-        passed=passed,
+        delivery_mode=delivery_mode,
+        negotiated_passed=negotiated_passed,
+        alternate_passed=False,
+        passed=negotiated_passed,
         issues=issues,
     )
 
@@ -2879,7 +2951,7 @@ async def run_audit(
             client,
             final_url,
             raw_html,
-            response_headers=raw_response.headers,
+            html_response_headers=raw_response.headers,
             content_structure=content_structure,
             html_headings=raw_snapshot.primary_headings,
         )
@@ -3031,14 +3103,26 @@ async def run_audit(
             md_parity = markdown_delivery.parity
             if md_parity is None:
                 for av in alternate_verifications:
+                    if av.passed and av.parity is not None:
+                        md_parity = av.parity
+                        break
+            if md_parity is None:
+                for av in alternate_verifications:
                     if av.parity is not None:
                         md_parity = av.parity
                         break
+            negotiated_passed = markdown_delivery.negotiated_passed
+            alternate_passed = any(av.passed for av in alternate_verifications)
+            delivery_mode = _compute_delivery_mode(negotiated_passed, alternate_passed)
             markdown_delivery = markdown_delivery.model_copy(
                 update={
                     "parity": md_parity,
                     "alternate_verifications": alternate_verifications,
                     "deep_verification_performed": True,
+                    "delivery_mode": delivery_mode,
+                    "negotiated_passed": negotiated_passed,
+                    "alternate_passed": alternate_passed,
+                    "passed": negotiated_passed or alternate_passed,
                     "issues": md_issues,
                 }
             )

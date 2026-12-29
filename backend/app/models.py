@@ -401,6 +401,7 @@ class MarkdownAlternateLink(BaseModel):
     url: str
     type: str
     title: str | None = None
+    source: Literal["html_link", "http_link_header"] = "html_link"
 
 
 class DiscoveryReport(BaseModel):
@@ -527,6 +528,7 @@ class MarkdownDeliveryReport(BaseModel):
     serves_markdown: bool = False
     valid_markdown: bool = False
     vary_accept: bool = False
+    html_vary_accept: bool | None = None
     markdown_tokens: int | None = None
     byte_length: int | None = None
     truncated: bool = False
@@ -534,6 +536,9 @@ class MarkdownDeliveryReport(BaseModel):
     parity: MarkdownParityReport | None = None
     alternate_verifications: list[MarkdownAlternateVerification] = Field(default_factory=list)
     deep_verification_performed: bool = False
+    delivery_mode: Literal["negotiated", "alternate", "both", "none"] = "none"
+    negotiated_passed: bool = False
+    alternate_passed: bool = False
     passed: bool = False
     issues: list[str] = Field(default_factory=list)
     error: str | None = None

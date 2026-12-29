@@ -2984,6 +2984,7 @@ def test_api_audit_populates_passive_signals_on_robots_and_discovery_without_ext
             "url": "https://example.com/docs/page.md",
             "type": "text/markdown",
             "title": "Markdown",
+            "source": "html_link",
         }
     ]
 
