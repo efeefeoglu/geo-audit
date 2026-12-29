@@ -164,8 +164,9 @@ function renderCard({
 function formatDirectiveLabel(directive) {
   const source = directive.source || "page";
   const name = directive.directive || "restricted";
+  const valueSuffix = directive.value ? `: ${directive.value}` : "";
   const targetSuffix = directive.target ? ` (${directive.target})` : "";
-  return `${source} · ${name}${targetSuffix}`;
+  return `${source} · ${name}${valueSuffix}${targetSuffix}`;
 }
 
 function buildRobotsCard(robots) {

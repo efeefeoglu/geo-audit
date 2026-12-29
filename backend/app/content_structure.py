@@ -423,6 +423,14 @@ def analyze_content_structure(
     blockquote_count = len(snapshot.iter_primary_elements("blockquote"))
     cite_count = len(snapshot.iter_primary_elements("cite"))
 
+    data_nosnippet_count = snapshot.data_nosnippet_element_count
+    data_nosnippet_word_count = snapshot.data_nosnippet_primary_word_count
+    data_nosnippet_word_ratio = (
+        round(data_nosnippet_word_count / main_content_word_count, 3)
+        if main_content_word_count > 0
+        else 0.0
+    )
+
     findings: list[ContentStructureFinding] = []
     if not has_primary_landmark:
         findings.append(
@@ -606,6 +614,32 @@ def analyze_content_structure(
                 ),
             )
         )
+    if data_nosnippet_word_count > 0:
+        excluded_pct = round(data_nosnippet_word_ratio * 100)
+        if data_nosnippet_word_ratio >= cfg.data_nosnippet_error_ratio:
+            findings.append(
+                ContentStructureFinding(
+                    code="data_nosnippet_blocks_primary_content",
+                    severity="error",
+                    message=(
+                        f"data-nosnippet attributes exclude {excluded_pct}% of primary content "
+                        f"({data_nosnippet_word_count} of {main_content_word_count} words across "
+                        f"{data_nosnippet_count} element(s)), blocking AI snippet grounding."
+                    ),
+                )
+            )
+        else:
+            findings.append(
+                ContentStructureFinding(
+                    code="data_nosnippet_hides_primary_content",
+                    severity="warning",
+                    message=(
+                        f"data-nosnippet attributes exclude {excluded_pct}% of primary content "
+                        f"({data_nosnippet_word_count} of {main_content_word_count} words across "
+                        f"{data_nosnippet_count} element(s)) from AI snippets."
+                    ),
+                )
+            )
 
     score_breakdown = {
         "semantic_structure": _score_semantic_structure(
@@ -696,4 +730,7 @@ def analyze_content_structure(
         code_blocks_with_language_count=code_blocks_with_language_count,
         blockquote_count=blockquote_count,
         cite_count=cite_count,
+        data_nosnippet_count=data_nosnippet_count,
+        data_nosnippet_word_count=data_nosnippet_word_count,
+        data_nosnippet_word_ratio=data_nosnippet_word_ratio,
     )

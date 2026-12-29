@@ -5,6 +5,7 @@ import re
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Literal
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -18,6 +19,8 @@ from playwright.async_api import async_playwright
 from .ai_policy import (
     AI_AGENT_CATEGORIES,
     build_ai_policy_report,
+    is_blocking_max_snippet,
+    is_expired_unavailable_after,
     parse_ai_txt,
     parse_content_signals_from_headers,
     parse_content_signals_from_robots,
@@ -105,10 +108,20 @@ CRAWLER_PROBE_USER_AGENTS: dict[str, str] = {
     ),
 }
 _EXTRA_ROBOT_META_NAMES = frozenset({"googlebot", "bingbot", "applebot", "duckduckbot", "slurp", "yandex", "baiduspider"})
-TRACKED_PAGE_DIRECTIVES = frozenset({"noindex", "noai", "noimageai", "nosnippet", "none"})
-BLOCKING_SEARCH_DIRECTIVES = frozenset({"noindex", "noai", "none"})
-BLOCKING_TRAINING_DIRECTIVES = frozenset({"noindex", "noai", "noimageai", "none"})
+_UNPARAMETERIZED_PAGE_DIRECTIVES = frozenset({"noindex", "noai", "noimageai", "nosnippet", "none"})
 _DIRECTIVE_PARAM_PREFIXES = frozenset({"max-snippet", "max-image-preview", "max-video-preview", "unavailable_after"})
+TRACKED_PAGE_DIRECTIVES = _UNPARAMETERIZED_PAGE_DIRECTIVES | _DIRECTIVE_PARAM_PREFIXES
+BLOCKING_SEARCH_DIRECTIVES = frozenset({"noindex", "noai", "nosnippet", "none"})
+BLOCKING_TRAINING_DIRECTIVES = frozenset({"noindex", "noai", "noimageai", "none"})
+_UNAVAILABLE_AFTER_WEEKDAY_RE = re.compile(
+    r"(?:^|[\s:])unavailable_after\s*:\s*"
+    r"(?:mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s*$",
+    re.IGNORECASE,
+)
+_PARAM_DIRECTIVE_START_RE = re.compile(
+    r"^(max-snippet|max-image-preview|max-video-preview|unavailable_after)\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
 ALLOWED_LLMS_MEDIA_TYPES = frozenset(
     {"text/plain", "text/markdown", "text/x-markdown", "application/octet-stream"}
 )
@@ -221,18 +234,37 @@ def _extract_redirect_hops(
     return hops
 
 
+def _split_directive_segments(raw: str) -> list[str]:
+    parts = raw.split(",")
+    segments: list[str] = []
+    idx = 0
+    while idx < len(parts):
+        segment = parts[idx].strip()
+        if segment and idx + 1 < len(parts) and _UNAVAILABLE_AFTER_WEEKDAY_RE.search(segment):
+            next_part = parts[idx + 1].strip()
+            segment = f"{segment}, {next_part}" if next_part else segment
+            idx += 2
+        else:
+            idx += 1
+        if segment:
+            segments.append(segment)
+    return segments
+
+
 def _parse_page_directives(
     response_headers: httpx.Headers | Mapping[str, str] | None = None,
     html: str = "",
     response_history: Iterable[httpx.Response] | None = None,
 ) -> list[PageDirective]:
     directives: list[PageDirective] = []
-    seen: set[tuple[str, str, str | None]] = set()
+    seen: set[tuple[str, str, str | None, str | None]] = set()
 
     def _add(
         source: Literal["x-robots-tag", "meta"],
         directive: str,
         target: str | None,
+        *,
+        value: str | None = None,
         hop_url: str | None = None,
     ) -> None:
         normalized_dir = directive.strip().lower()
@@ -241,7 +273,13 @@ def _parse_page_directives(
         normalized_target = target.strip() if target else None
         if normalized_target and normalized_target.lower() in {"*", "all", "robots"}:
             normalized_target = None
-        key = (source, normalized_dir, normalized_target)
+        normalized_value = value.strip() if isinstance(value, str) and value.strip() else None
+        key = (
+            source,
+            normalized_dir,
+            normalized_target,
+            normalized_value.lower() if normalized_value is not None else None,
+        )
         if key not in seen:
             seen.add(key)
             directives.append(
@@ -249,27 +287,80 @@ def _parse_page_directives(
                     source=source,
                     directive=normalized_dir,
                     target=normalized_target,
+                    value=normalized_value,
                     hop_url=hop_url,
                 )
             )
 
+    def _parse_segment_tokens(
+        source: Literal["x-robots-tag", "meta"],
+        segment: str,
+        target: str | None,
+        hop_url: str | None = None,
+    ) -> None:
+        remaining = segment.strip()
+        while remaining:
+            match = _PARAM_DIRECTIVE_START_RE.match(remaining)
+            if match:
+                param_name = match.group(1).lower()
+                rest = match.group(2).strip()
+                if param_name == "unavailable_after":
+                    _add(source, param_name, target, value=rest or None, hop_url=hop_url)
+                    return
+                if not rest:
+                    _add(source, param_name, target, value=None, hop_url=hop_url)
+                    return
+                parts = rest.split(None, 1)
+                _add(source, param_name, target, value=parts[0], hop_url=hop_url)
+                remaining = parts[1].strip() if len(parts) > 1 else ""
+                continue
+
+            parts = remaining.split(None, 1)
+            token = parts[0]
+            rest = parts[1].strip() if len(parts) > 1 else ""
+            if ":" in token:
+                left, right = token.split(":", 1)
+                left_lower = left.strip().lower()
+                if left_lower in _DIRECTIVE_PARAM_PREFIXES:
+                    if left_lower == "unavailable_after":
+                        combined = (
+                            f"{right.strip()} {rest}".strip()
+                            if right.strip() and rest
+                            else (right.strip() or rest)
+                        )
+                        _add(source, left_lower, target, value=combined or None, hop_url=hop_url)
+                        return
+                    if right.strip():
+                        _add(source, left_lower, target, value=right.strip(), hop_url=hop_url)
+                    elif rest:
+                        rest_parts = rest.split(None, 1)
+                        _add(source, left_lower, target, value=rest_parts[0], hop_url=hop_url)
+                        rest = rest_parts[1].strip() if len(rest_parts) > 1 else ""
+                    else:
+                        _add(source, left_lower, target, value=None, hop_url=hop_url)
+                    remaining = rest
+                    continue
+            if token.strip().lower() in _UNPARAMETERIZED_PAGE_DIRECTIVES:
+                _add(source, token, target, hop_url=hop_url)
+            remaining = rest
+
     def _parse_x_robots_values(header_values: Iterable[str], hop_url: str | None = None) -> None:
         for header_value in header_values:
             current_target: str | None = None
-            for part in header_value.split(","):
-                segment = part.strip()
-                if not segment:
-                    continue
+            for segment in _split_directive_segments(header_value):
                 if ":" in segment:
                     left, right = segment.split(":", 1)
                     candidate = left.strip()
-                    if candidate and " " not in candidate and candidate.lower() not in _DIRECTIVE_PARAM_PREFIXES:
+                    if (
+                        candidate
+                        and " " not in candidate
+                        and candidate.lower() not in _DIRECTIVE_PARAM_PREFIXES
+                        and candidate.lower() not in _UNPARAMETERIZED_PAGE_DIRECTIVES
+                    ):
                         current_target = candidate
                         segment = right.strip()
-                    else:
-                        continue
-                for token in segment.split():
-                    _add("x-robots-tag", token, current_target, hop_url=hop_url)
+                if segment:
+                    _parse_segment_tokens("x-robots-tag", segment, current_target, hop_url=hop_url)
 
     for hop in response_history or ():
         hop_headers = getattr(hop, "headers", None)
@@ -295,9 +386,8 @@ def _parse_page_directives(
             if not is_robot_meta:
                 continue
             target = None if name_lower == "robots" else name_stripped
-            for token in re.split(r"[\s,]+", content):
-                if token:
-                    _add("meta", token, target)
+            for segment in _split_directive_segments(content):
+                _parse_segment_tokens("meta", segment, target)
 
     return directives
 
@@ -305,14 +395,22 @@ def _parse_page_directives(
 def _has_blocking_directive(
     directives: list[PageDirective],
     category: Literal["search", "training"],
+    *,
+    now: datetime | None = None,
 ) -> bool:
     blocking = BLOCKING_SEARCH_DIRECTIVES if category == "search" else BLOCKING_TRAINING_DIRECTIVES
     for item in directives:
-        if item.directive not in blocking:
+        target_matches = (
+            item.target is None
+            or _AI_AGENT_CATEGORY_BY_LOWER.get(item.target.lower()) == category
+        )
+        if not target_matches:
             continue
-        if item.target is None:
+        if item.directive in blocking:
             return True
-        if _AI_AGENT_CATEGORY_BY_LOWER.get(item.target.lower()) == category:
+        if category == "search" and is_blocking_max_snippet(item):
+            return True
+        if is_expired_unavailable_after(item, now=now):
             return True
     return False
 
@@ -352,6 +450,8 @@ def _evaluate_robots_pass(
     directives: list[PageDirective],
     waf_barriers: list[WafBarrier] | None = None,
     crawler_probes: Sequence[CrawlerProbeResult] | None = None,
+    *,
+    now: datetime | None = None,
 ) -> tuple[bool, bool, bool]:
     probes_by_lower = {probe.agent.lower(): probe for probe in (crawler_probes or ())}
 
@@ -369,12 +469,12 @@ def _evaluate_robots_pass(
     training_allowed = all(agent.status == "allowed" for agent in agents if agent.category == "training")
     search_passed = (
         search_allowed
-        and not _has_blocking_directive(directives, "search")
+        and not _has_blocking_directive(directives, "search", now=now)
         and _category_live_allowed("search")
     )
     training_passed = (
         training_allowed
-        and not _has_blocking_directive(directives, "training")
+        and not _has_blocking_directive(directives, "training", now=now)
         and _category_live_allowed("training")
     )
     return search_passed, search_passed, training_passed

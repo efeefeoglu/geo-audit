@@ -1306,4 +1306,112 @@ def test_404_robots_without_usage_policy_marks_dimensions_unknown():
         assert policy.ai_input == "unknown"
 
 
+def test_max_snippet_zero_blocks_ai_input_and_conflicts_with_permissive_signals():
+    robots = _make_robots_report(found=True, search_passed=False, training_passed=True).model_copy(
+        update={
+            "page_directives": [
+                PageDirective(source="x-robots-tag", directive="max-snippet", target=None, value="0"),
+            ]
+        }
+    )
+    report = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={"Content-Signal": "search=yes, ai-input=yes"},
+        html="",
+        robots_text="User-agent: *\nAllow: /\n",
+        robots_report=robots,
+        tdmrep_file=_missing_tdmrep(),
+    )
+    assert report.passed is False
+    assert any("max-snippet:0" in conflict.message and "ai-input=yes" in conflict.message for conflict in report.conflicts)
+    for policy in report.effective_policies:
+        assert policy.ai_input == "blocked"
+        assert "page_directive:x-robots-tag" in policy.sources
+
+
+def test_unavailable_after_past_blocks_all_dimensions_and_future_does_not():
+    from datetime import datetime, timezone
+
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    expired_robots = _make_robots_report(found=True, search_passed=False, training_passed=False).model_copy(
+        update={
+            "page_directives": [
+                PageDirective(
+                    source="x-robots-tag",
+                    directive="unavailable_after",
+                    target=None,
+                    value="Mon, 25 Jun 2020 15:00:00 GMT",
+                ),
+            ]
+        }
+    )
+    expired_report = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={
+            "Content-Signal": "search=yes, ai-train=yes, ai-input=yes",
+            "TDM-Reservation": "0",
+        },
+        html="",
+        robots_text="User-agent: *\nAllow: /\n",
+        robots_report=expired_robots,
+        tdmrep_file=_missing_tdmrep(),
+        now=fixed_now,
+    )
+    assert expired_report.passed is False
+    assert any("unavailable_after" in conflict.message and "search=yes" in conflict.message for conflict in expired_report.conflicts)
+    assert any("unavailable_after" in conflict.message and "ai-train=yes" in conflict.message for conflict in expired_report.conflicts)
+    assert any("unavailable_after" in conflict.message and "ai-input=yes" in conflict.message for conflict in expired_report.conflicts)
+    assert any("unavailable_after" in conflict.message and "TDM-Reservation: 0" in conflict.message for conflict in expired_report.conflicts)
+    for policy in expired_report.effective_policies:
+        assert policy.search == "blocked"
+        assert policy.ai_train == "blocked"
+        assert policy.ai_input == "blocked"
+
+    non_blocking_robots = _make_robots_report(found=True, search_passed=True, training_passed=True).model_copy(
+        update={
+            "page_directives": [
+                PageDirective(
+                    source="meta",
+                    directive="unavailable_after",
+                    target=None,
+                    value="2026-12-31T23:59:59Z",
+                ),
+                PageDirective(
+                    source="meta",
+                    directive="max-snippet",
+                    target=None,
+                    value="160",
+                ),
+                PageDirective(
+                    source="meta",
+                    directive="max-snippet",
+                    target=None,
+                    value="invalid",
+                ),
+                PageDirective(
+                    source="meta",
+                    directive="unavailable_after",
+                    target=None,
+                    value="not-a-date",
+                ),
+            ]
+        }
+    )
+    non_blocking_report = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={"Content-Signal": "search=yes, ai-input=yes"},
+        html="",
+        robots_text="User-agent: *\nAllow: /\n",
+        robots_report=non_blocking_robots,
+        tdmrep_file=_missing_tdmrep(),
+        now=fixed_now,
+    )
+    assert non_blocking_report.passed is True
+    assert non_blocking_report.conflicts == []
+    for policy in non_blocking_report.effective_policies:
+        assert policy.search == "allowed"
+        assert policy.ai_input == "allowed"
+
+
 

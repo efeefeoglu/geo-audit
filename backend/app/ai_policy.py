@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Literal
 from urllib.parse import urljoin, urlsplit
 
@@ -23,6 +24,7 @@ from .models import (
     TDMRepFileReport,
     TDMSignal,
 )
+from .provenance import parse_http_date, parse_iso_date
 from .robots_parser import (
     MAX_PATTERN_LENGTH,
     MAX_ROBOTS_BYTES,
@@ -91,6 +93,74 @@ _PAGE_DIRECTIVE_BLOCKS: dict[str, tuple[str, ...]] = {
     "noimageai": ("ai_train",),
     "nosnippet": ("ai_input",),
 }
+
+
+def is_blocking_max_snippet(directive: PageDirective) -> bool:
+    if directive.directive != "max-snippet" or directive.value is None:
+        return False
+    raw = directive.value.strip()
+    if not raw:
+        return False
+    try:
+        return int(raw) == 0
+    except ValueError:
+        return False
+
+
+def parse_unavailable_after_datetime(value: str | None) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    normalized = parse_iso_date(cleaned) or parse_http_date(cleaned)
+    if normalized is None:
+        return None
+    try:
+        if len(normalized) == 10:
+            return datetime.fromisoformat(normalized).replace(tzinfo=timezone.utc)
+        return datetime.fromisoformat(normalized.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def is_expired_unavailable_after(
+    directive: PageDirective,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    if directive.directive != "unavailable_after":
+        return False
+    parsed = parse_unavailable_after_datetime(directive.value)
+    if parsed is None:
+        return False
+    if now is None:
+        now_utc = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now_utc = now.replace(tzinfo=timezone.utc)
+    else:
+        now_utc = now.astimezone(timezone.utc)
+    return parsed <= now_utc
+
+
+def format_page_directive_token(directive: PageDirective) -> str:
+    if directive.value is not None and directive.value != "":
+        return f"{directive.directive}:{directive.value}"
+    return directive.directive
+
+
+def page_directive_blocked_dimensions(
+    directive: PageDirective,
+    *,
+    now: datetime | None = None,
+) -> tuple[str, ...]:
+    if directive.directive in _PAGE_DIRECTIVE_BLOCKS:
+        return _PAGE_DIRECTIVE_BLOCKS[directive.directive]
+    if directive.directive == "max-snippet" and is_blocking_max_snippet(directive):
+        return ("ai_input",)
+    if directive.directive == "unavailable_after" and is_expired_unavailable_after(directive, now=now):
+        return ("search", "ai_train", "ai_input")
+    return ()
 _CONTENT_SIGNAL_TO_DIMENSION: dict[str, str] = {
     "search": "search",
     "ai-train": "ai_train",
@@ -868,6 +938,7 @@ def _detect_policy_conflicts(
     tdm_signals: list[TDMSignal],
     effective_tdm: Literal["reserved", "not_reserved", "not_declared"],
     robots_report: RobotsReport | None,
+    now: datetime | None = None,
 ) -> list[PolicyConflict]:
     conflicts: list[PolicyConflict] = []
     seen_messages: set[str] = set()
@@ -1212,11 +1283,12 @@ def _detect_policy_conflicts(
     # 6. Conflicts involving page-level directives (x-robots-tag / <meta>) vs Content-Signal, Content-Usage, and W3C TDM
     page_directives: list[PageDirective] = list(robots_report.page_directives) if robots_report is not None else []
     for directive in page_directives:
-        blocked_dims = _PAGE_DIRECTIVE_BLOCKS.get(directive.directive, ())
+        blocked_dims = page_directive_blocked_dimensions(directive, now=now)
         if not blocked_dims:
             continue
         pd_layer = f"page_directive:{directive.source}"
         target_label = f" ({directive.target})" if directive.target else ""
+        directive_label = format_page_directive_token(directive)
 
         for cs in content_signals:
             if (
@@ -1232,7 +1304,7 @@ def _detect_policy_conflicts(
                     _add_conflict(
                         [pd_layer, cs_layer],
                         (
-                            f"{directive.source}{target_label} declares '{directive.directive}', "
+                            f"{directive.source}{target_label} declares '{directive_label}', "
                             f"but Content-Signal ({cs.source}) declares {cs_key}=yes."
                         ),
                     )
@@ -1252,7 +1324,7 @@ def _detect_policy_conflicts(
                     _add_conflict(
                         [pd_layer, cu_layer],
                         (
-                            f"{directive.source}{target_label} declares '{directive.directive}', "
+                            f"{directive.source}{target_label} declares '{directive_label}', "
                             f"but Content-Usage ({cu.source}) allows {dim}."
                         ),
                     )
@@ -1270,7 +1342,7 @@ def _detect_policy_conflicts(
                 _add_conflict(
                     [pd_layer, "tdm"],
                     (
-                        f"{directive.source}{target_label} declares '{directive.directive}', "
+                        f"{directive.source}{target_label} declares '{directive_label}', "
                         "but W3C TDM declares TDM is not reserved (TDM-Reservation: 0)."
                     ),
                 )
@@ -1368,6 +1440,7 @@ def reconcile_agent_policies(
     tdm_reservation_source: Literal["http_header", "html_meta", "tdmrep_json"] | None,
     content_usage: list[ContentUsageDirective] | None = None,
     ai_txt_file: AITxtReport | None = None,
+    now: datetime | None = None,
 ) -> list[AgentEffectivePolicy]:
     """Deterministically reconcile robots.txt, page directives, Content-Signal, Content-Usage, ai.txt, and W3C TDMRep per agent."""
     if robots_report is not None and robots_report.agents:
@@ -1424,13 +1497,14 @@ def reconcile_agent_policies(
         for directive in page_directives:
             if directive.target is not None and directive.target.lower() != agent_lower:
                 continue
-            blocked_dims = _PAGE_DIRECTIVE_BLOCKS.get(directive.directive, ())
+            blocked_dims = page_directive_blocked_dimensions(directive, now=now)
             if not blocked_dims:
                 continue
             layer = f"page_directive:{directive.source}"
             _add_source(layer)
+            directive_label = format_page_directive_token(directive)
             for dim in blocked_dims:
-                blocks[dim].append(f"{directive.source} ({directive.directive})")
+                blocks[dim].append(f"{directive.source} ({directive_label})")
 
         # 3. Content-Signal (http_header > robots.txt exact > robots.txt *)
         cs_resolved, cs_conflicts = _resolve_agent_content_signals(agent, content_signals)
@@ -1532,6 +1606,7 @@ def build_ai_policy_report(
     robots_report: RobotsReport | None,
     tdmrep_file: TDMRepFileReport,
     ai_txt_file: AITxtReport | None = None,
+    now: datetime | None = None,
 ) -> AIPolicyReport:
     """Assemble the complete AIPolicyReport with Content-Usage, ai.txt, Content-Signal, and W3C TDM precedence."""
     header_cs, header_malformed = parse_content_signals_from_headers(response_headers)
@@ -1601,6 +1676,7 @@ def build_ai_policy_report(
         tdm_signals=tdm_signals,
         effective_tdm=tdm_reservation,
         robots_report=robots_report,
+        now=now,
     )
     for conflict in conflicts:
         issues.append(conflict.message)
@@ -1612,6 +1688,7 @@ def build_ai_policy_report(
         tdm_reservation_source=tdm_reservation_source,
         content_usage=content_usage,
         ai_txt_file=ai_txt_file,
+        now=now,
     )
 
     has_policy_declarations = bool(
