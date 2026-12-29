@@ -21,7 +21,10 @@ from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import urlsplit
 
-from .models import EntityCheck, SameAsLink, SchemaReport, TopicEntity
+from bs4 import BeautifulSoup
+import soupsieve
+
+from .models import EntityCheck, PaywallSelectorCheck, SameAsLink, SchemaReport, TopicEntity
 from .provenance import (
     _build_merged_id_maps,
     _is_non_stub_node,
@@ -1604,6 +1607,248 @@ def build_normalized_graph(
     )
 
 
+def _parse_schema_bool(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        for prefix in ("https://schema.org/", "http://schema.org/"):
+            if cleaned.startswith(prefix):
+                cleaned = cleaned[len(prefix):]
+        if cleaned == "true":
+            return True
+        if cleaned == "false":
+            return False
+        return None
+    if isinstance(value, list):
+        for item in value:
+            parsed = _parse_schema_bool(item)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _resolve_paywall_node(
+    candidate: Mapping[str, object],
+    merged_id_nodes: Mapping[str, Mapping[str, object]],
+    *,
+    base_url: str = "",
+) -> Mapping[str, object]:
+    raw_id = candidate.get("@id")
+    if isinstance(raw_id, str) and raw_id.strip():
+        cleaned_id = raw_id.strip()
+        merged = merged_id_nodes.get(cleaned_id)
+        if merged is None and base_url and not _is_blank_node_id(cleaned_id):
+            resolved_key = normalize_http_url(cleaned_id, base_url=base_url)
+            if resolved_key:
+                merged = merged_id_nodes.get(resolved_key)
+        if merged is not None:
+            combined = dict(merged)
+            for k, v in candidate.items():
+                if k not in combined or combined[k] in (None, "", []):
+                    combined[k] = v
+            return combined
+    return candidate
+
+
+def _validate_paywall_markup(
+    graph: NormalizedMetadataGraph,
+    primary_entities: list[NormalizedEntity],
+    merged_id_nodes: Mapping[str, Mapping[str, object]],
+    *,
+    base_url: str = "",
+    soup: BeautifulSoup | None = None,
+    issues: list[str],
+) -> tuple[bool | None, bool, int, list[PaywallSelectorCheck], list[str], list[str]]:
+    primary_free_values: list[bool] = []
+    primary_entities_expecting_paywall: list[tuple[NormalizedEntity, str]] = []
+    owners_with_valid_paywall_part: set[int] = set()
+
+    for entity in primary_entities:
+        val = _parse_schema_bool(entity.node.get("isAccessibleForFree"))
+        if val is not None:
+            primary_free_values.append(val)
+        if val is False:
+            e_types = node_types(entity.node)
+            owner_label = e_types[0] if e_types else (entity.entity_id or "entity")
+            primary_entities_expecting_paywall.append((entity, owner_label))
+
+    paywall_has_part_count = 0
+    paywall_selector_checks: list[PaywallSelectorCheck] = []
+    missing_paywall_selectors: list[str] = []
+    invalid_paywall_selectors: list[str] = []
+    seen_checks: set[tuple[str | None, str | None, bool | None]] = set()
+
+    for entity in graph.entities:
+        raw_has_part = entity.node.get("hasPart")
+        if raw_has_part is None:
+            continue
+        owner_types = node_types(entity.node)
+        owner_label = owner_types[0] if owner_types else (entity.entity_id or "entity")
+        parent_is_free = _parse_schema_bool(entity.node.get("isAccessibleForFree"))
+        parts = raw_has_part if isinstance(raw_has_part, list) else [raw_has_part]
+
+        for raw_part in parts:
+            if not isinstance(raw_part, Mapping):
+                continue
+            part_node = _resolve_paywall_node(raw_part, merged_id_nodes, base_url=base_url)
+            part_types = node_types(part_node)
+            if "WebPageElement" not in part_types:
+                continue
+
+            part_is_free = _parse_schema_bool(part_node.get("isAccessibleForFree"))
+            raw_selector = part_node.get("cssSelector")
+            is_paywall_part = (part_is_free is False) or (
+                part_is_free is None and parent_is_free is False and raw_selector is not None
+            )
+
+            if not is_paywall_part and raw_selector is None:
+                continue
+
+            if is_paywall_part:
+                paywall_has_part_count += 1
+
+            if raw_selector is None:
+                check_key = (owner_label, None, part_is_free)
+                if check_key not in seen_checks:
+                    seen_checks.add(check_key)
+                    paywall_selector_checks.append(
+                        PaywallSelectorCheck(
+                            css_selector=None,
+                            is_accessible_for_free=part_is_free,
+                            valid_syntax=False,
+                            matched_node_count=0,
+                            entity_type="WebPageElement",
+                            owner_entity_type=owner_label,
+                            error="Missing cssSelector",
+                        )
+                    )
+                    issues.append(
+                        f"{owner_label} hasPart WebPageElement with isAccessibleForFree=false is missing a cssSelector."
+                    )
+                continue
+
+            selectors = raw_selector if isinstance(raw_selector, list) else [raw_selector]
+            if not selectors:
+                check_key = (owner_label, None, part_is_free)
+                if check_key not in seen_checks:
+                    seen_checks.add(check_key)
+                    paywall_selector_checks.append(
+                        PaywallSelectorCheck(
+                            css_selector=None,
+                            is_accessible_for_free=part_is_free,
+                            valid_syntax=False,
+                            matched_node_count=0,
+                            entity_type="WebPageElement",
+                            owner_entity_type=owner_label,
+                            error="Empty cssSelector list",
+                        )
+                    )
+                    issues.append(
+                        f"{owner_label} hasPart WebPageElement with isAccessibleForFree=false is missing a cssSelector."
+                    )
+                continue
+
+            for sel_item in selectors:
+                if not isinstance(sel_item, str) or not sel_item.strip():
+                    sel_display = str(sel_item) if sel_item is not None else ""
+                    check_key = (owner_label, sel_display, part_is_free)
+                    if check_key not in seen_checks:
+                        seen_checks.add(check_key)
+                        append_unique(invalid_paywall_selectors, sel_display)
+                        paywall_selector_checks.append(
+                            PaywallSelectorCheck(
+                                css_selector=sel_display,
+                                is_accessible_for_free=part_is_free,
+                                valid_syntax=False,
+                                matched_node_count=0,
+                                entity_type="WebPageElement",
+                                owner_entity_type=owner_label,
+                                error="Empty or non-string cssSelector",
+                            )
+                        )
+                        issues.append(
+                            f"Invalid paywall cssSelector '{sel_display}' in {owner_label} hasPart WebPageElement: selector must be a non-empty string."
+                        )
+                    continue
+
+                selector = sel_item.strip()
+                check_key = (owner_label, selector, part_is_free)
+                if check_key in seen_checks:
+                    if is_paywall_part and selector not in invalid_paywall_selectors:
+                        owners_with_valid_paywall_part.add(id(entity))
+                    continue
+                seen_checks.add(check_key)
+
+                try:
+                    if soup is not None:
+                        matched_nodes = soup.select(selector)
+                        matched_count = len(matched_nodes)
+                    else:
+                        soupsieve.compile(selector)
+                        matched_count = 0
+                except Exception as exc:  # noqa: BLE001 — isolate CSS selector syntax errors
+                    append_unique(invalid_paywall_selectors, selector)
+                    paywall_selector_checks.append(
+                        PaywallSelectorCheck(
+                            css_selector=selector,
+                            is_accessible_for_free=part_is_free,
+                            valid_syntax=False,
+                            matched_node_count=0,
+                            entity_type="WebPageElement",
+                            owner_entity_type=owner_label,
+                            error=str(exc),
+                        )
+                    )
+                    issues.append(
+                        f"Invalid paywall cssSelector '{selector}' in {owner_label} hasPart WebPageElement: {exc}"
+                    )
+                    continue
+
+                paywall_selector_checks.append(
+                    PaywallSelectorCheck(
+                        css_selector=selector,
+                        is_accessible_for_free=part_is_free,
+                        valid_syntax=True,
+                        matched_node_count=matched_count,
+                        entity_type="WebPageElement",
+                        owner_entity_type=owner_label,
+                    )
+                )
+                if is_paywall_part:
+                    owners_with_valid_paywall_part.add(id(entity))
+                if soup is not None and matched_count == 0:
+                    append_unique(missing_paywall_selectors, selector)
+                    issues.append(
+                        f"Paywall cssSelector '{selector}' in {owner_label} hasPart WebPageElement matched 0 DOM elements."
+                    )
+
+    for entity, owner_label in primary_entities_expecting_paywall:
+        if id(entity) not in owners_with_valid_paywall_part:
+            issues.append(
+                f"Primary {owner_label} declares isAccessibleForFree=false without a valid hasPart WebPageElement paywall block."
+            )
+
+    if False in primary_free_values:
+        is_accessible_for_free: bool | None = False
+    elif True in primary_free_values:
+        is_accessible_for_free = True
+    elif any(check.is_accessible_for_free is False for check in paywall_selector_checks):
+        is_accessible_for_free = False
+    else:
+        is_accessible_for_free = None
+
+    paywall_declared = (is_accessible_for_free is False) or (paywall_has_part_count > 0)
+    return (
+        is_accessible_for_free,
+        paywall_declared,
+        paywall_has_part_count,
+        paywall_selector_checks,
+        missing_paywall_selectors,
+        invalid_paywall_selectors,
+    )
+
+
 def validate_metadata_graph(
     graph: NormalizedMetadataGraph,
     *,
@@ -1615,6 +1860,7 @@ def validate_metadata_graph(
     valid_context_count: int = 0,
     initial_issues: Iterable[str] = (),
     rendered_types: set[str] | None = None,
+    soup: BeautifulSoup | None = None,
 ) -> ExtractedMetadata:
     """Validate a ``NormalizedMetadataGraph`` and build ``ExtractedMetadata``."""
     types: set[str] = set()
@@ -1871,6 +2117,22 @@ def validate_metadata_graph(
         if "identifier" in p_node:
             _extract_identifiers_from_value(p_node["identifier"], entity_identifiers)
 
+    (
+        is_accessible_for_free,
+        paywall_declared,
+        paywall_has_part_count,
+        paywall_selector_checks,
+        missing_paywall_selectors,
+        invalid_paywall_selectors,
+    ) = _validate_paywall_markup(
+        graph,
+        primary_entities,
+        merged_id_nodes,
+        base_url=base_url,
+        soup=soup,
+        issues=issues,
+    )
+
     primary_checks = [check for check in entity_checks if check.is_primary]
     primary_content_checks = [
         check for check in primary_checks if check.entity_type not in SITE_WIDE_BOILERPLATE_TYPES
@@ -1916,6 +2178,12 @@ def validate_metadata_graph(
         same_as_links=same_as_links,
         topic_entities=topic_entities,
         entity_identifiers=entity_identifiers,
+        is_accessible_for_free=is_accessible_for_free,
+        paywall_declared=paywall_declared,
+        paywall_has_part_count=paywall_has_part_count,
+        paywall_selector_checks=paywall_selector_checks,
+        missing_paywall_selectors=missing_paywall_selectors,
+        invalid_paywall_selectors=invalid_paywall_selectors,
     )
 
     # Extract provenance signals from Microdata, RDFa, OpenGraph, Dublin Core,
