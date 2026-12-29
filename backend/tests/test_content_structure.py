@@ -745,3 +745,72 @@ def test_data_nosnippet_emits_warning_or_error_for_primary_content_and_ignores_b
     assert error_findings[0].severity == "error"
 
 
+def test_iframe_counts_and_warning_when_primary_content_is_missing_or_sparse():
+    empty_primary_html = """
+    <html>
+      <head>
+        <title>Embedded App</title>
+        <meta name="description" content="Page wrapping main document in an iframe.">
+      </head>
+      <body>
+        <main>
+          <iframe src="https://embed.example/article"></iframe>
+        </main>
+      </body>
+    </html>
+    """
+    empty_report = analyze_content_structure(empty_primary_html)
+    assert empty_report.iframe_count == 1
+    assert empty_report.primary_iframe_count == 1
+    iframe_findings = [f for f in empty_report.findings if f.code == "iframe_content_trap"]
+    assert len(iframe_findings) == 1
+    assert iframe_findings[0].severity == "warning"
+    assert "no readable primary text" in iframe_findings[0].message.lower()
+
+    sparse_primary_html = """
+    <html>
+      <head>
+        <title>Embedded Report</title>
+        <meta name="description" content="Short intro followed by embedded iframe.">
+      </head>
+      <body>
+        <main>
+          <h1>Quarterly Report</h1>
+          <p>See embedded document below.</p>
+          <iframe src="https://embed.example/q4"></iframe>
+        </main>
+      </body>
+    </html>
+    """
+    sparse_report = analyze_content_structure(sparse_primary_html)
+    assert sparse_report.iframe_count == 1
+    assert sparse_report.primary_iframe_count == 1
+    sparse_findings = [f for f in sparse_report.findings if f.code == "iframe_content_trap"]
+    assert len(sparse_findings) == 1
+    assert sparse_findings[0].severity == "warning"
+    assert "sparse primary text" in sparse_findings[0].message.lower()
+
+    rich_body = " ".join(f"word{i}" for i in range(60))
+    rich_primary_html = f"""
+    <html>
+      <head>
+        <title>Full Article</title>
+        <meta name="description" content="Full article with an embedded demo iframe.">
+      </head>
+      <body>
+        <main>
+          <h1>Full Article</h1>
+          <p>{rich_body}</p>
+          <iframe src="https://embed.example/demo"></iframe>
+          <iframe hidden src="https://embed.example/hidden"></iframe>
+        </main>
+      </body>
+    </html>
+    """
+    rich_report = analyze_content_structure(rich_primary_html)
+    assert rich_report.iframe_count == 1
+    assert rich_report.primary_iframe_count == 1
+    assert not any(f.code == "iframe_content_trap" for f in rich_report.findings)
+
+
+

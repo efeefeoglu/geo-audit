@@ -162,3 +162,79 @@ def test_dom_snapshot_measures_data_nosnippet_without_changing_visible_word_coun
     # Primary words excluded: "Excluded main body text with nested words" = 7 (no double count, footer excluded).
     assert with_nosnippet.data_nosnippet_primary_word_count == 7
 
+
+def test_dom_snapshot_unwraps_open_declarative_shadow_dom_and_excludes_closed_or_inert_templates():
+    html = """
+    <!doctype html>
+    <html>
+      <head><title>Shadow DOM Guide</title></head>
+      <body>
+        <my-app>
+          <template shadowrootmode="open">
+            <main>
+              <h1>Shadow Component Title</h1>
+              <p>Declarative shadow body text.</p>
+              <my-nested>
+                <template shadowrootmode="OPEN">
+                  <h2>Nested Open Section</h2>
+                  <p>Nested shadow words.</p>
+                </template>
+              </my-nested>
+              <template><p>Inert template words must stay excluded</p><h3>Inert Heading</h3></template>
+              <template shadowrootmode="closed"><p>Closed shadow words must stay excluded</p><h3>Closed Heading</h3></template>
+            </main>
+          </template>
+        </my-app>
+        <div hidden>
+          <my-hidden>
+            <template shadowrootmode="open"><p>Hidden host shadow words</p></template>
+          </my-hidden>
+        </div>
+        <template shadowrootmode="closed">
+          <article><h1>Closed Root</h1><p>Should not count</p></article>
+        </template>
+      </body>
+    </html>
+    """
+    snapshot = build_dom_snapshot(html)
+
+    assert snapshot.uses_primary_landmarks is True
+    assert snapshot.landmarks["main"] == 1
+    assert snapshot.landmarks["article"] == 0
+    assert snapshot.primary_headings == (
+        (1, "Shadow Component Title"),
+        (2, "Nested Open Section"),
+    )
+    assert snapshot.primary_heading_count == 2
+    assert snapshot.primary_h1_count == 1
+    # Shadow Component Title(3) + Declarative shadow body text(4) + Nested Open Section(3) + Nested shadow words(3) = 13
+    assert snapshot.primary_word_count == 13
+    assert snapshot.total_word_count == 13
+
+
+def test_dom_snapshot_counts_visible_iframes_and_excludes_hidden_ones():
+    html = """
+    <html>
+      <body>
+        <header><iframe src="https://ads.example/banner"></iframe></header>
+        <main>
+          <h1>Embedded Docs</h1>
+          <iframe src="https://docs.example/frame1"></iframe>
+          <my-frame>
+            <template shadowrootmode="open">
+              <iframe src="https://docs.example/shadow-frame"></iframe>
+            </template>
+          </my-frame>
+          <iframe hidden src="https://docs.example/hidden"></iframe>
+          <iframe aria-hidden="true" src="https://docs.example/aria-hidden"></iframe>
+          <template><iframe src="https://docs.example/inert"></iframe></template>
+        </main>
+      </body>
+    </html>
+    """
+    snapshot = build_dom_snapshot(html)
+
+    assert snapshot.iframe_count == 3
+    assert snapshot.primary_iframe_count == 2
+
+

@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import re
 
 from bs4 import BeautifulSoup, NavigableString, Tag
+from bs4.element import TemplateString
 
 LANDMARK_TAGS = ("main", "article", "section", "header", "nav", "footer", "aside")
 PRIMARY_LANDMARK_TAGS = ("main", "article")
@@ -42,6 +43,8 @@ class DOMSnapshot:
     primary_headings: tuple[tuple[int, str], ...]
     data_nosnippet_element_count: int = 0
     data_nosnippet_primary_word_count: int = 0
+    iframe_count: int = 0
+    primary_iframe_count: int = 0
 
     @property
     def primary_excluded_tags(self) -> frozenset[str]:
@@ -203,12 +206,28 @@ def _extract_head_metadata(soup: BeautifulSoup) -> HeadMetadata:
     return HeadMetadata(title=title_text, meta_description=meta_description)
 
 
+def _is_open_shadow_template(tag: Tag) -> bool:
+    if tag.name != "template" or tag.attrs is None:
+        return False
+    mode = tag.get("shadowrootmode")
+    return isinstance(mode, str) and mode.strip().lower() == "open"
+
+
 def _strip_non_content_nodes(soup: BeautifulSoup) -> None:
     """Remove non-content and hidden elements in-place after metadata extraction."""
     for tag in list(soup.find_all(True)):
         if tag.decomposed or tag.attrs is None:
             continue
-        if tag.name in STRIPPED_NON_CONTENT_TAGS or is_hidden_element(tag):
+        if is_hidden_element(tag):
+            tag.decompose()
+            continue
+        if _is_open_shadow_template(tag):
+            for descendant in list(tag.descendants):
+                if type(descendant) is TemplateString:
+                    descendant.replace_with(NavigableString(str(descendant)))
+            tag.unwrap()
+            continue
+        if tag.name in STRIPPED_NON_CONTENT_TAGS:
             tag.decompose()
 
 
@@ -297,6 +316,18 @@ def build_dom_snapshot(raw_html: str) -> DOMSnapshot:
         data_nosnippet_primary_word_count, primary_word_count
     )
 
+    iframe_count = sum(
+        1
+        for tag in body_scope.find_all("iframe")
+        if not is_excluded_node(tag, excluded_tags=NON_CONTENT_TAGS)
+    )
+    primary_iframe_count = sum(
+        1
+        for root in heading_roots
+        for tag in root.find_all("iframe")
+        if not is_excluded_node(tag, excluded_tags=primary_excluded)
+    )
+
     return DOMSnapshot(
         soup=soup,
         head_metadata=head_metadata,
@@ -311,4 +342,6 @@ def build_dom_snapshot(raw_html: str) -> DOMSnapshot:
         primary_headings=tuple(primary_headings),
         data_nosnippet_element_count=data_nosnippet_element_count,
         data_nosnippet_primary_word_count=data_nosnippet_primary_word_count,
+        iframe_count=iframe_count,
+        primary_iframe_count=primary_iframe_count,
     )

@@ -4113,6 +4113,245 @@ def test_run_audit_propagates_http_link_headers_end_to_end(monkeypatch):
     assert [m.url for m in report.markdown_delivery.alternate_links] == ["https://example.com/guide.md"]
 
 
+def test_render_html_serializes_open_shadow_dom_and_falls_back_to_content(monkeypatch):
+    evaluated_scripts: list[str] = []
+    serialized_dom = (
+        '<!DOCTYPE html>\n<html lang="en"><body>'
+        '<x-card><template shadowrootmode="open"><main><h1>Shadow Title</h1>'
+        "<p>Client rendered shadow content.</p></main></template></x-card>"
+        "</body></html>"
+    )
+
+    class FakePage:
+        def __init__(self, eval_result):
+            self._eval_result = eval_result
+            self.content_called = False
+
+        async def goto(self, url: str, **kwargs):
+            return None
+
+        async def evaluate(self, script: str):
+            evaluated_scripts.append(script)
+            return self._eval_result
+
+        async def content(self) -> str:
+            self.content_called = True
+            return "<html><body>Fallback content</body></html>"
+
+    class FakeBrowser:
+        def __init__(self, page: FakePage):
+            self._page = page
+
+        async def new_page(self):
+            return self._page
+
+        async def close(self):
+            return None
+
+    class FakePlaywrightManager:
+        def __init__(self, page: FakePage):
+            self.chromium = SimpleNamespace(launch=self._launch)
+            self._page = page
+
+        async def _launch(self, headless: bool = True):
+            return FakeBrowser(self._page)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    page_with_shadow = FakePage(serialized_dom)
+    monkeypatch.setattr(auditor, "async_playwright", lambda: FakePlaywrightManager(page_with_shadow))
+    result = asyncio.run(auditor.render_html("https://example.com/wc"))
+    assert result == serialized_dom
+    assert page_with_shadow.content_called is False
+    assert len(evaluated_scripts) == 1
+    assert "getHTML" in evaluated_scripts[0]
+    assert "serializableShadowRoots" in evaluated_scripts[0]
+
+    page_empty_eval = FakePage("")
+    monkeypatch.setattr(auditor, "async_playwright", lambda: FakePlaywrightManager(page_empty_eval))
+    fallback = asyncio.run(auditor.render_html("https://example.com/wc"))
+    assert fallback == "<html><body>Fallback content</body></html>"
+    assert page_empty_eval.content_called is True
+
+
+def test_check_javascript_counts_serialized_open_shadow_dom_words_and_headings(monkeypatch):
+    raw_html = "<html><body><x-app></x-app></body></html>"
+    rendered_html = (
+        "<html><body><x-app>"
+        '<template shadowrootmode="open">'
+        "<main><h1>Web Component Heading</h1><p>Rendered shadow DOM words for crawlers.</p></main>"
+        "</template>"
+        "</x-app></body></html>"
+    )
+
+    async def fake_render(url: str) -> str:
+        return rendered_html
+
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    report, returned_html = asyncio.run(check_javascript("https://example.com/wc", raw_html))
+
+    assert returned_html == rendered_html
+    assert report.raw_word_count == 0
+    assert report.rendered_word_count == 9
+    assert report.rendered_primary_word_count == 9
+    assert report.raw_primary_heading_count == 0
+    assert report.rendered_primary_heading_count == 1
+    assert report.primary_heading_parity is False
+    assert report.js_reliant is True
+
+
+def test_decode_response_text_skips_lossy_decoding_for_binary_media_types():
+    pdf_bytes = b"%PDF-1.7\n\xff\xfe\xfd\x00binary payload"
+    pdf_response = httpx.Response(
+        200,
+        content=pdf_bytes,
+        headers={"Content-Type": "application/pdf"},
+    )
+    text, byte_length, truncated = auditor._decode_response_text(pdf_response)
+    assert text == ""
+    assert byte_length == len(pdf_bytes)
+    assert truncated is False
+
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe"
+    png_response = httpx.Response(
+        200,
+        content=png_bytes,
+        headers={"Content-Type": "image/png"},
+    )
+    png_text, png_len, png_truncated = auditor._decode_response_text(png_response)
+    assert png_text == ""
+    assert png_len == len(png_bytes)
+    assert png_truncated is False
+
+    json_response = httpx.Response(
+        200,
+        content=b'{"status": "ok"}',
+        headers={"Content-Type": "application/json; charset=utf-8"},
+    )
+    json_text, json_len, json_truncated = auditor._decode_response_text(json_response)
+    assert json_text == '{"status": "ok"}'
+    assert json_len == 16
+    assert json_truncated is False
+
+
+def test_run_audit_skips_html_and_browser_checks_for_pdf_and_json_targets(monkeypatch):
+    async def allow_all(url: str) -> None:
+        return None
+
+    render_called = False
+
+    async def fail_if_render_called(url: str) -> str:
+        nonlocal render_called
+        render_called = True
+        raise AssertionError("render_html must not be called for non-HTML responses")
+
+    def fail_if_snapshot_called(*args, **kwargs):
+        raise AssertionError("build_dom_snapshot must not be called for non-HTML responses")
+
+    def fail_if_metadata_called(*args, **kwargs):
+        raise AssertionError("_analyze_page_metadata_with_profiles must not be called for non-HTML responses")
+
+    pdf_bytes = b"%PDF-1.7\n\xff\xfe\xfd\x00" + b"0" * 64
+    json_bytes = b'{"title": "API Response", "items": [1, 2, 3]}'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://example.com/report.pdf":
+            return httpx.Response(200, content=pdf_bytes, headers={"Content-Type": "application/pdf"})
+        if url == "https://example.com/api/data.json":
+            return httpx.Response(
+                200,
+                content=json_bytes,
+                headers={"Content-Type": "application/json; charset=utf-8"},
+            )
+        if url == "https://example.com/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        return httpx.Response(404, text="Not Found")
+
+    original_async_client = httpx.AsyncClient
+
+    def mock_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_all)
+    monkeypatch.setattr(auditor, "render_html", fail_if_render_called)
+    monkeypatch.setattr(auditor, "build_dom_snapshot", fail_if_snapshot_called)
+    monkeypatch.setattr(auditor, "_analyze_page_metadata_with_profiles", fail_if_metadata_called)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", mock_async_client)
+
+    pdf_report = asyncio.run(run_audit("https://example.com/report.pdf"))
+    assert render_called is False
+    assert pdf_report.crawl_access.content_type == "application/pdf"
+    assert pdf_report.crawl_access.is_html is False
+    assert pdf_report.crawl_access.passed is True
+    assert pdf_report.javascript.rendering_available is False
+    assert "application/pdf" in (pdf_report.javascript.error or "")
+    assert pdf_report.content_structure.passed is False
+    assert [f.code for f in pdf_report.content_structure.findings] == ["non_html_content_type"]
+    assert "application/pdf" in pdf_report.content_structure.issues[0]
+    assert pdf_report.schema_org.passed is False
+    assert "application/pdf" in pdf_report.schema_org.issues[0]
+    assert pdf_report.provenance.passed is False
+
+    json_report = asyncio.run(run_audit("https://example.com/api/data.json"))
+    assert render_called is False
+    assert json_report.crawl_access.content_type == "application/json"
+    assert json_report.crawl_access.is_html is False
+    assert json_report.crawl_access.passed is True
+    assert json_report.javascript.rendering_available is False
+    assert "application/json" in (json_report.javascript.error or "")
+    assert [f.code for f in json_report.content_structure.findings] == ["non_html_content_type"]
+    assert "application/json" in json_report.content_structure.issues[0]
+    assert json_report.schema_org.passed is False
+    assert "application/json" in json_report.schema_org.issues[0]
+
+
+def test_run_audit_falls_back_to_html_when_content_type_is_missing(monkeypatch):
+    raw_html = (
+        "<!doctype html><html><head><title>No Header HTML</title>"
+        '<meta name="description" content="Fallback HTML parsing test."></head>'
+        "<body><main><h1>Fallback Heading</h1><p>Readable fallback body text.</p></main></body></html>"
+    )
+
+    async def allow_all(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return raw_html
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://example.com/no-ct":
+            return httpx.Response(200, content=raw_html.encode("utf-8"))
+        if url == "https://example.com/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        return httpx.Response(404, text="Not Found")
+
+    original_async_client = httpx.AsyncClient
+
+    def mock_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_all)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", mock_async_client)
+
+    report = asyncio.run(run_audit("https://example.com/no-ct"))
+    assert report.crawl_access.content_type is None
+    assert report.crawl_access.is_html is True
+    assert report.content_structure.passed is True
+    assert report.content_structure.h1_count == 1
+    assert report.javascript.rendering_available is True
+    assert report.javascript.rendered_primary_heading_count == 1
+
+
+
 
 
 
