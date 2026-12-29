@@ -26,6 +26,7 @@ class AgentRule(BaseModel):
     category: Literal["search", "training"] = "search"
     matched_rule: str | None = None
     matched_group: str | None = None
+    crawl_delay: float | None = None
     live_status: Literal["allowed", "blocked", "unknown"] | None = None
     live_status_code: int | None = None
 
@@ -97,6 +98,31 @@ class ContentSignalDirective(BaseModel):
     raw: str
 
 
+class ContentUsageDirective(BaseModel):
+    source: Literal["robots.txt", "http_header"]
+    user_agent: str | None = None
+    path: str | None = None
+    preferences: dict[str, Literal["y", "n"]] = Field(default_factory=dict)
+    raw: str
+
+
+class AITxtRule(BaseModel):
+    user_agent: str
+    directive: Literal["allow", "disallow"]
+    pattern: str
+
+
+class AITxtReport(BaseModel):
+    url: str
+    found: bool = False
+    valid: bool = False
+    rules: list[AITxtRule] = Field(default_factory=list)
+    usage_preferences: dict[str, dict[str, Literal["allowed", "blocked"]]] = Field(default_factory=dict)
+    matched_agents: dict[str, Literal["allowed", "blocked"]] = Field(default_factory=dict)
+    issues: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
 class TDMSignal(BaseModel):
     source: Literal["http_header", "html_meta", "tdmrep_json"]
     reservation: Literal["reserved", "not_reserved"] | None = None
@@ -113,9 +139,13 @@ class RobotsReport(BaseModel):
     evaluated_url: str | None = None
     search_passed: bool = True
     training_passed: bool = True
+    crawl_delay: float | None = None
+    crawl_delays: dict[str, float] = Field(default_factory=dict)
     page_directives: list[PageDirective] = Field(default_factory=list)
     content_signals: list[ContentSignalDirective] = Field(default_factory=list)
     malformed_content_signals: list[str] = Field(default_factory=list)
+    content_usage: list[ContentUsageDirective] = Field(default_factory=list)
+    malformed_content_usage: list[str] = Field(default_factory=list)
     tdm_signals: list[TDMSignal] = Field(default_factory=list)
     tdm_reservation: Literal["reserved", "not_reserved", "not_declared"] = "not_declared"
     tdm_policy_url: str | None = None
@@ -372,6 +402,9 @@ class TDMPolicyVerification(BaseModel):
 class AIPolicyReport(BaseModel):
     content_signals: list[ContentSignalDirective] = Field(default_factory=list)
     malformed_content_signals: list[str] = Field(default_factory=list)
+    content_usage: list[ContentUsageDirective] = Field(default_factory=list)
+    malformed_content_usage: list[str] = Field(default_factory=list)
+    ai_txt: AITxtReport | None = None
     tdm_signals: list[TDMSignal] = Field(default_factory=list)
     tdm_reservation: Literal["reserved", "not_reserved", "not_declared"] = "not_declared"
     tdm_reservation_source: Literal["http_header", "html_meta", "tdmrep_json"] | None = None
