@@ -803,3 +803,205 @@ def test_schema_report_validates_media_entities_in_jsonld_and_microdata():
     assert md_checks["ImageObject"].complete is True
 
 
+def test_boilerplate_entities_do_not_mask_incomplete_primary_article_and_plain_string_author():
+    html = """
+    <html>
+      <head>
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@graph": [
+            {
+              "@type": "WebSite",
+              "name": "Example Site",
+              "url": "https://example.com/"
+            },
+            {
+              "@type": "Article",
+              "headline": "Incomplete Post",
+              "author": "Jane Doe"
+            }
+          ]
+        }
+        </script>
+      </head>
+    </html>
+    """
+    report = extract_schema(html, base_url="https://example.com/post")
+    assert report.passed is False
+    assert report.has_entity_links is False
+
+    # Unresolved local @id stub also evaluates to has_entity_links == False
+    unresolved_stub_html = """
+    <html>
+      <head>
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "Article",
+          "headline": "Stub Author",
+          "author": {"@id": "#author"},
+          "datePublished": "2025-05-01"
+        }
+        </script>
+      </head>
+    </html>
+    """
+    stub_report = extract_schema(unresolved_stub_html, base_url="https://example.com/stub")
+    assert stub_report.passed is False
+    assert stub_report.has_entity_links is False
+
+    # Homepage legitimately containing only complete WebSite + Organization still passes
+    homepage_html = """
+    <html>
+      <head>
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@graph": [
+            {
+              "@type": "WebSite",
+              "name": "Example Site",
+              "url": "https://example.com/"
+            },
+            {
+              "@type": "Organization",
+              "name": "Example Inc",
+              "url": "https://example.com/"
+            }
+          ]
+        }
+        </script>
+      </head>
+    </html>
+    """
+    homepage_report = extract_schema(homepage_html, base_url="https://example.com/")
+    assert homepage_report.passed is True
+
+
+def test_same_as_authority_classification_and_malformed_or_self_referential():
+    html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/about" />
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "Organization",
+          "name": "Acme Research",
+          "url": "https://example.com/",
+          "sameAs": [
+            "https://www.wikidata.org/wiki/Q42",
+            "https://en.wikipedia.org/wiki/Acme_Research",
+            "https://dbpedia.org/resource/Acme_Research",
+            "https://orcid.org/0000-0002-1825-0097",
+            "https://isni.org/isni/000000012146438X",
+            "https://viaf.org/viaf/123456",
+            "https://www.linkedin.com/company/acme-research",
+            "https://github.com/acme-research",
+            "https://www.crunchbase.com/organization/acme-research",
+            "https://example.com/about",
+            "not-a-valid-url",
+            "#fragment-only"
+          ]
+        }
+        </script>
+      </head>
+    </html>
+    """
+    schema, provenance = _analyze_page_metadata(html, base_url="https://example.com/about")
+    assert schema.passed is True
+    expected_authorities = [
+        "wikidata",
+        "wikipedia",
+        "dbpedia",
+        "orcid",
+        "isni",
+        "viaf",
+        "linkedin",
+        "github",
+        "crunchbase",
+    ]
+    assert schema.same_as_authorities == expected_authorities
+    assert provenance.same_as_authorities == expected_authorities
+    assert len(schema.authoritative_same_as) == 9
+    assert len(provenance.authoritative_same_as) == 9
+    assert "https://example.com/about" not in schema.authoritative_same_as
+
+    self_links = [link for link in provenance.same_as_links if link.is_self_referential]
+    assert len(self_links) == 1
+    assert self_links[0].url == "https://example.com/about"
+    assert any(f.code == "same_as_self_referential" for f in provenance.findings)
+
+    malformed_links = [link for link in provenance.same_as_links if not link.valid]
+    assert {link.url for link in malformed_links} == {"not-a-valid-url", "#fragment-only"}
+    assert sum(1 for f in provenance.findings if f.code == "same_as_malformed") == 2
+
+
+def test_primary_entity_topics_and_identifiers_extraction():
+    html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/ai-paper" />
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "ScholarlyArticle",
+          "headline": "Knowledge Graph Grounding",
+          "author": {
+            "@type": "Person",
+            "name": "Ada Lovelace",
+            "url": "https://example.com/authors/ada"
+          },
+          "datePublished": "2025-05-01",
+          "identifier": [
+            "https://doi.org/10.1000/kg-grounding",
+            {"@type": "PropertyValue", "propertyID": "arXiv", "value": "2505.00001"}
+          ],
+          "about": {"@id": "https://example.com/#topic-kg"},
+          "mentions": [
+            {
+              "@type": "Thing",
+              "name": "JSON-LD",
+              "sameAs": "https://en.wikipedia.org/wiki/JSON-LD"
+            }
+          ],
+          "knowsAbout": ["Semantic Web", "https://www.wikidata.org/wiki/Q54837"]
+        }
+        </script>
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "Thing",
+          "@id": "https://example.com/#topic-kg",
+          "name": "Knowledge Graph",
+          "sameAs": "https://www.wikidata.org/wiki/Q33002955"
+        }
+        </script>
+      </head>
+    </html>
+    """
+    schema, provenance = _analyze_page_metadata(html, base_url="https://example.com/ai-paper")
+    assert schema.passed is True
+    assert schema.entity_identifiers == [
+        "https://doi.org/10.1000/kg-grounding",
+        "arXiv:2505.00001",
+    ]
+    assert provenance.entity_identifiers == schema.entity_identifiers
+
+    topics_by_rel = {(t.relation, t.name or t.url): t for t in schema.topic_entities}
+    assert ("about", "Knowledge Graph") in topics_by_rel
+    assert topics_by_rel[("about", "Knowledge Graph")].grounded is True
+    assert topics_by_rel[("about", "Knowledge Graph")].same_as == [
+        "https://www.wikidata.org/wiki/Q33002955"
+    ]
+    assert ("mentions", "JSON-LD") in topics_by_rel
+    assert topics_by_rel[("mentions", "JSON-LD")].grounded is True
+    assert ("knowsAbout", "Semantic Web") in topics_by_rel
+    assert topics_by_rel[("knowsAbout", "Semantic Web")].grounded is False
+    assert ("knowsAbout", "https://www.wikidata.org/wiki/Q54837") in topics_by_rel
+    assert topics_by_rel[("knowsAbout", "https://www.wikidata.org/wiki/Q54837")].grounded is True
+    assert provenance.topic_entities == schema.topic_entities
+
+
+

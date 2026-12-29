@@ -903,3 +903,242 @@ def test_provenance_emits_notice_when_primary_media_entity_lacks_attribution():
     assert "ImageObject" in notices[0].message
 
 
+def test_cross_script_and_forward_ref_id_author_resolution():
+    # 1. Cross-script @id: Article in block 1 references Person @id in block 2
+    cross_script_html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/cross-script" />
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "Article",
+          "headline": "Cross-Script Author Resolution",
+          "author": {"@id": "https://example.com/#ada"},
+          "datePublished": "2025-05-01"
+        }
+        </script>
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "Person",
+          "@id": "https://example.com/#ada",
+          "name": "Ada Lovelace",
+          "url": "https://example.com/authors/ada",
+          "sameAs": "https://www.wikidata.org/wiki/Q7259"
+        }
+        </script>
+      </head>
+    </html>
+    """
+    report, profile_urls = analyze_provenance(
+        cross_script_html,
+        base_url="https://example.com/cross-script",
+    )
+    assert report.passed is True
+    assert report.authors == ["Ada Lovelace"]
+    assert report.grounded_authors == ["Ada Lovelace"]
+    assert "https://example.com/authors/ada" in profile_urls
+    assert "https://www.wikidata.org/wiki/Q7259" in profile_urls
+    assert report.same_as == ["https://www.wikidata.org/wiki/Q7259"]
+    assert report.authoritative_same_as == ["https://www.wikidata.org/wiki/Q7259"]
+    assert report.same_as_authorities == ["wikidata"]
+
+    # 2. Forward-reference @id stub in Article.author before full Person in @graph
+    forward_ref_html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/forward-ref" />
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@graph": [
+            {
+              "@type": "Article",
+              "headline": "Forward Reference Article",
+              "author": {"@id": "https://example.com/#grace"},
+              "datePublished": "2025-05-02"
+            },
+            {
+              "@type": "Person",
+              "@id": "https://example.com/#grace",
+              "name": "Grace Hopper",
+              "url": "https://example.com/authors/grace",
+              "sameAs": ["https://www.wikidata.org/wiki/Q11641"]
+            }
+          ]
+        }
+        </script>
+      </head>
+    </html>
+    """
+    fwd_report, fwd_profiles = analyze_provenance(
+        forward_ref_html,
+        base_url="https://example.com/forward-ref",
+    )
+    assert fwd_report.authors == ["Grace Hopper"]
+    assert fwd_report.grounded_authors == ["Grace Hopper"]
+    assert "https://example.com/authors/grace" in fwd_profiles
+    assert "https://www.wikidata.org/wiki/Q11641" in fwd_profiles
+    assert fwd_report.same_as == ["https://www.wikidata.org/wiki/Q11641"]
+
+    # 3. Bare #author fragment with no defining node must fail author grounding and emit finding
+    bare_fragment_html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/bare-fragment" />
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "Article",
+          "headline": "Bare Fragment Author",
+          "author": {"@id": "#author"},
+          "datePublished": "2025-05-03"
+        }
+        </script>
+      </head>
+    </html>
+    """
+    bare_report, bare_profiles = analyze_provenance(
+        bare_fragment_html,
+        base_url="https://example.com/bare-fragment",
+    )
+    assert bare_report.grounded_authors == []
+    assert bare_profiles == []
+    assert any(
+        f.code == "author_unresolved_fragment" and f.target == "#author"
+        for f in bare_report.findings
+    )
+
+    # 4. Bare #author fragment resolved in another script block to a grounded Person passes
+    resolved_fragment_html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/resolved-fragment" />
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "Article",
+          "headline": "Resolved Fragment Author",
+          "author": {"@id": "#author"},
+          "datePublished": "2025-05-04"
+        }
+        </script>
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "Person",
+          "@id": "#author",
+          "name": "Barbara Liskov",
+          "url": "https://example.com/authors/barbara"
+        }
+        </script>
+      </head>
+    </html>
+    """
+    res_report, res_profiles = analyze_provenance(
+        resolved_fragment_html,
+        base_url="https://example.com/resolved-fragment",
+    )
+    assert res_report.authors == ["Barbara Liskov"]
+    assert res_report.grounded_authors == ["Barbara Liskov"]
+    assert "https://example.com/authors/barbara" in res_profiles
+    assert not any(f.code == "author_unresolved_fragment" for f in res_report.findings)
+
+
+def test_deep_provenance_probes_same_as_with_ssrf_cap_and_budget():
+    fetched_urls: list[str] = []
+
+    async def validate_public(url: str) -> None:
+        if "127.0.0.1" in url:
+            raise ValueError("Private, loopback, or reserved network addresses are not allowed")
+
+    html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/org" />
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "Organization",
+          "name": "Acme Corp",
+          "url": "https://example.com/",
+          "sameAs": [
+            "https://www.wikidata.org/wiki/Q42",
+            "https://en.wikipedia.org/wiki/Broken_Page",
+            "https://github.com/ssrf-redirect",
+            "https://www.linkedin.com/company/capped-out"
+          ]
+        }
+        </script>
+      </head>
+    </html>
+    """
+    base_report, author_profiles = analyze_provenance(html, base_url="https://example.com/org")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        fetched_urls.append(url)
+        if url == "https://www.wikidata.org/wiki/Q42":
+            return httpx.Response(200)
+        if url == "https://en.wikipedia.org/wiki/Broken_Page":
+            return httpx.Response(404)
+        if url == "https://github.com/ssrf-redirect":
+            return httpx.Response(302, headers={"Location": "http://127.0.0.1/internal"})
+        return httpx.Response(200)
+
+    cfg = Settings(deep_max_same_as_checks=3)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await verify_provenance_deep(
+                client,
+                base_report,
+                "https://example.com/org",
+                author_profiles,
+                deadline=time.monotonic() + 5.0,
+                config=cfg,
+                validate_url=validate_public,
+            )
+
+    deep_report = asyncio.run(_run())
+    findings_by_code = {(f.code, f.target) for f in deep_report.findings}
+    assert ("same_as_unreachable", "https://en.wikipedia.org/wiki/Broken_Page") in findings_by_code
+    assert ("same_as_ssrf_blocked", "https://github.com/ssrf-redirect") in findings_by_code
+    assert any(f.code == "same_as_checks_capped" for f in deep_report.findings)
+    assert "https://www.linkedin.com/company/capped-out" not in fetched_urls
+    assert all("127.0.0.1" not in u for u in fetched_urls)
+
+    links_by_url = {link.url: link for link in deep_report.same_as_links}
+    assert links_by_url["https://www.wikidata.org/wiki/Q42"].reachable is True
+    assert links_by_url["https://www.wikidata.org/wiki/Q42"].status_code == 200
+    assert links_by_url["https://en.wikipedia.org/wiki/Broken_Page"].reachable is False
+    assert links_by_url["https://en.wikipedia.org/wiki/Broken_Page"].status_code == 404
+    assert links_by_url["https://github.com/ssrf-redirect"].reachable is False
+    assert links_by_url["https://www.linkedin.com/company/capped-out"].reachable is None
+
+    # Expired budget stops cleanly without probing sameAs
+    fetched_expired: list[str] = []
+
+    def handler_expired(request: httpx.Request) -> httpx.Response:
+        fetched_expired.append(str(request.url))
+        return httpx.Response(200)
+
+    async def _run_expired():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler_expired)) as client:
+            return await verify_provenance_deep(
+                client,
+                base_report,
+                "https://example.com/org",
+                author_profiles,
+                deadline=time.monotonic() - 1.0,
+                config=cfg,
+                validate_url=validate_public,
+            )
+
+    expired_report = asyncio.run(_run_expired())
+    assert fetched_expired == []
+    assert any(f.code == "provenance_deep_budget_exceeded" for f in expired_report.findings)
+
+
+

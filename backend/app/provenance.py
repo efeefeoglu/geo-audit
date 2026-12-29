@@ -13,7 +13,7 @@ from bs4 import BeautifulSoup
 
 from .config import Settings, settings
 from .http_links import parse_link_headers
-from .models import HreflangLink, ProvenanceReport, ValidationFinding
+from .models import HreflangLink, ProvenanceReport, SameAsLink, TopicEntity, ValidationFinding
 from .security import validate_public_url
 
 if TYPE_CHECKING:
@@ -69,6 +69,35 @@ _GENERIC_AUTHOR_NAMES = frozenset(
         "newsroom",
     }
 )
+
+_AUTHORITATIVE_SAME_AS_DOMAINS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("wikidata", ("wikidata.org",)),
+    ("wikipedia", ("wikipedia.org",)),
+    ("dbpedia", ("dbpedia.org",)),
+    ("orcid", ("orcid.org",)),
+    ("isni", ("isni.org",)),
+    ("viaf", ("viaf.org",)),
+    ("linkedin", ("linkedin.com",)),
+    ("github", ("github.com",)),
+    ("crunchbase", ("crunchbase.com",)),
+    ("ror", ("ror.org",)),
+    ("loc", ("id.loc.gov",)),
+)
+
+
+def classify_same_as_url(url: str) -> tuple[str | None, bool]:
+    """Deterministically classify a sameAs HTTP(S) URL by authoritative knowledge-graph domain."""
+    if not isinstance(url, str) or not url.strip():
+        return None, False
+    parts = urlsplit(url.strip())
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return None, False
+    host = parts.hostname.lower().rstrip(".")
+    for authority, suffixes in _AUTHORITATIVE_SAME_AS_DOMAINS:
+        for suffix in suffixes:
+            if host == suffix or host.endswith(f".{suffix}"):
+                return authority, True
+    return None, False
 
 
 def _is_jsonld_script_type(value: object) -> bool:
@@ -278,10 +307,12 @@ def _is_valid_grounding_ref(value: object, base_url: str = "") -> bool:
     cleaned = value.strip()
     if not cleaned or any(ch.isspace() for ch in cleaned):
         return False
+    if cleaned.startswith("#"):
+        return False
     parts = urlsplit(cleaned)
     if parts.scheme:
         return parts.scheme.lower() in {"http", "https"} and bool(parts.netloc)
-    if cleaned.startswith(("/", "#")) and base_url:
+    if cleaned.startswith("/") and base_url:
         return normalize_http_url(cleaned, base_url=base_url) is not None
     return False
 
@@ -299,6 +330,96 @@ def _extract_grounding_urls(value: object, base_url: str = "") -> Iterable[str]:
             yield normalized
 
 
+def _is_non_empty_prop_value(value: object) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, list):
+        return any(_is_non_empty_prop_value(item) for item in value)
+    if isinstance(value, dict):
+        return bool(value)
+    return True
+
+
+def _is_non_stub_node(node: Mapping[str, object]) -> bool:
+    return any(
+        key != "@id" and _is_non_empty_prop_value(val)
+        for key, val in node.items()
+    )
+
+
+def _merge_node_properties(target: dict[str, object], source: Mapping[str, object]) -> None:
+    for key, val in source.items():
+        if not _is_non_empty_prop_value(val):
+            continue
+        if key not in target:
+            target[key] = list(val) if isinstance(val, list) else val
+            continue
+        existing = target[key]
+        if existing == val:
+            continue
+        items = list(existing) if isinstance(existing, list) else [existing]
+        new_items = val if isinstance(val, list) else [val]
+        for item in new_items:
+            if _is_non_empty_prop_value(item) and item not in items:
+                items.append(item)
+        target[key] = items[0] if len(items) == 1 else items
+
+
+def _lookup_id_nodes_in_index(
+    ref_id: str,
+    id_index: Mapping[str, list[dict[str, object]]],
+    base_url: str = "",
+) -> list[dict[str, object]]:
+    cleaned = ref_id.strip()
+    if not cleaned:
+        return []
+    candidates: list[dict[str, object]] = []
+    seen_ptrs: set[int] = set()
+    keys = [cleaned]
+    if base_url and not cleaned.startswith("_:"):
+        resolved = normalize_http_url(cleaned, base_url=base_url)
+        if resolved and resolved not in keys:
+            keys.append(resolved)
+    for key in keys:
+        for node in id_index.get(key, ()):
+            ptr = id(node)
+            if ptr not in seen_ptrs:
+                seen_ptrs.add(ptr)
+                candidates.append(node)
+    return candidates
+
+
+def _build_merged_id_maps(
+    id_index: Mapping[str, list[dict[str, object]]],
+    base_url: str = "",
+) -> tuple[dict[str, list[str]], dict[str, dict[str, object]]]:
+    """Merge properties across all indexed dicts per @id so stubs never shadow full nodes."""
+    id_names: dict[str, list[str]] = {}
+    id_nodes: dict[str, dict[str, object]] = {}
+
+    for key in id_index:
+        nodes = _lookup_id_nodes_in_index(key, id_index, base_url=base_url)
+        merged: dict[str, object] = {}
+        names: list[str] = []
+        for node in nodes:
+            _merge_node_properties(merged, node)
+            node_name = node.get("name")
+            if isinstance(node_name, str):
+                _append_unique(names, node_name)
+            elif isinstance(node_name, list):
+                for item in node_name:
+                    if isinstance(item, str):
+                        _append_unique(names, item)
+        if merged:
+            id_nodes[key] = merged
+        if names:
+            id_names[key] = names
+
+    return id_names, id_nodes
+
+
 def _collect_id_names(
     value: object,
     id_names: dict[str, list[str]],
@@ -309,8 +430,9 @@ def _collect_id_names(
         node_name = value.get("name")
         if isinstance(node_id, str) and node_id.strip():
             cleaned_id = node_id.strip()
-            if id_nodes is not None and cleaned_id not in id_nodes:
-                id_nodes[cleaned_id] = value
+            if id_nodes is not None:
+                merged = id_nodes.setdefault(cleaned_id, {})
+                _merge_node_properties(merged, value)
             names = id_names.setdefault(cleaned_id, [])
             if isinstance(node_name, str):
                 _append_unique(names, node_name)
@@ -325,18 +447,58 @@ def _collect_id_names(
             _collect_id_names(child, id_names, id_nodes)
 
 
+def _lookup_merged_node(
+    node_id: str,
+    id_nodes: Mapping[str, Mapping[str, object]],
+    base_url: str = "",
+) -> Mapping[str, object] | None:
+    cleaned = node_id.strip()
+    if not cleaned:
+        return None
+    if cleaned in id_nodes:
+        return id_nodes[cleaned]
+    if base_url and not cleaned.startswith("_:"):
+        resolved = normalize_http_url(cleaned, base_url=base_url)
+        if resolved and resolved in id_nodes:
+            return id_nodes[resolved]
+    return None
+
+
 def _node_has_author_grounding(
     node: Mapping[str, object],
     id_nodes: Mapping[str, Mapping[str, object]],
     base_url: str = "",
+    *,
+    id_index: Mapping[str, list[dict[str, object]]] | None = None,
 ) -> bool:
     for field in ("url", "sameAs", "@id"):
         if _is_valid_grounding_ref(node.get(field), base_url=base_url):
             return True
     node_id = node.get("@id")
-    if isinstance(node_id, str) and node_id.strip() in id_nodes:
-        referenced = id_nodes[node_id.strip()]
-        if referenced is not node:
+    if isinstance(node_id, str) and node_id.strip():
+        cleaned_id = node_id.strip()
+        if cleaned_id.startswith("#"):
+            # Bare #fragment only grounds an author if the page-wide graph resolves
+            # the fragment to a non-stub node with url, sameAs, or an external HTTP @id.
+            if id_index is not None:
+                resolved_nodes = _lookup_id_nodes_in_index(cleaned_id, id_index, base_url=base_url)
+                non_stub_nodes = [n for n in resolved_nodes if _is_non_stub_node(n)]
+                if not non_stub_nodes:
+                    return False
+                for ref_node in non_stub_nodes:
+                    for field in ("url", "sameAs", "@id"):
+                        if _is_valid_grounding_ref(ref_node.get(field), base_url=base_url):
+                            return True
+                return False
+            referenced = _lookup_merged_node(cleaned_id, id_nodes, base_url=base_url)
+            if referenced is not None and _is_non_stub_node(referenced):
+                for field in ("url", "sameAs", "@id"):
+                    if _is_valid_grounding_ref(referenced.get(field), base_url=base_url):
+                        return True
+            return False
+
+        referenced = _lookup_merged_node(cleaned_id, id_nodes, base_url=base_url)
+        if referenced is not None and referenced is not node:
             for field in ("url", "sameAs", "@id"):
                 if _is_valid_grounding_ref(referenced.get(field), base_url=base_url):
                     return True
@@ -354,9 +516,9 @@ def _collect_author_profile_urls(
             for url in _extract_grounding_urls(value.get(field), base_url=base_url):
                 _append_unique(profile_urls, url)
         node_id = value.get("@id")
-        if isinstance(node_id, str) and node_id.strip() in id_nodes:
-            referenced = id_nodes[node_id.strip()]
-            if referenced is not value:
+        if isinstance(node_id, str) and node_id.strip():
+            referenced = _lookup_merged_node(node_id, id_nodes, base_url=base_url)
+            if referenced is not None and referenced is not value:
                 for field in ("url", "sameAs", "@id"):
                     for url in _extract_grounding_urls(referenced.get(field), base_url=base_url):
                         _append_unique(profile_urls, url)
@@ -365,7 +527,29 @@ def _collect_author_profile_urls(
             _collect_author_profile_urls(item, id_nodes, profile_urls, base_url=base_url)
 
 
-def _extract_party_names(value: object, id_names: Mapping[str, list[str]]) -> Iterable[str]:
+def _find_unresolved_author_fragments(
+    value: object,
+    id_index: Mapping[str, list[dict[str, object]]],
+    base_url: str = "",
+) -> Iterable[str]:
+    if isinstance(value, dict):
+        node_id = value.get("@id")
+        if isinstance(node_id, str) and node_id.strip().startswith("#"):
+            cleaned_id = node_id.strip()
+            if not _is_non_stub_node(value):
+                resolved_nodes = _lookup_id_nodes_in_index(cleaned_id, id_index, base_url=base_url)
+                if not any(_is_non_stub_node(n) for n in resolved_nodes):
+                    yield cleaned_id
+    elif isinstance(value, list):
+        for item in value:
+            yield from _find_unresolved_author_fragments(item, id_index, base_url=base_url)
+
+
+def _extract_party_names(
+    value: object,
+    id_names: Mapping[str, list[str]],
+    base_url: str = "",
+) -> Iterable[str]:
     if isinstance(value, str):
         if value.strip():
             yield value.strip()
@@ -382,11 +566,17 @@ def _extract_party_names(value: object, id_names: Mapping[str, list[str]]) -> It
                     yield item.strip()
         if not found_direct:
             node_id = value.get("@id")
-            if isinstance(node_id, str) and node_id.strip() in id_names:
-                yield from id_names[node_id.strip()]
+            if isinstance(node_id, str) and node_id.strip():
+                cleaned_id = node_id.strip()
+                if cleaned_id in id_names:
+                    yield from id_names[cleaned_id]
+                elif base_url and not cleaned_id.startswith("_:"):
+                    resolved = normalize_http_url(cleaned_id, base_url=base_url)
+                    if resolved and resolved in id_names:
+                        yield from id_names[resolved]
     elif isinstance(value, list):
         for item in value:
-            yield from _extract_party_names(item, id_names)
+            yield from _extract_party_names(item, id_names, base_url=base_url)
 
 
 def _extract_grounded_author_names(
@@ -394,13 +584,21 @@ def _extract_grounded_author_names(
     id_names: Mapping[str, list[str]],
     id_nodes: Mapping[str, Mapping[str, object]],
     base_url: str = "",
+    *,
+    id_index: Mapping[str, list[dict[str, object]]] | None = None,
 ) -> Iterable[str]:
     if isinstance(value, dict):
-        if _node_has_author_grounding(value, id_nodes, base_url=base_url):
-            yield from _extract_party_names(value, id_names)
+        if _node_has_author_grounding(value, id_nodes, base_url=base_url, id_index=id_index):
+            yield from _extract_party_names(value, id_names, base_url=base_url)
     elif isinstance(value, list):
         for item in value:
-            yield from _extract_grounded_author_names(item, id_names, id_nodes, base_url=base_url)
+            yield from _extract_grounded_author_names(
+                item,
+                id_names,
+                id_nodes,
+                base_url=base_url,
+                id_index=id_index,
+            )
 
 
 def _extract_first_iso_date(value: object) -> str | None:
@@ -726,7 +924,7 @@ def analyze_provenance(
         else None
     )
 
-    for tag in parsed_soup.find_all(["link", "meta", "a", "time", "script"]):
+    for tag in parsed_soup.find_all(["link", "meta", "a", "time"]):
         name = tag.name
         if name == "link":
             tokens = rel_tokens(tag.get("rel"))
@@ -796,33 +994,94 @@ def analyze_provenance(
         elif name == "time":
             if time_date is None:
                 time_date = parse_iso_date(tag.get("datetime"))
-        elif name == "script":
-            if _is_jsonld_script_type(tag.get("type")):
-                try:
-                    parsed = json.loads(tag.string or tag.get_text())
-                except (json.JSONDecodeError, TypeError):
-                    continue
-                id_names: dict[str, list[str]] = {}
-                id_nodes: dict[str, dict[str, object]] = {}
-                _collect_id_names(parsed, id_names, id_nodes)
-                _walk_jsonld_provenance(
-                    parsed,
+
+    unresolved_author_fragments: list[str] = []
+    malformed_same_as: list[str] = []
+    graph = getattr(extracted_metadata, "graph", None)
+    if graph is not None:
+        id_names, id_nodes = _build_merged_id_maps(graph.id_index, base_url=base_url)
+        for entity in graph.entities:
+            node = entity.node
+            node_id = node.get("@id")
+            if isinstance(node_id, str) and node_id.strip() and not node_id.strip().startswith("_:"):
+                _append_unique(entity_ids, node_id)
+
+            if "author" in node:
+                author_val = node["author"]
+                for name_val in _extract_party_names(author_val, id_names, base_url=base_url):
+                    _append_unique(jsonld_authors, name_val)
+                for name_val in _extract_grounded_author_names(
+                    author_val,
                     id_names,
                     id_nodes,
-                    jsonld_authors,
-                    jsonld_grounded_authors,
-                    author_profile_urls,
-                    publishers,
-                    same_as,
-                    entity_ids,
-                    jsonld_dates,
                     base_url=base_url,
-                    license_urls=license_urls,
-                    acquire_license_urls=acquire_license_urls,
-                    credit_texts=credit_texts,
-                    copyright_notices=copyright_notices,
-                    transcripts=transcripts,
-                    digital_source_types=digital_source_types,
+                    id_index=graph.id_index,
+                ):
+                    _append_unique(jsonld_grounded_authors, name_val)
+                _collect_author_profile_urls(
+                    author_val,
+                    id_nodes,
+                    author_profile_urls,
+                    base_url=base_url,
+                )
+                for frag in _find_unresolved_author_fragments(
+                    author_val,
+                    graph.id_index,
+                    base_url=base_url,
+                ):
+                    _append_unique(unresolved_author_fragments, frag)
+
+            if "publisher" in node:
+                for name_val in _extract_party_names(node["publisher"], id_names, base_url=base_url):
+                    _append_unique(publishers, name_val)
+
+            if jsonld_dates["published"] is None and "datePublished" in node:
+                jsonld_dates["published"] = _extract_first_iso_date(node["datePublished"])
+
+            if jsonld_dates["modified"] is None and "dateModified" in node:
+                jsonld_dates["modified"] = _extract_first_iso_date(node["dateModified"])
+
+            if "sameAs" in node:
+                same_as_val = node["sameAs"]
+                candidates = same_as_val if isinstance(same_as_val, list) else [same_as_val]
+                for candidate in candidates:
+                    raw_cand = (
+                        candidate.get("@id") or candidate.get("url")
+                        if isinstance(candidate, dict)
+                        else candidate
+                    )
+                    normalized = normalize_http_url(raw_cand)
+                    if normalized:
+                        _append_unique(same_as, normalized)
+                    elif isinstance(raw_cand, str) and raw_cand.strip():
+                        _append_unique(malformed_same_as, raw_cand.strip())
+                    elif raw_cand is not None and not isinstance(raw_cand, str):
+                        _append_unique(malformed_same_as, str(raw_cand))
+
+            if "license" in node:
+                _collect_jsonld_urls(node["license"], license_urls, base_url=base_url)
+
+            if "acquireLicensePage" in node:
+                _collect_jsonld_urls(
+                    node["acquireLicensePage"],
+                    acquire_license_urls,
+                    base_url=base_url,
+                )
+
+            if "creditText" in node:
+                _collect_jsonld_texts(node["creditText"], credit_texts)
+
+            if "copyrightNotice" in node:
+                _collect_jsonld_texts(node["copyrightNotice"], copyright_notices)
+
+            if "transcript" in node:
+                _collect_jsonld_texts(node["transcript"], transcripts)
+
+            if "digitalSourceType" in node:
+                _collect_jsonld_texts(
+                    node["digitalSourceType"],
+                    digital_source_types,
+                    dict_fields=("@id", "url", "name"),
                 )
 
     for parsed_link in parse_link_headers(headers, base_url=base_url):
@@ -921,6 +1180,14 @@ def analyze_provenance(
                 f"Generic placeholder author name detected: '{author}'.",
                 target=author,
             )
+
+    for frag in unresolved_author_fragments:
+        _add_finding(
+            "author_unresolved_fragment",
+            "warning",
+            f"Author @id '{frag}' is an unresolved local fragment with no defining entity.",
+            target=frag,
+        )
 
     if authors and not grounded_authors:
         _add_finding(
@@ -1092,6 +1359,64 @@ def analyze_provenance(
                 target=raw_date,
             )
 
+    self_targets = {
+        normalize_url_for_comparison(u)
+        for u in (base_url, canonical_url)
+        if u
+    }
+
+    same_as_links: list[SameAsLink] = []
+    authoritative_same_as: list[str] = []
+    same_as_authorities: list[str] = []
+    for raw_bad in malformed_same_as:
+        same_as_links.append(
+            SameAsLink(
+                url=raw_bad,
+                authority=None,
+                is_authoritative=False,
+                is_self_referential=False,
+                valid=False,
+                error="Malformed sameAs URL",
+            )
+        )
+        _add_finding(
+            "same_as_malformed",
+            "warning",
+            f"Malformed sameAs URL '{raw_bad}' is not a valid absolute HTTP(S) URL.",
+            target=raw_bad,
+        )
+
+    for url in same_as:
+        is_self = bool(self_targets) and normalize_url_for_comparison(url) in self_targets
+        authority, is_authoritative = classify_same_as_url(url)
+        same_as_links.append(
+            SameAsLink(
+                url=url,
+                authority=authority,
+                is_authoritative=is_authoritative and not is_self,
+                is_self_referential=is_self,
+                valid=True,
+            )
+        )
+        if is_self:
+            _add_finding(
+                "same_as_self_referential",
+                "warning",
+                f"Self-referential sameAs URL '{url}' points to the current page.",
+                target=url,
+            )
+        elif is_authoritative:
+            _append_unique(authoritative_same_as, url)
+            if authority:
+                _append_unique(same_as_authorities, authority)
+
+    topic_entities: list[TopicEntity] = list(
+        getattr(extracted_metadata.schema_report, "topic_entities", [])
+    )
+    entity_identifiers: list[str] = list(
+        getattr(extracted_metadata.schema_report, "entity_identifiers", [])
+    )
+
     canonical_ok = (
         canonical_url is not None
         and canonical_status not in ("missing", "cross_origin_mismatch")
@@ -1129,6 +1454,11 @@ def analyze_provenance(
         transcripts=transcripts,
         digital_source_types=digital_source_types,
         detected_formats=list(extracted_metadata.detected_formats),
+        authoritative_same_as=authoritative_same_as,
+        same_as_authorities=same_as_authorities,
+        same_as_links=same_as_links,
+        topic_entities=topic_entities,
+        entity_identifiers=entity_identifiers,
         issues=provenance_issues,
         findings=findings,
     )
@@ -1356,6 +1686,8 @@ async def verify_provenance_deep(
             deduped_profiles.append(raw_profile)
     profiles_to_check = deduped_profiles[: cfg.deep_max_author_profile_checks]
 
+    probed_cache: dict[str, tuple[bool, int | None, str | None, bool]] = {}
+
     if not budget_exceeded:
         for profile_url in profiles_to_check:
             remaining = _remaining_budget()
@@ -1377,6 +1709,7 @@ async def verify_provenance_deep(
                 budget_exceeded = True
                 break
             except ValueError as exc:
+                probed_cache[profile_url] = (False, None, str(exc), True)
                 _add_finding(
                     "author_profile_ssrf_blocked",
                     "error",
@@ -1385,6 +1718,7 @@ async def verify_provenance_deep(
                 )
                 continue
             except httpx.HTTPError as exc:
+                probed_cache[profile_url] = (False, None, str(exc), False)
                 _add_finding(
                     "author_profile_unreachable",
                     "warning",
@@ -1394,13 +1728,124 @@ async def verify_provenance_deep(
                 continue
 
             status_code = int(response.status_code)
-            if not (200 <= status_code < 300):
+            is_ok = 200 <= status_code < 300
+            probed_cache[profile_url] = (is_ok, status_code, None, False)
+            if not is_ok:
                 _add_finding(
                     "author_profile_unreachable",
                     "warning",
                     f"Author profile URL '{profile_url}' returned HTTP {status_code}.",
                     target=profile_url,
                 )
+
+    deduped_same_as: list[str] = []
+    for raw_same_as in report.same_as:
+        if not raw_same_as or raw_same_as in deduped_same_as:
+            continue
+        if normalize_url_for_comparison(raw_same_as) in self_targets:
+            continue
+        deduped_same_as.append(raw_same_as)
+
+    if len(deduped_same_as) > cfg.deep_max_same_as_checks:
+        _add_finding(
+            "same_as_checks_capped",
+            "info",
+            f"Checked {cfg.deep_max_same_as_checks} of {len(deduped_same_as)} external sameAs targets.",
+            target=final_url,
+            add_to_issues=False,
+        )
+    same_as_to_check = deduped_same_as[: cfg.deep_max_same_as_checks]
+
+    same_as_probe_results: dict[str, tuple[bool, int | None, str | None]] = {}
+    if not budget_exceeded:
+        for same_as_url in same_as_to_check:
+            if same_as_url in probed_cache:
+                is_ok, status_code, err, ssrf_blocked = probed_cache[same_as_url]
+                same_as_probe_results[same_as_url] = (is_ok, status_code, err)
+                if ssrf_blocked:
+                    _add_finding(
+                        "same_as_ssrf_blocked",
+                        "error",
+                        f"sameAs URL '{same_as_url}' blocked by SSRF guard: {err}",
+                        target=same_as_url,
+                    )
+                elif not is_ok:
+                    msg = (
+                        f"sameAs URL '{same_as_url}' returned HTTP {status_code}."
+                        if status_code is not None
+                        else f"sameAs URL '{same_as_url}' could not be reached: {err}"
+                    )
+                    _add_finding(
+                        "same_as_unreachable",
+                        "warning",
+                        msg,
+                        target=same_as_url,
+                    )
+                continue
+
+            remaining = _remaining_budget()
+            if remaining is not None and remaining <= 0:
+                budget_exceeded = True
+                break
+            try:
+                coro = _probe_url_reachability(
+                    client,
+                    same_as_url,
+                    validate_url=validate_url,
+                )
+                response = (
+                    await asyncio.wait_for(coro, timeout=remaining)
+                    if remaining is not None
+                    else await coro
+                )
+            except asyncio.TimeoutError:
+                budget_exceeded = True
+                break
+            except ValueError as exc:
+                same_as_probe_results[same_as_url] = (False, None, str(exc))
+                _add_finding(
+                    "same_as_ssrf_blocked",
+                    "error",
+                    f"sameAs URL '{same_as_url}' blocked by SSRF guard: {exc}",
+                    target=same_as_url,
+                )
+                continue
+            except httpx.HTTPError as exc:
+                same_as_probe_results[same_as_url] = (False, None, str(exc))
+                _add_finding(
+                    "same_as_unreachable",
+                    "warning",
+                    f"sameAs URL '{same_as_url}' could not be reached: {exc}",
+                    target=same_as_url,
+                )
+                continue
+
+            status_code = int(response.status_code)
+            is_ok = 200 <= status_code < 300
+            same_as_probe_results[same_as_url] = (is_ok, status_code, None)
+            if not is_ok:
+                _add_finding(
+                    "same_as_unreachable",
+                    "warning",
+                    f"sameAs URL '{same_as_url}' returned HTTP {status_code}.",
+                    target=same_as_url,
+                )
+
+    updated_same_as_links: list[SameAsLink] = []
+    for link in report.same_as_links:
+        if link.url in same_as_probe_results:
+            is_ok, status_code, err = same_as_probe_results[link.url]
+            updated_same_as_links.append(
+                link.model_copy(
+                    update={
+                        "reachable": is_ok,
+                        "status_code": status_code,
+                        "error": err,
+                    }
+                )
+            )
+        else:
+            updated_same_as_links.append(link)
 
     if budget_exceeded:
         _add_finding(
@@ -1414,5 +1859,6 @@ async def verify_provenance_deep(
         update={
             "issues": issues,
             "findings": findings,
+            "same_as_links": updated_same_as_links,
         }
     )

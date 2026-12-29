@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     deep_max_feeds_to_check: int = 10
     deep_max_hreflang_checks: int = 5
     deep_max_author_profile_checks: int = 5
+    deep_max_same_as_checks: int = 5
     max_sitemap_decompressed_bytes: int = 10_485_760
     max_feed_bytes: int = 2_000_000
     llms_max_links_to_check: int = 20

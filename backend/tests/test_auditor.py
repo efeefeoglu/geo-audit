@@ -184,7 +184,8 @@ def test_extract_schema_tracks_all_twelve_key_entities_and_required_properties()
     assert report.key_entities["FAQPage"] is True
     assert report.key_entities["Product"] is True
     assert report.key_entities["HowTo"] is False
-    assert report.passed is True
+    # Product is an incomplete primary content entity (missing 'offers'), so schema fails
+    assert report.passed is False
 
     checks = {check.entity_type: check for check in report.entity_checks}
     assert checks["Article"].complete is True
@@ -4349,6 +4350,100 @@ def test_run_audit_falls_back_to_html_when_content_type_is_missing(monkeypatch):
     assert report.content_structure.h1_count == 1
     assert report.javascript.rendering_available is True
     assert report.javascript.rendered_primary_heading_count == 1
+
+
+def test_run_audit_standard_mode_zero_same_as_requests_and_deep_mode_probes_same_as(monkeypatch):
+    raw_html = """
+    <html lang="en">
+      <head>
+        <title>Unified Entity Graph</title>
+        <meta name="description" content="Entity grounding audit test." />
+        <link rel="canonical" href="https://example.com/article" />
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "Article",
+          "headline": "Unified Entity Graph",
+          "author": {"@id": "https://example.com/#ada"},
+          "datePublished": "2025-05-01",
+          "about": {
+            "@type": "Thing",
+            "name": "Knowledge Graph",
+            "sameAs": "https://www.wikidata.org/wiki/Q33002955"
+          }
+        }
+        </script>
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "Person",
+          "@id": "https://example.com/#ada",
+          "name": "Ada Lovelace",
+          "url": "https://example.com/authors/ada",
+          "sameAs": "https://en.wikipedia.org/wiki/Broken_Ada"
+        }
+        </script>
+      </head>
+      <body>
+        <main>
+          <h1>Unified Entity Graph</h1>
+          <p>Deterministic entity disambiguation and knowledge-graph grounding verification.</p>
+        </main>
+      </body>
+    </html>
+    """
+    requested_urls: list[str] = []
+
+    async def allow_all(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return raw_html
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if url == "https://example.com/article":
+            return httpx.Response(200, headers={"content-type": "text/html"}, text=raw_html)
+        if url == "https://example.com/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        if url == "https://example.com/authors/ada":
+            return httpx.Response(200)
+        if url == "https://www.wikidata.org/wiki/Q33002955":
+            return httpx.Response(200)
+        if url == "https://en.wikipedia.org/wiki/Broken_Ada":
+            return httpx.Response(404)
+        return httpx.Response(404, text="Not Found")
+
+    original_async_client = httpx.AsyncClient
+
+    def mock_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_all)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", mock_async_client)
+
+    standard_report = asyncio.run(run_audit("https://example.com/article", depth="standard"))
+    assert standard_report.schema_org.passed is True
+    assert standard_report.provenance.authors == ["Ada Lovelace"]
+    assert standard_report.provenance.grounded_authors == ["Ada Lovelace"]
+    assert "wikidata" in standard_report.provenance.same_as_authorities
+    assert "wikipedia" in standard_report.provenance.same_as_authorities
+    assert len(standard_report.provenance.topic_entities) == 1
+    assert standard_report.provenance.topic_entities[0].name == "Knowledge Graph"
+    # Standard mode makes zero outbound requests to sameAs domains
+    assert not any("wikidata.org" in u or "wikipedia.org" in u for u in requested_urls)
+
+    requested_urls.clear()
+    deep_report = asyncio.run(run_audit("https://example.com/article", depth="deep"))
+    assert any("wikidata.org" in u for u in requested_urls)
+    assert any("wikipedia.org" in u for u in requested_urls)
+    assert any(
+        f.code == "same_as_unreachable" and f.target == "https://en.wikipedia.org/wiki/Broken_Ada"
+        for f in deep_report.provenance.findings
+    )
 
 
 
