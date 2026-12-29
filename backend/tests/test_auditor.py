@@ -1653,7 +1653,7 @@ def test_provenance_pass_rules_require_canonical_attribution_and_timestamp():
     assert valid_with_header_only_timestamp.passed is True
 
 
-def test_run_audit_and_api_endpoint_serialize_provenance_without_extra_requests(monkeypatch):
+def test_run_audit_and_api_endpoint_serialize_provenance_without_extra_requests(monkeypatch, tmp_path):
     requested_urls: list[str] = []
     page_html = '''
       <html>
@@ -1731,10 +1731,23 @@ def test_run_audit_and_api_endpoint_serialize_provenance_without_extra_requests(
         "https://example.com/.well-known/mcp/server-card.json",
     }
 
+    from app.config import settings
+    monkeypatch.delenv("VERCEL", raising=False)
+    monkeypatch.setattr(settings, "report_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "redis_rest_url", "")
+    monkeypatch.setattr(settings, "redis_rest_token", "")
+    monkeypatch.setattr(settings, "mcp_api_key", "test")
     client = TestClient(app)
     response = client.post("/api/audit", json={"url": "https://example.com/article"})
     assert response.status_code == 200
     payload = response.json()
+    lookup = client.post(
+        "/api/mcp",
+        headers={"Authorization": "Bearer test", "Accept": "application/json, text/event-stream"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": "get_report", "arguments": {"domain": "example.com"}}},
+    )
+    assert lookup.json()["result"]["structuredContent"] == payload
     for key in (
         "requested_url",
         "final_url",
