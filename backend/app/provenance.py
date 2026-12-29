@@ -12,6 +12,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from .config import Settings, settings
+from .http_links import parse_link_headers
 from .models import HreflangLink, ProvenanceReport, ValidationFinding
 from .security import validate_public_url
 
@@ -412,6 +413,24 @@ def _extract_first_iso_date(value: object) -> str | None:
     return parse_iso_date(value)
 
 
+def _collect_jsonld_urls(value: object, target: list[str], *, base_url: str = "") -> None:
+    if isinstance(value, str):
+        normalized = normalize_http_url(value, base_url=base_url)
+        if normalized:
+            _append_unique(target, normalized)
+    elif isinstance(value, dict):
+        for field_name in ("url", "@id"):
+            raw = value.get(field_name)
+            if isinstance(raw, str):
+                normalized = normalize_http_url(raw, base_url=base_url)
+                if normalized:
+                    _append_unique(target, normalized)
+                    break
+    elif isinstance(value, list):
+        for item in value:
+            _collect_jsonld_urls(item, target, base_url=base_url)
+
+
 def _walk_jsonld_provenance(
     value: object,
     id_names: Mapping[str, list[str]],
@@ -424,6 +443,8 @@ def _walk_jsonld_provenance(
     entity_ids: list[str],
     dates: dict[str, str | None],
     base_url: str = "",
+    license_urls: list[str] | None = None,
+    acquire_license_urls: list[str] | None = None,
 ) -> None:
     if isinstance(value, dict):
         node_id = value.get("@id")
@@ -465,6 +486,16 @@ def _walk_jsonld_provenance(
                 if normalized:
                     _append_unique(same_as, normalized)
 
+        if license_urls is not None and "license" in value:
+            _collect_jsonld_urls(value["license"], license_urls, base_url=base_url)
+
+        if acquire_license_urls is not None and "acquireLicensePage" in value:
+            _collect_jsonld_urls(
+                value["acquireLicensePage"],
+                acquire_license_urls,
+                base_url=base_url,
+            )
+
         for child in value.values():
             _walk_jsonld_provenance(
                 child,
@@ -478,6 +509,8 @@ def _walk_jsonld_provenance(
                 entity_ids,
                 dates,
                 base_url=base_url,
+                license_urls=license_urls,
+                acquire_license_urls=acquire_license_urls,
             )
     elif isinstance(value, list):
         for child in value:
@@ -493,6 +526,8 @@ def _walk_jsonld_provenance(
                 entity_ids,
                 dates,
                 base_url=base_url,
+                license_urls=license_urls,
+                acquire_license_urls=acquire_license_urls,
             )
 
 
@@ -524,10 +559,52 @@ def extract_hreflang_links_from_html(html: str, base_url: str = "") -> list[Href
     return links
 
 
+def extract_hreflang_links_from_headers(
+    headers: httpx.Headers | Mapping[str, str] | None,
+    base_url: str = "",
+) -> list[HreflangLink]:
+    links: list[HreflangLink] = []
+    seen: set[tuple[str, str]] = set()
+    for parsed in parse_link_headers(headers, base_url=base_url):
+        if "alternate" not in parsed.rel or not parsed.hreflangs:
+            continue
+        for raw_hreflang in parsed.hreflangs:
+            cleaned_hreflang = raw_hreflang.strip()
+            if not cleaned_hreflang:
+                continue
+            dedup_key = (cleaned_hreflang.lower(), parsed.url)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            links.append(
+                HreflangLink(
+                    hreflang=cleaned_hreflang,
+                    url=parsed.url,
+                    valid_tag=is_valid_bcp47(cleaned_hreflang, allow_x_default=True),
+                )
+            )
+    return links
+
+
+def extract_hreflang_links(
+    html: str,
+    base_url: str = "",
+    headers: httpx.Headers | Mapping[str, str] | None = None,
+) -> list[HreflangLink]:
+    links = extract_hreflang_links_from_html(html, base_url=base_url)
+    seen = {(link.hreflang.lower(), link.url) for link in links}
+    for link in extract_hreflang_links_from_headers(headers, base_url=base_url):
+        dedup_key = (link.hreflang.lower(), link.url)
+        if dedup_key not in seen:
+            seen.add(dedup_key)
+            links.append(link)
+    return links
+
+
 def analyze_provenance(
     html: str,
     base_url: str = "",
-    headers: Mapping[str, str] | None = None,
+    headers: httpx.Headers | Mapping[str, str] | None = None,
     *,
     soup: BeautifulSoup | None = None,
     extracted_metadata: "ExtractedMetadata | None" = None,
@@ -539,10 +616,12 @@ def analyze_provenance(
         extracted_metadata = extract_page_metadata(
             html,
             base_url=base_url,
+            headers=headers,
             soup=parsed_soup,
         )
 
-    canonical_url: str | None = None
+    html_canonicals: list[str] = []
+    header_canonicals: list[str] = []
     html_lang: str | None = None
     og_locale: str | None = None
     hreflang_links: list[HreflangLink] = []
@@ -555,6 +634,8 @@ def analyze_provenance(
     publishers: list[str] = []
     same_as: list[str] = []
     entity_ids: list[str] = []
+    license_urls: list[str] = []
+    acquire_license_urls: list[str] = []
     jsonld_dates: dict[str, str | None] = {"published": None, "modified": None}
     meta_published_date: str | None = None
     meta_modified_date: str | None = None
@@ -598,8 +679,14 @@ def analyze_provenance(
         name = tag.name
         if name == "link":
             tokens = rel_tokens(tag.get("rel"))
-            if canonical_url is None and "canonical" in tokens:
-                canonical_url = normalize_http_url(tag.get("href"), base_url=base_url)
+            if "canonical" in tokens:
+                resolved_canonical = normalize_http_url(tag.get("href"), base_url=base_url)
+                if resolved_canonical:
+                    html_canonicals.append(resolved_canonical)
+            if "license" in tokens:
+                resolved_license = normalize_http_url(tag.get("href"), base_url=base_url)
+                if resolved_license:
+                    _append_unique(license_urls, resolved_license)
             if "alternate" in tokens:
                 raw_hreflang = tag.get("hreflang")
                 if isinstance(raw_hreflang, str) and raw_hreflang.strip():
@@ -642,7 +729,8 @@ def analyze_provenance(
             ):
                 meta_modified_date = parse_iso_date(content)
         elif name == "a":
-            if "author" in rel_tokens(tag.get("rel")):
+            a_rel_tokens = rel_tokens(tag.get("rel"))
+            if "author" in a_rel_tokens:
                 author_text = tag.get_text(" ", strip=True)
                 _append_unique(html_authors, author_text)
                 resolved_author_href = normalize_http_url(tag.get("href"), base_url=base_url)
@@ -650,6 +738,10 @@ def analyze_provenance(
                     _append_unique(author_profile_urls, resolved_author_href)
                     if author_text:
                         _append_unique(html_grounded_authors, author_text)
+            if "license" in a_rel_tokens:
+                resolved_license = normalize_http_url(tag.get("href"), base_url=base_url)
+                if resolved_license:
+                    _append_unique(license_urls, resolved_license)
         elif name == "time":
             if time_date is None:
                 time_date = parse_iso_date(tag.get("datetime"))
@@ -674,7 +766,38 @@ def analyze_provenance(
                     entity_ids,
                     jsonld_dates,
                     base_url=base_url,
+                    license_urls=license_urls,
+                    acquire_license_urls=acquire_license_urls,
                 )
+
+    for parsed_link in parse_link_headers(headers, base_url=base_url):
+        if "canonical" in parsed_link.rel:
+            header_canonicals.append(parsed_link.url)
+        if "license" in parsed_link.rel:
+            _append_unique(license_urls, parsed_link.url)
+        if "alternate" in parsed_link.rel and parsed_link.hreflangs:
+            for raw_hreflang in parsed_link.hreflangs:
+                cleaned_hreflang = raw_hreflang.strip()
+                if not cleaned_hreflang:
+                    continue
+                dedup_key = (cleaned_hreflang.lower(), parsed_link.url)
+                if dedup_key not in seen_hreflang:
+                    seen_hreflang.add(dedup_key)
+                    valid_tag = is_valid_bcp47(cleaned_hreflang, allow_x_default=True)
+                    hreflang_links.append(
+                        HreflangLink(
+                            hreflang=cleaned_hreflang,
+                            url=parsed_link.url,
+                            valid_tag=valid_tag,
+                        )
+                    )
+                    if not valid_tag:
+                        _add_finding(
+                            "hreflang_invalid_tag",
+                            "warning",
+                            f"Invalid BCP-47 hreflang tag '{cleaned_hreflang}'.",
+                            target=parsed_link.url,
+                        )
 
     authors: list[str] = []
     for author in (
@@ -708,6 +831,12 @@ def analyze_provenance(
     for eid in extracted_metadata.structured_entity_ids:
         _append_unique(entity_ids, eid)
 
+    for lic_url in extracted_metadata.structured_license_urls:
+        _append_unique(license_urls, lic_url)
+
+    for acq_url in extracted_metadata.structured_acquire_license_urls:
+        _append_unique(acquire_license_urls, acq_url)
+
     for author in authors:
         if author.strip().lower() in _GENERIC_AUTHOR_NAMES:
             _add_finding(
@@ -724,6 +853,35 @@ def analyze_provenance(
             "Author names are present but none are grounded with a profile URL, sameAs, or @id reference.",
             target=base_url or None,
             add_to_issues=False,
+        )
+
+    distinct_canonicals: list[str] = []
+    seen_canonical_norms: set[str] = set()
+    for candidate in (*html_canonicals, *header_canonicals):
+        norm = normalize_url_for_comparison(candidate)
+        if norm not in seen_canonical_norms:
+            seen_canonical_norms.add(norm)
+            distinct_canonicals.append(candidate)
+
+    canonical_url: str | None = distinct_canonicals[0] if distinct_canonicals else None
+    has_canonical_conflict = len(distinct_canonicals) > 1
+    if has_canonical_conflict:
+        html_norms = {normalize_url_for_comparison(u) for u in html_canonicals}
+        header_norms = {normalize_url_for_comparison(u) for u in header_canonicals}
+        if html_norms and header_norms and html_norms != header_norms:
+            conflict_msg = (
+                f'Conflicting canonical declarations between HTML <link rel="canonical"> '
+                f"({html_canonicals[0]}) and HTTP Link header ({header_canonicals[0]})."
+            )
+        else:
+            conflict_msg = (
+                f"Multiple conflicting canonical URLs declared: {', '.join(distinct_canonicals)}."
+            )
+        _add_finding(
+            "canonical_conflict",
+            "error",
+            conflict_msg,
+            target=distinct_canonicals[1],
         )
 
     canonical_status, canonical_matches_final_url, canonical_issue = classify_canonical(
@@ -858,7 +1016,11 @@ def analyze_provenance(
                 target=raw_date,
             )
 
-    canonical_ok = canonical_url is not None and canonical_status not in ("missing", "cross_origin_mismatch")
+    canonical_ok = (
+        canonical_url is not None
+        and canonical_status not in ("missing", "cross_origin_mismatch")
+        and not has_canonical_conflict
+    )
     provenance_passed = bool(
         canonical_ok
         and (authors or publishers)
@@ -884,6 +1046,8 @@ def analyze_provenance(
         dates_valid=dates_valid,
         same_as=same_as,
         entity_ids=entity_ids,
+        license_urls=license_urls,
+        acquire_license_urls=acquire_license_urls,
         detected_formats=list(extracted_metadata.detected_formats),
         issues=provenance_issues,
         findings=findings,
@@ -1089,7 +1253,11 @@ async def verify_provenance_deep(
             continue
 
         target_final_url = str(response.url) if getattr(response, "url", None) is not None else target_url
-        return_links = extract_hreflang_links_from_html(target_html, base_url=target_final_url)
+        return_links = extract_hreflang_links(
+            target_html,
+            base_url=target_final_url,
+            headers=getattr(response, "headers", None),
+        )
         has_reciprocal = any(
             normalize_url_for_comparison(link.url) in self_targets
             for link in return_links

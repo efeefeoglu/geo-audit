@@ -257,6 +257,8 @@ class ProvenanceReport(BaseModel):
     dates_valid: bool = True
     same_as: list[str] = Field(default_factory=list)
     entity_ids: list[str] = Field(default_factory=list)
+    license_urls: list[str] = Field(default_factory=list)
+    acquire_license_urls: list[str] = Field(default_factory=list)
     detected_formats: list[str] = Field(default_factory=list)
     issues: list[str] = Field(default_factory=list)
     findings: list[ValidationFinding] = Field(default_factory=list)
@@ -286,6 +288,8 @@ class DiscoveryReport(BaseModel):
     sitemap_type: Literal["urlset", "sitemapindex"] | None = None
     url_count: int = 0
     latest_lastmod: str | None = None
+    lastmod_coverage: float | None = None
+    future_lastmod_count: int = 0
     sitemaps_checked: int = 0
     final_url_in_sitemap: bool | None = None
     feeds: list[FeedLink] = Field(default_factory=list)

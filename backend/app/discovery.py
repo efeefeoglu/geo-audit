@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 import zlib
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import BinaryIO, Literal
 from urllib.parse import urljoin, urlsplit
 
@@ -16,6 +16,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from .config import Settings, settings
+from .http_links import parse_link_headers
 from .models import DiscoveryReport, FeedLink, MarkdownAlternateLink, ValidationFinding
 from .provenance import normalize_url_for_comparison, rel_tokens
 from .security import validate_public_url
@@ -37,6 +38,8 @@ ACCEPTED_FEED_RESPONSE_MEDIA_TYPES = frozenset(
 MARKDOWN_MEDIA_TYPES = frozenset({"text/markdown", "text/x-markdown"})
 GZIP_MEDIA_TYPES = frozenset({"application/gzip", "application/x-gzip"})
 MAX_SITEMAP_REDIRECTS = 5
+SITEMAP_FUTURE_SKEW_HOURS = 24
+SITEMAP_STALE_DAYS = 365
 UNSAFE_XML_PATTERN = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _UNSAFE_XML_BYTES_PATTERN = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _GZIP_MAGIC = b"\x1f\x8b"
@@ -63,6 +66,10 @@ class SitemapScanResult:
     url_count: int = 0
     latest_lastmod: str | None = None
     latest_dt: datetime | None = None
+    lastmod_count: int = 0
+    invalid_lastmod_count: int = 0
+    future_lastmod_count: int = 0
+    latest_future_lastmod: str | None = None
     matched_target: bool = False
     child_sitemaps: list[str] = field(default_factory=list)
     error: str | None = None
@@ -211,6 +218,7 @@ def scan_sitemap_stream(
     max_decompressed_bytes: int | None = None,
     target_normalized_url: str | None = None,
     is_gzip: bool = False,
+    now: datetime | None = None,
 ) -> SitemapScanResult:
     """Stream-parse a plain or gzipped sitemap XML stream with bounded memory via ET.iterparse."""
     limit = (
@@ -224,12 +232,19 @@ def scan_sitemap_stream(
         is_gzip=is_gzip,
     )
 
+    current_now = now if now is not None else datetime.now(timezone.utc)
+    future_limit = current_now + timedelta(hours=SITEMAP_FUTURE_SKEW_HOURS)
+
     root_elem: ET.Element | None = None
     sitemap_type: Literal["urlset", "sitemapindex"] | None = None
     entry_tag: str | None = None
     url_count = 0
     latest_dt: datetime | None = None
     latest_raw: str | None = None
+    lastmod_count = 0
+    invalid_lastmod_count = 0
+    future_lastmod_count = 0
+    latest_future_lastmod: str | None = None
     matched_target = False
     child_sitemaps: list[str] = []
 
@@ -254,6 +269,7 @@ def scan_sitemap_stream(
 
             if event == "end" and entry_tag is not None and tag_name == entry_tag:
                 has_loc = False
+                entry_has_valid_lastmod = False
                 for field_elem in elem:
                     field_tag = _local_tag(field_elem.tag)
                     text = (field_elem.text or "").strip()
@@ -273,9 +289,20 @@ def scan_sitemap_stream(
                             child_sitemaps.append(text)
                     elif field_tag == "lastmod":
                         parsed_dt = _parse_lastmod(text)
-                        if parsed_dt is not None and (latest_dt is None or parsed_dt > latest_dt):
-                            latest_dt = parsed_dt
-                            latest_raw = text
+                        if parsed_dt is None:
+                            invalid_lastmod_count += 1
+                        else:
+                            entry_has_valid_lastmod = True
+                            if parsed_dt > future_limit:
+                                future_lastmod_count += 1
+                                if latest_future_lastmod is None:
+                                    latest_future_lastmod = text
+                            if latest_dt is None or parsed_dt > latest_dt:
+                                latest_dt = parsed_dt
+                                latest_raw = text
+
+                if has_loc and entry_has_valid_lastmod:
+                    lastmod_count += 1
 
                 elem.clear()
                 if root_elem is not None:
@@ -324,6 +351,10 @@ def scan_sitemap_stream(
         url_count=url_count,
         latest_lastmod=latest_raw,
         latest_dt=latest_dt,
+        lastmod_count=lastmod_count,
+        invalid_lastmod_count=invalid_lastmod_count,
+        future_lastmod_count=future_lastmod_count,
+        latest_future_lastmod=latest_future_lastmod,
         matched_target=matched_target,
         child_sitemaps=child_sitemaps,
     )
@@ -341,70 +372,98 @@ def parse_sitemap_xml(xml_text: str) -> tuple[bool, str | None, int, str | None,
     return result.valid, result.sitemap_type, result.url_count, result.latest_lastmod, result.error
 
 
-def extract_feeds(html: str, final_url: str) -> list[FeedLink]:
-    head = BeautifulSoup(html, "html.parser").head
-    if head is None:
-        return []
-
+def extract_feeds(
+    html: str,
+    final_url: str,
+    response_headers: httpx.Headers | Mapping[str, str] | None = None,
+) -> list[FeedLink]:
     feeds: list[FeedLink] = []
     seen_urls: set[str] = set()
-    for link in head.find_all("link"):
-        tokens = rel_tokens(link.get("rel"))
-        if "alternate" not in tokens:
-            continue
 
-        raw_type = link.get("type")
-        if not isinstance(raw_type, str):
+    head = BeautifulSoup(html, "html.parser").head if html else None
+    if head is not None:
+        for link in head.find_all("link"):
+            tokens = rel_tokens(link.get("rel"))
+            if "alternate" not in tokens:
+                continue
+
+            raw_type = link.get("type")
+            if not isinstance(raw_type, str):
+                continue
+            media_type = raw_type.split(";", 1)[0].strip().lower()
+            if media_type not in FEED_MEDIA_TYPES:
+                continue
+
+            raw_href = link.get("href")
+            if not isinstance(raw_href, str) or not raw_href.strip():
+                continue
+            resolved_url = urljoin(final_url, raw_href.strip())
+            if resolved_url in seen_urls:
+                continue
+            seen_urls.add(resolved_url)
+
+            raw_title = link.get("title")
+            title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+            feeds.append(FeedLink(url=resolved_url, type=media_type, title=title))
+
+    for parsed in parse_link_headers(response_headers, base_url=final_url):
+        if "alternate" not in parsed.rel or not parsed.type:
             continue
-        media_type = raw_type.split(";", 1)[0].strip().lower()
+        media_type = parsed.type.split(";", 1)[0].strip().lower()
         if media_type not in FEED_MEDIA_TYPES:
             continue
-
-        raw_href = link.get("href")
-        if not isinstance(raw_href, str) or not raw_href.strip():
+        if parsed.url in seen_urls:
             continue
-        resolved_url = urljoin(final_url, raw_href.strip())
-        if resolved_url in seen_urls:
-            continue
-        seen_urls.add(resolved_url)
-
-        raw_title = link.get("title")
-        title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
-        feeds.append(FeedLink(url=resolved_url, type=media_type, title=title))
+        seen_urls.add(parsed.url)
+        feeds.append(FeedLink(url=parsed.url, type=media_type, title=parsed.title))
 
     return feeds
 
 
-def extract_markdown_alternates(html: str, final_url: str) -> list[MarkdownAlternateLink]:
-    head = BeautifulSoup(html, "html.parser").head
-    if head is None:
-        return []
-
+def extract_markdown_alternates(
+    html: str,
+    final_url: str,
+    response_headers: httpx.Headers | Mapping[str, str] | None = None,
+) -> list[MarkdownAlternateLink]:
     links: list[MarkdownAlternateLink] = []
     seen_urls: set[str] = set()
-    for link in head.find_all("link"):
-        tokens = rel_tokens(link.get("rel"))
-        if "alternate" not in tokens:
-            continue
 
-        raw_type = link.get("type")
-        if not isinstance(raw_type, str):
+    head = BeautifulSoup(html, "html.parser").head if html else None
+    if head is not None:
+        for link in head.find_all("link"):
+            tokens = rel_tokens(link.get("rel"))
+            if "alternate" not in tokens:
+                continue
+
+            raw_type = link.get("type")
+            if not isinstance(raw_type, str):
+                continue
+            media_type = raw_type.split(";", 1)[0].strip().lower()
+            if media_type not in MARKDOWN_MEDIA_TYPES:
+                continue
+
+            raw_href = link.get("href")
+            if not isinstance(raw_href, str) or not raw_href.strip():
+                continue
+            resolved_url = urljoin(final_url, raw_href.strip())
+            if resolved_url in seen_urls:
+                continue
+            seen_urls.add(resolved_url)
+
+            raw_title = link.get("title")
+            title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+            links.append(MarkdownAlternateLink(url=resolved_url, type=media_type, title=title))
+
+    for parsed in parse_link_headers(response_headers, base_url=final_url):
+        if "alternate" not in parsed.rel or not parsed.type:
             continue
-        media_type = raw_type.split(";", 1)[0].strip().lower()
+        media_type = parsed.type.split(";", 1)[0].strip().lower()
         if media_type not in MARKDOWN_MEDIA_TYPES:
             continue
-
-        raw_href = link.get("href")
-        if not isinstance(raw_href, str) or not raw_href.strip():
+        if parsed.url in seen_urls:
             continue
-        resolved_url = urljoin(final_url, raw_href.strip())
-        if resolved_url in seen_urls:
-            continue
-        seen_urls.add(resolved_url)
-
-        raw_title = link.get("title")
-        title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
-        links.append(MarkdownAlternateLink(url=resolved_url, type=media_type, title=title))
+        seen_urls.add(parsed.url)
+        links.append(MarkdownAlternateLink(url=parsed.url, type=media_type, title=parsed.title))
 
     return links
 
@@ -477,6 +536,8 @@ def validate_feed_payload(
             return False, "feed_invalid_payload", "JSON Feed is missing required 'version' string."
         if not isinstance(items, list):
             return False, "feed_invalid_payload", "JSON Feed is missing required 'items' array."
+        if len(items) == 0:
+            return False, "feed_invalid_payload", "JSON Feed 'items' array is empty."
         return True, None, None
 
     if UNSAFE_XML_PATTERN.search(cleaned):
@@ -490,6 +551,15 @@ def validate_feed_payload(
     root_tag = _local_tag(root.tag)
     if root_tag not in {"rss", "feed", "rdf"}:
         return False, "feed_invalid_payload", f"Unsupported feed XML root element: <{root_tag}>."
+
+    expected_entry_tag = "entry" if root_tag == "feed" else "item"
+    has_entries = any(_local_tag(elem.tag) == expected_entry_tag for elem in root.iter())
+    if not has_entries:
+        return (
+            False,
+            "feed_invalid_payload",
+            f"Feed XML <{root_tag}> contains no <{expected_entry_tag}> elements.",
+        )
     return True, None, None
 
 
@@ -842,8 +912,12 @@ async def check_discovery(
     validate_url: UrlValidator = validate_public_url,
 ) -> DiscoveryReport:
     cfg = config if config is not None else settings
-    extracted_feeds = extract_feeds(raw_html, final_url)
-    markdown_alternates = extract_markdown_alternates(raw_html, final_url)
+    extracted_feeds = extract_feeds(raw_html, final_url, response_headers=response_headers)
+    markdown_alternates = extract_markdown_alternates(
+        raw_html,
+        final_url,
+        response_headers=response_headers,
+    )
     vary_accept = has_vary_accept(response_headers)
 
     max_feeds = cfg.deep_max_feeds_to_check if depth == "deep" else cfg.max_feeds_to_check
@@ -888,6 +962,11 @@ async def check_discovery(
     primary_sitemap_type: Literal["urlset", "sitemapindex"] | None = None
     urlset_url_count = 0
     fallback_index_count = 0
+    urlset_lastmod_count = 0
+    index_lastmod_count = 0
+    total_invalid_lastmod = 0
+    total_future_lastmod = 0
+    sample_future_lastmod: str | None = None
     latest_dt: datetime | None = None
     latest_lastmod: str | None = None
     first_error: str | None = None
@@ -915,12 +994,21 @@ async def check_discovery(
         incomplete_search = True
 
     def _merge_lastmod(scan: SitemapScanResult) -> None:
-        nonlocal latest_dt, latest_lastmod
+        nonlocal latest_dt, latest_lastmod, urlset_lastmod_count, index_lastmod_count
+        nonlocal total_invalid_lastmod, total_future_lastmod, sample_future_lastmod
         if scan.latest_dt is not None and (latest_dt is None or scan.latest_dt > latest_dt):
             latest_dt = scan.latest_dt
             latest_lastmod = scan.latest_lastmod
         elif latest_lastmod is None and scan.latest_lastmod is not None:
             latest_lastmod = scan.latest_lastmod
+        if scan.sitemap_type == "urlset":
+            urlset_lastmod_count += scan.lastmod_count
+        elif scan.sitemap_type == "sitemapindex":
+            index_lastmod_count += scan.lastmod_count
+        total_invalid_lastmod += scan.invalid_lastmod_count
+        total_future_lastmod += scan.future_lastmod_count
+        if sample_future_lastmod is None and scan.latest_future_lastmod is not None:
+            sample_future_lastmod = scan.latest_future_lastmod
 
     if depth == "standard":
         capped = len(deduped_sitemaps) > cfg.max_sitemaps_to_check
@@ -1140,6 +1228,71 @@ async def check_discovery(
         )
 
     total_url_count = urlset_url_count if urlset_url_count > 0 else fallback_index_count
+    effective_lastmod_count = urlset_lastmod_count if urlset_url_count > 0 else index_lastmod_count
+    lastmod_coverage: float | None = None
+
+    if sitemap_valid and total_url_count > 0:
+        lastmod_coverage = round(min(1.0, effective_lastmod_count / total_url_count), 3)
+        if total_future_lastmod > 0:
+            sample_suffix = f" (e.g., {sample_future_lastmod})" if sample_future_lastmod else ""
+            future_msg = (
+                f"Sitemap contains {total_future_lastmod} <lastmod> timestamp(s) more than "
+                f"{SITEMAP_FUTURE_SKEW_HOURS} hours in the future{sample_suffix}."
+            )
+            issues.append(future_msg)
+            findings.append(
+                ValidationFinding(
+                    code="sitemap_lastmod_in_future",
+                    severity="warning",
+                    message=future_msg,
+                    target=sample_future_lastmod or primary_sitemap_url,
+                )
+            )
+        if total_invalid_lastmod > 0:
+            invalid_msg = f"Sitemap contains {total_invalid_lastmod} invalid <lastmod> timestamp(s)."
+            issues.append(invalid_msg)
+            findings.append(
+                ValidationFinding(
+                    code="sitemap_lastmod_invalid",
+                    severity="warning",
+                    message=invalid_msg,
+                    target=primary_sitemap_url,
+                )
+            )
+        if effective_lastmod_count == 0:
+            findings.append(
+                ValidationFinding(
+                    code="sitemap_lastmod_missing",
+                    severity="warning",
+                    message="Sitemap entries do not include valid <lastmod> timestamps.",
+                    target=primary_sitemap_url,
+                )
+            )
+        elif effective_lastmod_count < total_url_count:
+            findings.append(
+                ValidationFinding(
+                    code="sitemap_lastmod_partial",
+                    severity="info",
+                    message=(
+                        f"Only {effective_lastmod_count} of {total_url_count} sitemap entries "
+                        "include valid <lastmod> timestamps."
+                    ),
+                    target=primary_sitemap_url,
+                )
+            )
+        if latest_dt is not None and latest_dt < datetime.now(timezone.utc) - timedelta(days=SITEMAP_STALE_DAYS):
+            findings.append(
+                ValidationFinding(
+                    code="sitemap_lastmod_stale",
+                    severity="warning",
+                    message=(
+                        f"Most recent sitemap <lastmod> ({latest_lastmod}) is older than "
+                        f"{SITEMAP_STALE_DAYS} days."
+                    ),
+                    target=primary_sitemap_url,
+                )
+            )
+
     passed = sitemap_valid and total_url_count > 0
     return DiscoveryReport(
         sitemap_url=primary_sitemap_url,
@@ -1149,6 +1302,8 @@ async def check_discovery(
         sitemap_type=primary_sitemap_type,
         url_count=total_url_count,
         latest_lastmod=latest_lastmod,
+        lastmod_coverage=lastmod_coverage,
+        future_lastmod_count=total_future_lastmod,
         sitemaps_checked=sitemaps_checked,
         final_url_in_sitemap=final_url_in_sitemap,
         feeds=feeds,

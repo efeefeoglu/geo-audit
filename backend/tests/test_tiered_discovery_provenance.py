@@ -83,22 +83,52 @@ def test_scan_sitemap_stream_rejects_gzip_zip_bomb_and_unsafe_xml():
 
 def test_validate_feed_payload_rss_atom_json_and_errors():
     ok_rss, code, err = validate_feed_payload(
-        '<?xml version="1.0"?><rss version="2.0"><channel><title>Blog</title></channel></rss>',
+        '<?xml version="1.0"?><rss version="2.0"><channel><title>Blog</title>'
+        "<item><title>Post 1</title><link>https://example.com/post-1</link></item>"
+        "</channel></rss>",
         "application/rss+xml",
     )
     assert (ok_rss, code, err) == (True, None, None)
 
     ok_atom, code, err = validate_feed_payload(
-        '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Atom</title></feed>',
+        '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Atom</title>'
+        "<entry><title>Entry 1</title><id>tag:example.com,2025:1</id></entry></feed>",
         "application/atom+xml",
     )
     assert (ok_atom, code, err) == (True, None, None)
 
     ok_json, code, err = validate_feed_payload(
-        json.dumps({"version": "https://jsonfeed.org/version/1.1", "title": "Feed", "items": []}),
+        json.dumps(
+            {
+                "version": "https://jsonfeed.org/version/1.1",
+                "title": "Feed",
+                "items": [{"id": "1", "title": "Item 1"}],
+            }
+        ),
         "application/feed+json",
     )
     assert (ok_json, code, err) == (True, None, None)
+
+    empty_rss, code, err = validate_feed_payload(
+        "<rss><channel/></rss>",
+        "application/rss+xml",
+    )
+    assert empty_rss is False
+    assert code == "feed_invalid_payload"
+
+    empty_atom, code, err = validate_feed_payload(
+        "<feed/>",
+        "application/atom+xml",
+    )
+    assert empty_atom is False
+    assert code == "feed_invalid_payload"
+
+    empty_json, code, err = validate_feed_payload(
+        json.dumps({"version": "https://jsonfeed.org/version/1.1", "title": "Feed", "items": []}),
+        "application/feed+json",
+    )
+    assert empty_json is False
+    assert code == "feed_invalid_payload"
 
     bad_xml, code, err = validate_feed_payload("<rss><channel><unclosed>", "application/rss+xml")
     assert bad_xml is False
@@ -202,7 +232,7 @@ def test_deep_discovery_nested_gzipped_sitemapindex_and_feed_payload_validation(
         if url == "https://example.com/rss.xml":
             return httpx.Response(
                 200,
-                text='<rss version="2.0"><channel><title>News</title></channel></rss>',
+                text='<rss version="2.0"><channel><title>News</title><item><title>Launch</title></item></channel></rss>',
                 headers={"Content-Type": "application/rss+xml"},
             )
         if url == "https://example.com/feed.json":
@@ -447,7 +477,7 @@ def test_api_audit_accepts_default_standard_and_deep_depth_modes(monkeypatch):
         if url == "https://example.com/rss.xml":
             return httpx.Response(
                 200,
-                text='<rss version="2.0"><channel><title>Feed</title></channel></rss>',
+                text='<rss version="2.0"><channel><title>Feed</title><item><title>Story</title></item></channel></rss>',
                 headers={"Content-Type": "application/rss+xml"},
             )
         return httpx.Response(404, text="Not found")
@@ -482,3 +512,318 @@ def test_api_audit_accepts_default_standard_and_deep_depth_modes(monkeypatch):
     # 3. Invalid depth rejected by Pydantic validation
     resp_invalid = client.post("/api/audit", json={"url": "https://example.com/en/story", "depth": "ultra"})
     assert resp_invalid.status_code == 422
+
+
+def test_http_links_parser_rfc8288_and_malformed_bounds():
+    from app.http_links import MAX_LINK_ENTRIES, parse_link_header_value, parse_link_headers
+
+    headers = httpx.Headers(
+        [
+            ("Link", '</en/post>; rel="canonical"'),
+            (
+                "Link",
+                '<https://example.com/rss.xml?a=1,2;b=3>; rel="alternate"; type="application/rss+xml; charset=utf-8"; title="News, \\"Daily\\"; Feed", '
+                '</es/post>; rel=alternate; hreflang="es-ES", '
+                '<javascript:alert(1)>; rel="license"',
+            ),
+        ]
+    )
+    parsed = parse_link_headers(headers, base_url="https://example.com/en/post")
+    assert len(parsed) == 3
+    assert parsed[0].url == "https://example.com/en/post"
+    assert "canonical" in parsed[0].rel
+    assert parsed[1].url == "https://example.com/rss.xml?a=1,2;b=3"
+    assert parsed[1].type == "application/rss+xml; charset=utf-8"
+    assert parsed[1].title == 'News, "Daily"; Feed'
+    assert parsed[2].url == "https://example.com/es/post"
+    assert parsed[2].hreflang == "es-ES"
+
+    # Mapping[str, str] case-insensitive lookup
+    dict_parsed = parse_link_headers(
+        {"LINK": '</license>; rel="license"'},
+        base_url="https://example.com/page",
+    )
+    assert len(dict_parsed) == 1
+    assert dict_parsed[0].url == "https://example.com/license"
+    assert "license" in dict_parsed[0].rel
+
+    # Malformed and oversized headers must not raise and remain bounded
+    malformed = parse_link_header_value(
+        'not-a-link, <https://example.com/ok>; rel="canonical"; title="unterminated, <https://example.com/never',
+        base_url="https://example.com/",
+    )
+    assert len(malformed) == 1
+    assert malformed[0].url == "https://example.com/ok"
+
+    huge = ", ".join(f'<https://example.com/p/{i}>; rel="alternate"' for i in range(500))
+    bounded = parse_link_header_value(huge, base_url="https://example.com/")
+    assert len(bounded) <= MAX_LINK_ENTRIES
+
+
+def test_provenance_http_link_canonical_hreflang_and_deep_reciprocal():
+    html = """
+    <html lang="en">
+      <head>
+        <meta name="author" content="Ada Lovelace" />
+        <meta property="article:published_time" content="2025-05-01" />
+      </head>
+      <body><p>Header-only canonical and hreflang.</p></body>
+    </html>
+    """
+    headers = httpx.Headers(
+        [
+            ("Link", '</en/article>; rel="canonical"'),
+            ("Link", '</en/article>; rel="alternate"; hreflang="en"'),
+            ("Link", '</es/article>; rel="alternate"; hreflang="es"'),
+        ]
+    )
+    report, profiles = analyze_provenance(
+        html,
+        base_url="https://example.com/en/article",
+        headers=headers,
+    )
+    assert report.passed is True
+    assert report.canonical_url == "https://example.com/en/article"
+    assert report.canonical_status == "match"
+    assert not any(f.code == "canonical_missing" for f in report.findings)
+    assert {(h.hreflang, h.url) for h in report.hreflang_links} == {
+        ("en", "https://example.com/en/article"),
+        ("es", "https://example.com/es/article"),
+    }
+
+    async def allow_public(url: str) -> None:
+        return None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://example.com/es/article":
+            # Reciprocal hreflang declared ONLY in HTTP Link header
+            return httpx.Response(
+                200,
+                text='<html lang="es"><head></head><body>Hola</body></html>',
+                headers={
+                    "Content-Type": "text/html",
+                    "Link": '<https://example.com/en/article>; rel="alternate"; hreflang="en"',
+                },
+            )
+        return httpx.Response(404)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await verify_provenance_deep(
+                client,
+                report,
+                "https://example.com/en/article",
+                profiles,
+                validate_url=allow_public,
+            )
+
+    deep_report = asyncio.run(_run())
+    assert not any(f.code == "hreflang_missing_reciprocal" for f in deep_report.findings)
+
+
+def test_provenance_duplicate_and_conflicting_canonicals():
+    # 1. Duplicate conflicting HTML canonicals
+    dup_html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/article-a" />
+        <link rel="canonical" href="https://example.com/article-b" />
+        <meta name="author" content="Jane Doe" />
+        <meta property="article:published_time" content="2025-05-01" />
+      </head>
+    </html>
+    """
+    rep_dup, _ = analyze_provenance(dup_html, base_url="https://example.com/article-a")
+    assert rep_dup.passed is False
+    assert any(f.code == "canonical_conflict" and f.severity == "error" for f in rep_dup.findings)
+    assert any("conflicting canonical" in issue.lower() for issue in rep_dup.issues)
+
+    # 2. Mismatch between HTML canonical and HTTP Link canonical
+    mismatch_html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/article-a" />
+        <meta name="author" content="Jane Doe" />
+        <meta property="article:published_time" content="2025-05-01" />
+      </head>
+    </html>
+    """
+    rep_mismatch, _ = analyze_provenance(
+        mismatch_html,
+        base_url="https://example.com/article-a",
+        headers={"Link": '<https://example.com/article-other>; rel="canonical"'},
+    )
+    assert rep_mismatch.passed is False
+    assert any(f.code == "canonical_conflict" and f.severity == "error" for f in rep_mismatch.findings)
+
+    # 3. Trailing-slash-equivalent HTML and HTTP Link canonicals should NOT conflict
+    rep_equiv, _ = analyze_provenance(
+        mismatch_html,
+        base_url="https://example.com/article-a",
+        headers={"Link": '<https://example.com/article-a/>; rel="canonical"'},
+    )
+    assert rep_equiv.passed is True
+    assert not any(f.code == "canonical_conflict" for f in rep_equiv.findings)
+
+
+def test_provenance_license_extraction_all_sources():
+    html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/licensed-work" />
+        <link rel="license" href="https://creativecommons.org/licenses/by/4.0/" />
+        <meta name="author" content="Jane Doe" />
+        <meta property="article:published_time" content="2025-05-01" />
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "Article",
+            "headline": "Licensed Work",
+            "author": {"@type": "Person", "name": "Jane Doe"},
+            "datePublished": "2025-05-01",
+            "license": {"@type": "CreativeWork", "url": "https://example.com/licenses/jsonld"},
+            "acquireLicensePage": "https://example.com/licensing/acquire"
+          }
+        </script>
+      </head>
+      <body>
+        <a rel="license" href="/terms/content-license">Content License</a>
+      </body>
+    </html>
+    """
+    headers = {"Link": '<https://example.com/licenses/http-header>; rel="license"'}
+    report, _ = analyze_provenance(
+        html,
+        base_url="https://example.com/licensed-work",
+        headers=headers,
+    )
+    assert set(report.license_urls) == {
+        "https://creativecommons.org/licenses/by/4.0/",
+        "https://example.com/terms/content-license",
+        "https://example.com/licenses/jsonld",
+        "https://example.com/licenses/http-header",
+    }
+    assert report.acquire_license_urls == ["https://example.com/licensing/acquire"]
+
+
+def test_discovery_http_link_feeds_and_markdown_alternates():
+    sitemap_xml = (
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        f'<url><loc>https://example.com/docs/intro</loc><lastmod>{datetime.now(timezone.utc).strftime("%Y-%m-%d")}</lastmod></url>'
+        "</urlset>"
+    )
+    headers = httpx.Headers(
+        [
+            ("Link", '</feeds/main.xml>; rel="alternate"; type="application/rss+xml"; title="Header RSS"'),
+            ("Link", '</docs/intro.md>; rel="alternate"; type="text/markdown"; title="Markdown Docs"'),
+        ]
+    )
+
+    async def allow_public(url: str) -> None:
+        return None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://example.com/sitemap.xml":
+            return httpx.Response(200, text=sitemap_xml)
+        if url == "https://example.com/feeds/main.xml":
+            return httpx.Response(
+                200,
+                text='<rss version="2.0"><channel><title>Header RSS</title><item><title>Post</title></item></channel></rss>',
+                headers={"Content-Type": "application/rss+xml"},
+            )
+        return httpx.Response(404)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await check_discovery(
+                client,
+                "https://example.com/",
+                "https://example.com/docs/intro",
+                "<html><body>No head links</body></html>",
+                [],
+                response_headers=headers,
+                depth="deep",
+                validate_url=allow_public,
+            )
+
+    report = asyncio.run(_run())
+    assert len(report.feeds) == 1
+    assert report.feeds[0].url == "https://example.com/feeds/main.xml"
+    assert report.feeds[0].title == "Header RSS"
+    assert report.feeds[0].reachable is True
+    assert len(report.markdown_alternates) == 1
+    assert report.markdown_alternates[0].url == "https://example.com/docs/intro.md"
+    assert report.markdown_alternates[0].title == "Markdown Docs"
+
+
+def test_sitemap_lastmod_validation_future_missing_invalid_stale_and_valid():
+    future_date = (datetime.now(timezone.utc) + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fresh_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    sitemap_future_and_invalid = (
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        f"<url><loc>https://example.com/a</loc><lastmod>{future_date}</lastmod></url>"
+        "<url><loc>https://example.com/b</loc><lastmod>not-a-date</lastmod></url>"
+        "</urlset>"
+    )
+    sitemap_missing = (
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        "<url><loc>https://example.com/a</loc></url>"
+        "</urlset>"
+    )
+    sitemap_stale = (
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        "<url><loc>https://example.com/a</loc><lastmod>2020-01-01</lastmod></url>"
+        "</urlset>"
+    )
+    sitemap_valid = (
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        f"<url><loc>https://example.com/a</loc><lastmod>{fresh_date}</lastmod></url>"
+        "</urlset>"
+    )
+
+    async def allow_public(url: str) -> None:
+        return None
+
+    async def _run_sitemap(xml_body: str):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == "https://example.com/sitemap.xml":
+                return httpx.Response(200, text=xml_body)
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await check_discovery(
+                client,
+                "https://example.com/",
+                "https://example.com/a",
+                "<html><head></head></html>",
+                [],
+                validate_url=allow_public,
+            )
+
+    rep_future = asyncio.run(_run_sitemap(sitemap_future_and_invalid))
+    assert rep_future.passed is True
+    assert rep_future.future_lastmod_count == 1
+    assert rep_future.lastmod_coverage == 0.5
+    future_codes = {f.code for f in rep_future.findings}
+    assert "sitemap_lastmod_in_future" in future_codes
+    assert "sitemap_lastmod_invalid" in future_codes
+    assert "sitemap_lastmod_partial" in future_codes
+
+    rep_missing = asyncio.run(_run_sitemap(sitemap_missing))
+    assert rep_missing.passed is True
+    assert rep_missing.lastmod_coverage == 0.0
+    assert any(f.code == "sitemap_lastmod_missing" for f in rep_missing.findings)
+
+    rep_stale = asyncio.run(_run_sitemap(sitemap_stale))
+    assert rep_stale.passed is True
+    assert rep_stale.lastmod_coverage == 1.0
+    assert any(f.code == "sitemap_lastmod_stale" for f in rep_stale.findings)
+
+    rep_valid = asyncio.run(_run_sitemap(sitemap_valid))
+    assert rep_valid.passed is True
+    assert rep_valid.lastmod_coverage == 1.0
+    assert rep_valid.future_lastmod_count == 0
+    assert not any(f.code.startswith("sitemap_lastmod_") for f in rep_valid.findings)
+

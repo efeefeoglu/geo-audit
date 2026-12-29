@@ -1140,6 +1140,7 @@ def _analyze_page_metadata_with_profiles(
     extracted = extract_page_metadata(
         html,
         base_url=base_url,
+        headers=headers,
         rendered_html=rendered_html,
         soup=soup,
     )
@@ -1708,11 +1709,16 @@ async def check_markdown_delivery(
     final_url: str,
     raw_html: str,
     *,
+    response_headers: httpx.Headers | Mapping[str, str] | None = None,
     content_structure: ContentStructureReport | None = None,
     html_headings: Sequence[tuple[int, str]] | None = None,
     config: Settings | None = None,
 ) -> MarkdownDeliveryReport:
-    alternate_links = extract_markdown_alternates(raw_html, final_url)
+    alternate_links = extract_markdown_alternates(
+        raw_html,
+        final_url,
+        response_headers=response_headers,
+    )
     try:
         await validate_public_url(final_url)
         try:
@@ -2042,6 +2048,7 @@ async def run_audit(
             client,
             final_url,
             raw_html,
+            response_headers=raw_response.headers,
             content_structure=content_structure,
             html_headings=raw_snapshot.primary_headings,
         )
