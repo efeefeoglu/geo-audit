@@ -14,13 +14,15 @@ from markdown_it import MarkdownIt
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
-from protego import Protego
 
 from .ai_policy import (
     AI_AGENT_CATEGORIES,
     build_ai_policy_report,
+    parse_ai_txt,
     parse_content_signals_from_headers,
     parse_content_signals_from_robots,
+    parse_content_usage_from_headers,
+    parse_content_usage_from_robots,
     parse_tdm_from_headers,
     parse_tdm_from_html,
     parse_tdmrep_json,
@@ -46,6 +48,7 @@ from .metadata_extractor import (
 )
 from .models import (
     AIPolicyReport,
+    AITxtReport,
     AgentRule,
     AuditResponse,
     ContentStructureReport,
@@ -432,6 +435,7 @@ async def _check_robots_with_text(
     waf_detected = bool(barriers)
     page_directives = _parse_page_directives(response_headers, html, response_history=history_list)
     header_content_signals, header_malformed_content_signals = parse_content_signals_from_headers(response_headers)
+    header_content_usage, header_malformed_content_usage = parse_content_usage_from_headers(response_headers)
     header_tdm, _ = parse_tdm_from_headers(response_headers, base_url=target_url)
     meta_tdm, _ = parse_tdm_from_html(html, base_url=target_url)
     tdm_signals = [sig for sig in (header_tdm, meta_tdm) if sig is not None]
@@ -442,25 +446,29 @@ async def _check_robots_with_text(
         robots_content_signals, robots_malformed_content_signals = parse_content_signals_from_robots(cleaned_text)
         content_signals = [*header_content_signals, *robots_content_signals]
         malformed_content_signals = [*header_malformed_content_signals, *robots_malformed_content_signals]
-        protego_parser = Protego.parse(cleaned_text)
-        rule_inspector = RobotsTxtParser(cleaned_text)
+        robots_content_usage, robots_malformed_content_usage = parse_content_usage_from_robots(
+            cleaned_text,
+            target_url=target_url,
+        )
+        content_usage = [*header_content_usage, *robots_content_usage]
+        malformed_content_usage = [*header_malformed_content_usage, *robots_malformed_content_usage]
+        parser = RobotsTxtParser(cleaned_text)
         agents: list[AgentRule] = []
         for agent in AI_AGENTS:
-            allowed = protego_parser.can_fetch(target_url, agent)
-            match = rule_inspector.evaluate(agent, target_url)
-            matched_rule = match.matched_rule if match.allowed == allowed else None
-            matched_group = match.matched_group if match.allowed == allowed else None
+            match = parser.evaluate(agent, target_url)
             agents.append(
                 AgentRule(
                     agent=agent,
-                    status="allowed" if allowed else "blocked",
+                    status="allowed" if match.allowed else "blocked",
                     category=AI_AGENT_CATEGORIES[agent],
-                    matched_rule=matched_rule,
-                    matched_group=matched_group,
+                    matched_rule=match.matched_rule,
+                    matched_group=match.matched_group,
+                    crawl_delay=match.crawl_delay,
                 )
             )
         agents = _attach_live_probe_status(agents, crawler_probes)
-        sitemaps = [entry.strip() for entry in protego_parser.sitemaps if entry and entry.strip()]
+        sitemaps = [entry.strip() for entry in parser.sitemaps if entry and entry.strip()]
+        crawl_delays = parser.crawl_delays
         passed, search_passed, training_passed = _evaluate_robots_pass(
             agents,
             page_directives,
@@ -476,9 +484,13 @@ async def _check_robots_with_text(
                 evaluated_url=target_url,
                 search_passed=search_passed,
                 training_passed=training_passed,
+                crawl_delay=crawl_delays.get("*"),
+                crawl_delays=crawl_delays,
                 page_directives=page_directives,
                 content_signals=content_signals,
                 malformed_content_signals=malformed_content_signals,
+                content_usage=content_usage,
+                malformed_content_usage=malformed_content_usage,
                 tdm_signals=tdm_signals,
                 tdm_reservation=tdm_reservation,
                 tdm_policy_url=tdm_policy_url,
@@ -507,6 +519,8 @@ async def _check_robots_with_text(
                 page_directives=page_directives,
                 content_signals=header_content_signals,
                 malformed_content_signals=header_malformed_content_signals,
+                content_usage=header_content_usage,
+                malformed_content_usage=header_malformed_content_usage,
                 tdm_signals=tdm_signals,
                 tdm_reservation=tdm_reservation,
                 tdm_policy_url=tdm_policy_url,
@@ -519,7 +533,8 @@ async def _check_robots_with_text(
             None,
         )
     except httpx.HTTPStatusError as exc:
-        if exc.response.status_code == 404:
+        status_code = exc.response.status_code
+        if 400 <= status_code <= 499:
             agents = _attach_live_probe_status(
                 [
                     AgentRule(agent=agent, status="allowed", category=AI_AGENT_CATEGORIES[agent])
@@ -545,6 +560,8 @@ async def _check_robots_with_text(
                     page_directives=page_directives,
                     content_signals=header_content_signals,
                     malformed_content_signals=header_malformed_content_signals,
+                    content_usage=header_content_usage,
+                    malformed_content_usage=header_malformed_content_usage,
                     tdm_signals=tdm_signals,
                     tdm_reservation=tdm_reservation,
                     tdm_policy_url=tdm_policy_url,
@@ -552,6 +569,39 @@ async def _check_robots_with_text(
                     redirect_hops=redirect_hops,
                     waf_detected=waf_detected,
                     waf_barriers=barriers,
+                ),
+                None,
+            )
+        if 500 <= status_code <= 599:
+            agents = _attach_live_probe_status(
+                [
+                    AgentRule(agent=agent, status="blocked", category=AI_AGENT_CATEGORIES[agent])
+                    for agent in AI_AGENTS
+                ],
+                crawler_probes,
+            )
+            return (
+                RobotsReport(
+                    url=url,
+                    found=False,
+                    passed=False,
+                    agents=agents,
+                    evaluated_url=target_url,
+                    search_passed=False,
+                    training_passed=False,
+                    page_directives=page_directives,
+                    content_signals=header_content_signals,
+                    malformed_content_signals=header_malformed_content_signals,
+                    content_usage=header_content_usage,
+                    malformed_content_usage=header_malformed_content_usage,
+                    tdm_signals=tdm_signals,
+                    tdm_reservation=tdm_reservation,
+                    tdm_policy_url=tdm_policy_url,
+                    redirect_count=len(redirect_hops),
+                    redirect_hops=redirect_hops,
+                    waf_detected=waf_detected,
+                    waf_barriers=barriers,
+                    error=f"HTTP {status_code}",
                 ),
                 None,
             )
@@ -571,6 +621,8 @@ async def _check_robots_with_text(
                 page_directives=page_directives,
                 content_signals=header_content_signals,
                 malformed_content_signals=header_malformed_content_signals,
+                content_usage=header_content_usage,
+                malformed_content_usage=header_malformed_content_usage,
                 tdm_signals=tdm_signals,
                 tdm_reservation=tdm_reservation,
                 tdm_policy_url=tdm_policy_url,
@@ -578,7 +630,7 @@ async def _check_robots_with_text(
                 redirect_hops=redirect_hops,
                 waf_detected=waf_detected,
                 waf_barriers=barriers,
-                error=f"HTTP {exc.response.status_code}",
+                error=f"HTTP {status_code}",
             ),
             None,
         )
@@ -1410,6 +1462,40 @@ async def fetch_tdmrep_file(
             error="tdmrep.json exceeded max_response_bytes",
         )
     return parse_tdmrep_json(text, final_url, final_tdmrep_url)
+
+
+async def fetch_ai_txt_file(
+    client: httpx.AsyncClient,
+    root: str,
+    final_url: str,
+) -> AITxtReport:
+    ai_txt_url = urljoin(root, "ai.txt")
+    try:
+        await validate_public_url(ai_txt_url)
+        response, text, _, truncated = await _get_text(client, ai_txt_url, validate_redirects=True)
+        final_ai_txt_url = str(response.url)
+        if final_ai_txt_url != ai_txt_url:
+            await validate_public_url(final_ai_txt_url)
+    except ValueError as exc:
+        return AITxtReport(url=ai_txt_url, found=False, valid=False, error=str(exc))
+    except httpx.HTTPStatusError as exc:
+        return AITxtReport(
+            url=ai_txt_url,
+            found=False,
+            valid=False,
+            error=f"HTTP {exc.response.status_code}",
+        )
+    except httpx.HTTPError as exc:
+        return AITxtReport(url=ai_txt_url, found=False, valid=False, error=str(exc))
+
+    if truncated:
+        return AITxtReport(
+            url=final_ai_txt_url,
+            found=True,
+            valid=False,
+            error="ai.txt exceeded max_response_bytes",
+        )
+    return parse_ai_txt(text, final_url, final_ai_txt_url)
 
 
 def _normalize_heading_text(text: str) -> str:
@@ -2350,6 +2436,7 @@ async def run_audit(
         llms_tasks = [check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt")]
         javascript_task = _javascript_with_snapshot()
         tdmrep_task = fetch_tdmrep_file(client, root, final_url)
+        ai_txt_task = fetch_ai_txt_file(client, root, final_url)
         markdown_task = check_markdown_delivery(
             client,
             final_url,
@@ -2371,6 +2458,7 @@ async def run_audit(
             llms_full_txt,
             (javascript, rendered_html, rendered_snapshot),
             tdmrep_file,
+            ai_txt_file,
             markdown_delivery,
             (crawler_probes, probe_parity_passed),
         ) = await asyncio.gather(
@@ -2378,6 +2466,7 @@ async def run_audit(
             *llms_tasks,
             javascript_task,
             tdmrep_task,
+            ai_txt_task,
             markdown_task,
             crawler_probes_task,
         )
@@ -2399,6 +2488,7 @@ async def run_audit(
             robots_text=robots_text,
             robots_report=robots,
             tdmrep_file=tdmrep_file,
+            ai_txt_file=ai_txt_file,
         )
 
         schema_report, provenance_report, author_profile_urls = _analyze_page_metadata_with_profiles(

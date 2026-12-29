@@ -1183,7 +1183,7 @@ def test_check_robots_handles_404_and_http_or_network_errors():
     assert r500.search_passed is False
     assert r500.training_passed is False
     assert r500.error == "HTTP 500"
-    assert all(rule.status == "unknown" for rule in r500.agents)
+    assert all(rule.status == "blocked" for rule in r500.agents)
 
     assert rnet.found is False
     assert rnet.passed is False
@@ -1527,6 +1527,7 @@ def test_run_audit_and_api_endpoint_serialize_provenance_without_extra_requests(
         "https://example.com/llms.txt",
         "https://example.com/llms-full.txt",
         "https://example.com/.well-known/tdmrep.json",
+        "https://example.com/ai.txt",
     }
 
     client = TestClient(app)
@@ -1982,15 +1983,17 @@ def test_plain_http_403_still_returns_502_and_normal_page_has_no_waf_false_posit
     assert report.crawl_access.passed is True
 
 
-def test_check_robots_uses_protego_for_rfc9309_regressions(monkeypatch):
+def test_check_robots_uses_robots_txt_parser_without_protego(monkeypatch):
+    assert not hasattr(auditor, "Protego")
+
     parse_calls: list[str] = []
-    original_parse = auditor.Protego.parse
+    original_init = auditor.RobotsTxtParser.__init__
 
-    def spy_parse(content: str):
+    def spy_init(self, content: str = ""):
         parse_calls.append(content)
-        return original_parse(content)
+        original_init(self, content)
 
-    monkeypatch.setattr(auditor.Protego, "parse", staticmethod(spy_parse))
+    monkeypatch.setattr(auditor.RobotsTxtParser, "__init__", spy_init)
 
     robots_txt = (
         "\ufeffUser-agent: *\n"
@@ -2018,22 +2021,144 @@ def test_check_robots_uses_protego_for_rfc9309_regressions(monkeypatch):
 
     docs_by_agent = {rule.agent: rule for rule in docs_report.agents}
     assert docs_by_agent["OAI-SearchBot"].status == "allowed"
+    assert docs_by_agent["OAI-SearchBot"].matched_rule == "Allow: /docs/"
+    assert docs_by_agent["OAI-SearchBot"].matched_group == "*"
     assert docs_by_agent["GPTBot"].status == "allowed"
     assert docs_report.sitemaps == ["https://example.com/sitemap.xml"]
     assert docs_report.passed is True
 
     pdf_by_agent = {rule.agent: rule for rule in pdf_report.agents}
     assert pdf_by_agent["OAI-SearchBot"].status == "blocked"
+    assert pdf_by_agent["OAI-SearchBot"].matched_rule == "Disallow: /*.pdf$"
     assert pdf_by_agent["GPTBot"].status == "blocked"
     assert pdf_report.passed is False
 
     # Disallow: /*.pdf$ (7 octets) overrides Allow: /docs/ (6 octets) for exact .pdf end
     docs_pdf_by_agent = {rule.agent: rule for rule in docs_pdf_report.agents}
     assert docs_pdf_by_agent["GPTBot"].status == "blocked"
+    assert docs_pdf_by_agent["GPTBot"].matched_rule == "Disallow: /*.pdf$"
 
     # End anchor '$' does not match when a query string follows .pdf, so Allow: /docs/ wins
     docs_pdf_query_by_agent = {rule.agent: rule for rule in docs_pdf_query_report.agents}
     assert docs_pdf_query_by_agent["GPTBot"].status == "allowed"
+    assert docs_pdf_query_by_agent["GPTBot"].matched_rule == "Allow: /docs/"
+
+
+def test_check_robots_rfc9309_4xx_and_5xx_status_codes():
+    async def _fetch_status(code: int):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(code, text=f"Status {code}")
+
+        async with _mock_client(handler) as client:
+            return await check_robots(client, "https://example.com/docs/guide")
+
+    async def _run():
+        results_4xx = [await _fetch_status(code) for code in (401, 403, 404, 410)]
+        results_5xx = [await _fetch_status(code) for code in (500, 502, 503)]
+        return results_4xx, results_5xx
+
+    results_4xx, results_5xx = asyncio.run(_run())
+
+    for report in results_4xx:
+        assert report.found is False
+        assert report.passed is True
+        assert report.search_passed is True
+        assert report.training_passed is True
+        assert report.error is None
+        assert all(rule.status == "allowed" for rule in report.agents)
+
+    for code, report in zip((500, 502, 503), results_5xx, strict=True):
+        assert report.found is False
+        assert report.passed is False
+        assert report.search_passed is False
+        assert report.training_passed is False
+        assert report.error == f"HTTP {code}"
+        assert all(rule.status == "blocked" for rule in report.agents)
+
+
+def test_check_robots_over_512_kib_and_crawl_delay_reporting():
+    from app.robots_parser import MAX_ROBOTS_BYTES
+
+    header = (
+        "User-agent: *\n"
+        "Crawl-delay: 3\n"
+        "Allow: /docs/\n\n"
+        "User-agent: GPTBot\n"
+        "Crawl-delay: 15\n"
+        "Disallow: /docs/\n\n"
+    )
+    padding_line = "# " + ("a" * 1000) + "\n"
+    repetitions = (MAX_ROBOTS_BYTES // len(padding_line.encode("utf-8"))) + 5
+    # Rule after 512 KiB must be ignored consistently by the single parser
+    robots_txt = header + (padding_line * repetitions) + "User-agent: *\nDisallow: /docs/\n"
+    assert len(robots_txt.encode("utf-8")) > MAX_ROBOTS_BYTES
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=robots_txt)
+
+    async def _run():
+        async with _mock_client(handler) as client:
+            return await check_robots(client, "https://example.com/docs/guide")
+
+    report = asyncio.run(_run())
+    assert report.found is True
+    assert report.crawl_delay == 3.0
+    assert report.crawl_delays == {"*": 3.0, "GPTBot": 15.0}
+
+    by_agent = {rule.agent: rule for rule in report.agents}
+    assert by_agent["OAI-SearchBot"].status == "allowed"
+    assert by_agent["OAI-SearchBot"].matched_rule == "Allow: /docs/"
+    assert by_agent["OAI-SearchBot"].matched_group == "*"
+    assert by_agent["OAI-SearchBot"].crawl_delay == 3.0
+
+    assert by_agent["GPTBot"].status == "blocked"
+    assert by_agent["GPTBot"].matched_rule == "Disallow: /docs/"
+    assert by_agent["GPTBot"].matched_group == "GPTBot"
+    assert by_agent["GPTBot"].crawl_delay == 15.0
+
+
+def test_fetch_ai_txt_file_valid_ssrf_and_truncation(monkeypatch):
+    async def check_public(url: str) -> None:
+        if "127.0.0.1" in url:
+            raise ValueError("Private, loopback, or reserved network addresses are not allowed")
+
+    monkeypatch.setattr(auditor, "validate_public_url", check_public)
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text="User-agent: *\nAllow: /\nContent-Usage: train-ai=n, search=y\nUser-agent: GPTBot\nDisallow: /\n",
+        )
+
+    def redirect_private_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "http://127.0.0.1/ai.txt"})
+
+    def oversized_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="User-agent: *\nAllow: /\n" + ("# pad\n" * 500))
+
+    async def _run():
+        async with _mock_client(ok_handler) as c_ok:
+            ok = await auditor.fetch_ai_txt_file(c_ok, "https://example.com/", "https://example.com/docs")
+        async with _mock_client(redirect_private_handler) as c_ssrf:
+            ssrf = await auditor.fetch_ai_txt_file(c_ssrf, "https://example.com/", "https://example.com/docs")
+        monkeypatch.setattr(auditor.settings, "max_response_bytes", 64)
+        async with _mock_client(oversized_handler) as c_big:
+            big = await auditor.fetch_ai_txt_file(c_big, "https://example.com/", "https://example.com/docs")
+        return ok, ssrf, big
+
+    ok_report, ssrf_report, big_report = asyncio.run(_run())
+    assert ok_report.found is True
+    assert ok_report.valid is True
+    assert ok_report.matched_agents["GPTBot"] == "blocked"
+    assert ok_report.matched_agents["OAI-SearchBot"] == "allowed"
+    assert ok_report.usage_preferences["*"] == {"search": "allowed", "ai_train": "blocked"}
+
+    assert ssrf_report.found is False
+    assert ssrf_report.error == "Private, loopback, or reserved network addresses are not allowed"
+
+    assert big_report.found is True
+    assert big_report.valid is False
+    assert big_report.error == "ai.txt exceeded max_response_bytes"
 
 
 def test_run_audit_manual_redirect_validates_every_hop_and_populates_crawl_access(monkeypatch):
@@ -2657,15 +2782,16 @@ def test_api_audit_populates_passive_signals_on_robots_and_discovery_without_ext
         }
     ]
 
-    # Exact outbound requests including bounded feed reachability probe and bounded crawler probes
+    # Exact outbound requests including /ai.txt, bounded feed reachability probe, and bounded crawler probes
     probe_count = len(auditor.settings.crawler_probe_agents)
     requested_urls = [url for url, _ in requests_made]
-    assert len(requests_made) == 8 + probe_count
+    assert len(requests_made) == 9 + probe_count
     assert requested_urls.count("https://example.com/robots.txt") == 1
     assert requested_urls.count("https://example.com/sitemap.xml") == 1
     assert requested_urls.count("https://example.com/llms.txt") == 1
     assert requested_urls.count("https://example.com/llms-full.txt") == 1
     assert requested_urls.count("https://example.com/.well-known/tdmrep.json") == 1
+    assert requested_urls.count("https://example.com/ai.txt") == 1
     assert requested_urls.count("https://example.com/feed.xml") == 1
     assert requested_urls.count("https://example.com/docs/page") == 2 + probe_count
 

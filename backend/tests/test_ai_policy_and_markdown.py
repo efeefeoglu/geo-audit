@@ -1103,3 +1103,207 @@ def test_deep_verification_isolates_third_party_failures_and_flags_truncated_neg
     assert "Connection refused" in (report.markdown_delivery.alternate_verifications[0].error or "")
 
 
+# ---------------------------------------------------------------------------
+# IETF Content-Usage, /ai.txt, per-agent conflicts, and unknown dimensions
+# ---------------------------------------------------------------------------
+
+
+def test_content_usage_headers_and_robots_directives_and_malformed():
+    from app.ai_policy import (
+        parse_content_usage_from_headers,
+        parse_content_usage_from_robots,
+    )
+
+    headers = httpx.Headers(
+        [
+            ("Content-Usage", "bots=n, search=y"),
+            ("Content-Usage", "train-genai=n, ai-output=y, invalid=maybe, baretoken"),
+        ]
+    )
+    header_directives, header_malformed = parse_content_usage_from_headers(headers)
+    assert len(header_directives) == 1
+    assert header_directives[0].source == "http_header"
+    assert header_directives[0].preferences == {
+        "bots": "n",
+        "search": "y",
+        "train-genai": "n",
+        "ai-output": "y",
+    }
+    assert header_malformed == ["invalid=maybe", "baretoken"]
+
+    robots_txt = (
+        "Content-Usage: train-ai=n\n"
+        "User-agent: *\n"
+        "Content-Usage: train-ai=n, search=y\n"
+        "Content-Usage: /docs/ ai-output=y\n"
+        "Content-Usage: /admin/ search=n\n"
+        "User-agent: GPTBot\n"
+        "Content-Usage: bots=n, bad=x\n"
+    )
+    robots_directives, robots_malformed = parse_content_usage_from_robots(
+        robots_txt,
+        target_url="https://example.com/docs/guide",
+    )
+    assert any("Orphan Content-Usage" in item for item in robots_malformed)
+    assert "bad=x" in robots_malformed
+    # /admin/ directive should not match /docs/guide
+    assert all(d.path != "/admin/" for d in robots_directives)
+
+    report = build_ai_policy_report(
+        final_url="https://example.com/docs/guide",
+        response_headers={"Content-Usage": "bots=n, search=y, ai-output=y"},
+        html="",
+        robots_text="User-agent: *\nAllow: /\nContent-Usage: train-ai=n, search=y\nUser-agent: GPTBot\nDisallow: /\n",
+        robots_report=_make_robots_report(found=True, blocked_agents={"GPTBot"}),
+        tdmrep_file=_missing_tdmrep(),
+    )
+    assert report.has_policy_declarations is True
+    assert len(report.content_usage) == 2
+    assert report.malformed_content_usage == []
+    assert report.conflicts == []
+    assert report.passed is True
+
+    by_agent = {p.agent: p for p in report.effective_policies}
+    assert by_agent["OAI-SearchBot"].search == "allowed"
+    assert by_agent["OAI-SearchBot"].ai_train == "blocked"
+    assert by_agent["OAI-SearchBot"].ai_input == "allowed"
+    assert "content_usage:http_header" in by_agent["OAI-SearchBot"].sources
+
+
+def test_ai_txt_parsing_and_effective_policies():
+    from app.ai_policy import parse_ai_txt
+
+    ai_txt_body = (
+        "# Site AI policy\n"
+        "User-agent: *\n"
+        "Allow: /docs/\n"
+        "Training: no\n"
+        "Search: yes\n"
+        "User-agent: GPTBot\n"
+        "Disallow: /\n"
+    )
+    ai_txt_report = parse_ai_txt(
+        ai_txt_body,
+        target_url="https://example.com/docs/guide",
+        url="https://example.com/ai.txt",
+    )
+    assert ai_txt_report.found is True
+    assert ai_txt_report.valid is True
+    assert ai_txt_report.matched_agents["OAI-SearchBot"] == "allowed"
+    assert ai_txt_report.matched_agents["GPTBot"] == "blocked"
+    assert ai_txt_report.usage_preferences["*"] == {"ai_train": "blocked", "search": "allowed"}
+
+    report = build_ai_policy_report(
+        final_url="https://example.com/docs/guide",
+        response_headers={},
+        html="",
+        robots_text=None,
+        robots_report=_make_robots_report(found=False),
+        tdmrep_file=_missing_tdmrep(),
+        ai_txt_file=ai_txt_report,
+    )
+    assert report.ai_txt is not None
+    assert report.ai_txt.found is True
+    assert report.ai_txt.valid is True
+    assert report.has_policy_declarations is True
+    assert report.passed is True
+
+    by_agent = {p.agent: p for p in report.effective_policies}
+    assert by_agent["OAI-SearchBot"].search == "allowed"
+    assert by_agent["OAI-SearchBot"].ai_train == "blocked"
+    assert by_agent["OAI-SearchBot"].ai_input == "unknown"
+    assert "ai.txt" in by_agent["OAI-SearchBot"].sources
+    assert by_agent["GPTBot"].ai_train == "blocked"
+    assert by_agent["GPTBot"].search == "blocked"
+
+    html_disguised = parse_ai_txt(
+        "<!doctype html><html><body>Not found</body></html>",
+        target_url="https://example.com/",
+        url="https://example.com/ai.txt",
+    )
+    assert html_disguised.found is True
+    assert html_disguised.valid is False
+    assert "HTML" in (html_disguised.error or "")
+
+
+def test_selective_bot_block_and_waf_barrier_do_not_raise_false_conflicts():
+    from app.models import WafBarrier
+
+    # 1. Blocking a single training crawler (GPTBot) must NOT conflict with wildcard
+    # Content-Signal, Content-Usage, or W3C TDM declarations.
+    selective_robots = _make_robots_report(
+        found=True,
+        search_passed=True,
+        training_passed=False,
+        blocked_agents={"GPTBot"},
+    )
+    selective_report = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={
+            "Content-Signal": "search=yes, ai-train=yes",
+            "Content-Usage": "search=y, train-ai=y",
+            "TDM-Reservation": "0",
+        },
+        html="",
+        robots_text="User-agent: *\nAllow: /\nUser-agent: GPTBot\nDisallow: /\n",
+        robots_report=selective_robots,
+        tdmrep_file=_missing_tdmrep(),
+    )
+    assert selective_report.conflicts == []
+    assert selective_report.passed is True
+
+    # 2. A WAF barrier (causing search_passed=False and training_passed=False even though
+    # robots.txt allows all agents) must NOT raise false robots.txt conflicts.
+    waf_robots = _make_robots_report(found=True, search_passed=True, training_passed=True)
+    waf_robots = waf_robots.model_copy(
+        update={
+            "passed": False,
+            "search_passed": False,
+            "training_passed": False,
+            "waf_detected": True,
+            "waf_barriers": [
+                WafBarrier(
+                    provider="cloudflare",
+                    signal_type="status_code",
+                    signal="cf-mitigated",
+                    status_code=403,
+                )
+            ],
+        }
+    )
+    waf_report = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={
+            "Content-Signal": "search=yes, ai-train=yes",
+            "Content-Usage": "search=y, train-ai=y",
+            "TDM-Reservation": "0",
+        },
+        html="",
+        robots_text="User-agent: *\nAllow: /\n",
+        robots_report=waf_robots,
+        tdmrep_file=_missing_tdmrep(),
+    )
+    assert waf_report.conflicts == []
+    assert waf_report.passed is True
+
+
+def test_404_robots_without_usage_policy_marks_dimensions_unknown():
+    robots_404 = _make_robots_report(found=False, search_passed=True, training_passed=True)
+    report = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={},
+        html="",
+        robots_text=None,
+        robots_report=robots_404,
+        tdmrep_file=_missing_tdmrep(),
+    )
+    assert report.has_policy_declarations is False
+    assert report.passed is True
+    for policy in report.effective_policies:
+        assert policy.crawl == "allowed"
+        assert policy.search == "unknown"
+        assert policy.ai_train == "unknown"
+        assert policy.ai_input == "unknown"
+
+
+

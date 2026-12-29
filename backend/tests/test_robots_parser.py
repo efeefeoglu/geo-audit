@@ -223,3 +223,64 @@ def test_redos_resilience_with_adversarial_wildcards():
 
     assert result.allowed is True
     assert elapsed < 0.2, f"Matcher took too long ({elapsed:.3f}s)"
+
+
+def test_crawl_delay_exact_and_wildcard_groups_and_invalid_values():
+    robots_txt = (
+        "User-agent: *\n"
+        "Crawl-delay: 2.5\n"
+        "Allow: /\n\n"
+        "User-agent: GPTBot\n"
+        "Crawl-delay: 10\n"
+        "Disallow: /private/\n\n"
+        "User-agent: ClaudeBot\n"
+        "Disallow: /secret/\n\n"
+        "User-agent: PerplexityBot\n"
+        "Crawl-delay: -5\n"
+        "Crawl-delay: not-a-number\n"
+        "Crawl-delay: nan\n"
+        "Crawl-delay: inf\n"
+        "Allow: /\n"
+    )
+    parser = RobotsTxtParser(robots_txt)
+
+    assert parser.crawl_delays == {"*": 2.5, "GPTBot": 10.0}
+    assert parser.crawl_delay("GPTBot") == 10.0
+    assert parser.crawl_delay("OAI-SearchBot") == 2.5
+    # Exact group without Crawl-delay overrides '*' and does not inherit wildcard delay
+    assert parser.crawl_delay("ClaudeBot") is None
+    # Invalid / negative / non-finite Crawl-delay values are ignored
+    assert parser.crawl_delay("PerplexityBot") is None
+
+    gpt_res = parser.evaluate("GPTBot", "https://example.com/public")
+    assert gpt_res.allowed is True
+    assert gpt_res.matched_group == "GPTBot"
+    assert gpt_res.crawl_delay == 10.0
+
+    oai_res = parser.evaluate("OAI-SearchBot", "https://example.com/public")
+    assert oai_res.allowed is True
+    assert oai_res.matched_group == "*"
+    assert oai_res.crawl_delay == 2.5
+
+    claude_res = parser.evaluate("ClaudeBot", "https://example.com/public")
+    assert claude_res.allowed is True
+    assert claude_res.matched_group == "ClaudeBot"
+    assert claude_res.crawl_delay is None
+
+
+def test_robots_over_512_kib_truncates_consistently():
+    from app.robots_parser import MAX_ROBOTS_BYTES
+
+    header = "User-agent: *\nAllow: /docs/\n"
+    # Pad past 512 KiB with comments so trailing Disallow is beyond MAX_ROBOTS_BYTES
+    padding_line = "# " + ("x" * 1000) + "\n"
+    repetitions = (MAX_ROBOTS_BYTES // len(padding_line.encode("utf-8"))) + 5
+    robots_txt = header + (padding_line * repetitions) + "Disallow: /docs/\n"
+    assert len(robots_txt.encode("utf-8")) > MAX_ROBOTS_BYTES
+
+    parser = RobotsTxtParser(robots_txt)
+    res = parser.evaluate("OAI-SearchBot", "https://example.com/docs/guide")
+    assert res.allowed is True
+    assert res.matched_rule == "Allow: /docs/"
+    assert res.matched_group == "*"
+

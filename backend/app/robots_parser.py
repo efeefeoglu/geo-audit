@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -33,6 +34,7 @@ class RobotsMatchResult:
     allowed: bool
     matched_rule: str | None = None
     matched_group: str | None = None
+    crawl_delay: float | None = None
 
 
 def _normalize_percent_encoding(value: str) -> str:
@@ -150,6 +152,7 @@ class RobotsTxtParser:
     def __init__(self, content: str = "") -> None:
         self._groups: dict[str, list[RobotsRule]] = {}
         self._group_display_names: dict[str, str] = {}
+        self._crawl_delays: dict[str, float] = {}
         self._sitemaps: list[str] = []
         if content:
             self.parse(content)
@@ -158,9 +161,25 @@ class RobotsTxtParser:
     def sitemaps(self) -> list[str]:
         return list(self._sitemaps)
 
+    @property
+    def crawl_delays(self) -> dict[str, float]:
+        return {
+            self._group_display_names[agent_key]: delay
+            for agent_key, delay in self._crawl_delays.items()
+        }
+
+    def crawl_delay(self, user_agent: str) -> float | None:
+        agent_token = _normalize_agent_token(user_agent).lower()
+        if agent_token and agent_token in self._groups:
+            return self._crawl_delays.get(agent_token)
+        if "*" in self._groups:
+            return self._crawl_delays.get("*")
+        return None
+
     def parse(self, content: str) -> None:
         self._groups.clear()
         self._group_display_names.clear()
+        self._crawl_delays.clear()
         self._sitemaps.clear()
 
         raw_bytes = content.encode("utf-8", errors="replace")
@@ -237,7 +256,19 @@ class RobotsTxtParser:
                 total_rules += 1
                 continue
 
-            # Other directives (e.g. Crawl-delay) end the consecutive User-agent header block
+            if field_lower == "crawl-delay":
+                if current_agents:
+                    seen_rule_in_group = True
+                    try:
+                        delay = float(value)
+                    except ValueError:
+                        delay = None
+                    if delay is not None and math.isfinite(delay) and delay >= 0:
+                        for agent_key in current_agents:
+                            self._crawl_delays[agent_key] = delay
+                continue
+
+            # Other directives end the consecutive User-agent header block
             if current_agents:
                 seen_rule_in_group = True
 
@@ -251,12 +282,18 @@ class RobotsTxtParser:
             group_key = "*"
 
         if group_key is None:
-            return RobotsMatchResult(allowed=True, matched_rule=None, matched_group=None)
+            return RobotsMatchResult(allowed=True, matched_rule=None, matched_group=None, crawl_delay=None)
 
         matched_group = self._group_display_names[group_key]
+        group_delay = self._crawl_delays.get(group_key)
         rules = self._groups[group_key]
         if not rules:
-            return RobotsMatchResult(allowed=True, matched_rule=None, matched_group=matched_group)
+            return RobotsMatchResult(
+                allowed=True,
+                matched_rule=None,
+                matched_group=matched_group,
+                crawl_delay=group_delay,
+            )
 
         target_path = _extract_target_path(target_url)
         best_rule: RobotsRule | None = None
@@ -272,12 +309,18 @@ class RobotsTxtParser:
                 best_rule = rule
 
         if best_rule is None:
-            return RobotsMatchResult(allowed=True, matched_rule=None, matched_group=matched_group)
+            return RobotsMatchResult(
+                allowed=True,
+                matched_rule=None,
+                matched_group=matched_group,
+                crawl_delay=group_delay,
+            )
 
         return RobotsMatchResult(
             allowed=best_rule.directive == "allow",
             matched_rule=best_rule.rule_text,
             matched_group=matched_group,
+            crawl_delay=group_delay,
         )
 
     def can_fetch(self, user_agent: str, target_url: str) -> bool:
