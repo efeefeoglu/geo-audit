@@ -231,6 +231,27 @@ class JavaScriptReport(BaseModel):
     findings: list[ValidationFinding] = Field(default_factory=list)
 
 
+class SameAsLink(BaseModel):
+    url: str
+    authority: str | None = None
+    is_authoritative: bool = False
+    is_self_referential: bool = False
+    valid: bool = True
+    reachable: bool | None = None
+    status_code: int | None = None
+    error: str | None = None
+
+
+class TopicEntity(BaseModel):
+    relation: Literal["about", "mentions", "knowsAbout"]
+    name: str | None = None
+    entity_type: str | None = None
+    entity_id: str | None = None
+    url: str | None = None
+    same_as: list[str] = Field(default_factory=list)
+    grounded: bool = False
+
+
 class EntityCheck(BaseModel):
     entity_type: str
     complete: bool
@@ -257,6 +278,11 @@ class SchemaReport(BaseModel):
     twitter_cards: dict[str, str] = Field(default_factory=dict)
     dublin_core: dict[str, list[str]] = Field(default_factory=dict)
     scholarly_citation: dict[str, list[str]] = Field(default_factory=dict)
+    authoritative_same_as: list[str] = Field(default_factory=list)
+    same_as_authorities: list[str] = Field(default_factory=list)
+    same_as_links: list[SameAsLink] = Field(default_factory=list)
+    topic_entities: list[TopicEntity] = Field(default_factory=list)
+    entity_identifiers: list[str] = Field(default_factory=list)
 
 
 class ContentStructureFinding(BaseModel):
@@ -352,6 +378,11 @@ class ProvenanceReport(BaseModel):
     transcripts: list[str] = Field(default_factory=list)
     digital_source_types: list[str] = Field(default_factory=list)
     detected_formats: list[str] = Field(default_factory=list)
+    authoritative_same_as: list[str] = Field(default_factory=list)
+    same_as_authorities: list[str] = Field(default_factory=list)
+    same_as_links: list[SameAsLink] = Field(default_factory=list)
+    topic_entities: list[TopicEntity] = Field(default_factory=list)
+    entity_identifiers: list[str] = Field(default_factory=list)
     issues: list[str] = Field(default_factory=list)
     findings: list[ValidationFinding] = Field(default_factory=list)
 

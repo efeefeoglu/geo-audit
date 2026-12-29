@@ -21,8 +21,14 @@ from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import urlsplit
 
-from .models import EntityCheck, SchemaReport
+from .models import EntityCheck, SameAsLink, SchemaReport, TopicEntity
 from .provenance import (
+    _build_merged_id_maps,
+    _is_non_stub_node,
+    _is_valid_grounding_ref,
+    _lookup_id_nodes_in_index,
+    _node_has_author_grounding,
+    classify_same_as_url,
     normalize_http_url,
     normalize_url_for_comparison,
     parse_iso_date,
@@ -80,6 +86,13 @@ _MEDIA_ATTRIBUTION_FIELDS = (
 )
 
 ENTITY_LINK_FIELDS = ("@id", "sameAs", "publisher", "author")
+
+SITE_WIDE_BOILERPLATE_TYPES = frozenset({"WebSite", "Organization", "BreadcrumbList"})
+_TOPIC_RELATION_FIELDS: tuple[Literal["about", "mentions", "knowsAbout"], ...] = (
+    "about",
+    "mentions",
+    "knowsAbout",
+)
 
 _SITE_LEVEL_URL_EXEMPT_TYPES = frozenset(
     {
@@ -197,6 +210,7 @@ class ExtractedMetadata:
     meta_publishers: list[str] = field(default_factory=list)
     meta_published_date: str | None = None
     meta_modified_date: str | None = None
+    graph: NormalizedMetadataGraph | None = None
 
 
 def append_unique(items: list[str], value: str) -> None:
@@ -1120,6 +1134,7 @@ def _extract_structured_provenance(
     same_as: list[str],
     entity_ids: list[str],
     dates: dict[str, str | None],
+    id_index: Mapping[str, list[dict[str, object]]] | None = None,
     license_urls: list[str] | None = None,
     acquire_license_urls: list[str] | None = None,
     credit_texts: list[str] | None = None,
@@ -1127,6 +1142,10 @@ def _extract_structured_provenance(
     transcripts: list[str] | None = None,
     digital_source_types: list[str] | None = None,
 ) -> None:
+    id_nodes_map: dict[str, dict[str, object]] = {}
+    if id_index:
+        _, id_nodes_map = _build_merged_id_maps(id_index, base_url=base_url)
+
     for entity in entities:
         node = entity.node
         raw_id = node.get("@id")
@@ -1140,16 +1159,21 @@ def _extract_structured_provenance(
             author_items = author_val if isinstance(author_val, list) else [author_val]
             for item in author_items:
                 if isinstance(item, dict):
-                    has_grounding = False
+                    has_grounding = _node_has_author_grounding(
+                        item,
+                        id_nodes_map,
+                        base_url=base_url,
+                        id_index=id_index,
+                    )
                     for field_name in ("url", "sameAs", "@id"):
                         raw_ref = item.get(field_name)
                         refs = raw_ref if isinstance(raw_ref, list) else [raw_ref]
                         for ref in refs:
+                            if not isinstance(ref, str) or ref.strip().startswith("#"):
+                                continue
                             normalized = normalize_http_url(ref, base_url=base_url)
                             if normalized:
-                                has_grounding = True
-                                if not str(ref).strip().startswith("#"):
-                                    append_unique(author_profile_urls, normalized)
+                                append_unique(author_profile_urls, normalized)
                     if has_grounding:
                         for name in _extract_party_names_from_node(item):
                             append_unique(grounded_authors, name)
@@ -1265,6 +1289,234 @@ def _extract_primary_entity_headline(node: Mapping[str, object]) -> str | None:
             if isinstance(item, str) and item.strip():
                 return item.strip()
     return None
+
+
+def _is_absolute_http_uri(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return False
+    parts = urlsplit(cleaned)
+    return parts.scheme.lower() in ("http", "https") and bool(parts.netloc)
+
+
+def _has_structured_party_link(
+    value: object,
+    id_index: Mapping[str, list[dict[str, object]]],
+    *,
+    base_url: str = "",
+    visited_ids: frozenset[str] = frozenset(),
+) -> bool:
+    """Evaluate whether an author/publisher value is a genuine entity link (not a plain string or unresolved stub)."""
+    if value is None or isinstance(value, str):
+        return False
+    if isinstance(value, list):
+        return any(
+            _has_structured_party_link(
+                item,
+                id_index,
+                base_url=base_url,
+                visited_ids=visited_ids,
+            )
+            for item in value
+        )
+    if isinstance(value, dict):
+        ref_id = _is_id_only_ref(value)
+        if ref_id is not None:
+            resolved, _ = _resolve_id_reference(
+                ref_id,
+                id_index,
+                base_url=base_url,
+                visited_ids=visited_ids,
+            )
+            return resolved
+        return _node_defines_properties_beyond_id(
+            value,
+            id_index,
+            base_url=base_url,
+            visited_ids=visited_ids,
+        )
+    return False
+
+
+def _node_has_entity_links(
+    node: Mapping[str, object],
+    id_index: Mapping[str, list[dict[str, object]]],
+    *,
+    base_url: str = "",
+    visited_ids: frozenset[str] = frozenset(),
+) -> bool:
+    # 1. @id: must be a non-blank external HTTP(S) URI on a non-stub node, or a local
+    #    fragment that resolves in the page-wide graph to a grounded non-stub node.
+    raw_id = node.get("@id")
+    if isinstance(raw_id, str) and raw_id.strip() and not _is_blank_node_id(raw_id):
+        cleaned_id = raw_id.strip()
+        if _is_absolute_http_uri(cleaned_id):
+            if _is_non_stub_node(node):
+                return True
+            resolved, _ = _resolve_id_reference(
+                cleaned_id,
+                id_index,
+                base_url=base_url,
+                visited_ids=visited_ids,
+            )
+            if resolved:
+                return True
+        elif cleaned_id.startswith("#"):
+            resolved_nodes = _lookup_id_nodes_in_index(cleaned_id, id_index, base_url=base_url)
+            for ref_node in resolved_nodes:
+                if _is_non_stub_node(ref_node):
+                    for g_field in ("url", "sameAs", "@id"):
+                        if _is_valid_grounding_ref(ref_node.get(g_field), base_url=base_url):
+                            return True
+
+    # 2. sameAs: must contain at least one valid absolute HTTP(S) URL.
+    raw_same_as = node.get("sameAs")
+    if raw_same_as is not None:
+        candidates = raw_same_as if isinstance(raw_same_as, list) else [raw_same_as]
+        for cand in candidates:
+            cand_str = (
+                cand.get("@id") or cand.get("url")
+                if isinstance(cand, dict)
+                else cand
+            )
+            if normalize_http_url(cand_str) is not None:
+                return True
+
+    # 3. author / publisher: reject plain strings and unresolved @id stubs.
+    for party_field in ("publisher", "author"):
+        if _has_structured_party_link(
+            node.get(party_field),
+            id_index,
+            base_url=base_url,
+            visited_ids=visited_ids,
+        ):
+            return True
+
+    return False
+
+
+def _extract_topic_entities_from_value(
+    relation: Literal["about", "mentions", "knowsAbout"],
+    value: object,
+    id_nodes: Mapping[str, Mapping[str, object]],
+    *,
+    base_url: str = "",
+) -> list[TopicEntity]:
+    items = value if isinstance(value, list) else [value]
+    topics: list[TopicEntity] = []
+    for item in items:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if not cleaned:
+                continue
+            if _is_absolute_http_uri(cleaned):
+                norm_url = normalize_http_url(cleaned)
+                topics.append(
+                    TopicEntity(
+                        relation=relation,
+                        url=norm_url,
+                        same_as=[norm_url] if norm_url and classify_same_as_url(norm_url)[1] else [],
+                        grounded=True,
+                    )
+                )
+            else:
+                topics.append(
+                    TopicEntity(
+                        relation=relation,
+                        name=cleaned,
+                        grounded=False,
+                    )
+                )
+        elif isinstance(item, dict):
+            resolved_node: Mapping[str, object] = item
+            raw_id = item.get("@id")
+            cleaned_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
+            if cleaned_id:
+                merged = id_nodes.get(cleaned_id)
+                if merged is None and base_url and not _is_blank_node_id(cleaned_id):
+                    resolved_key = normalize_http_url(cleaned_id, base_url=base_url)
+                    if resolved_key:
+                        merged = id_nodes.get(resolved_key)
+                if merged is not None:
+                    resolved_node = merged
+
+            raw_name = resolved_node.get("name") or item.get("name")
+            name: str | None = None
+            if isinstance(raw_name, str) and raw_name.strip():
+                name = raw_name.strip()
+            elif isinstance(raw_name, list):
+                for entry in raw_name:
+                    if isinstance(entry, str) and entry.strip():
+                        name = entry.strip()
+                        break
+
+            r_types = node_types(resolved_node) or node_types(item)
+            entity_type = r_types[0] if r_types else None
+
+            raw_url = resolved_node.get("url") or item.get("url")
+            url: str | None = None
+            if isinstance(raw_url, str):
+                url = normalize_http_url(raw_url, base_url=base_url)
+            elif isinstance(raw_url, list):
+                for entry in raw_url:
+                    url = normalize_http_url(entry, base_url=base_url)
+                    if url:
+                        break
+
+            topic_same_as: list[str] = []
+            for source_dict in (item, resolved_node):
+                raw_sa = source_dict.get("sameAs")
+                if raw_sa is not None:
+                    sa_list = raw_sa if isinstance(raw_sa, list) else [raw_sa]
+                    for sa_item in sa_list:
+                        sa_raw = (
+                            sa_item.get("@id") or sa_item.get("url")
+                            if isinstance(sa_item, dict)
+                            else sa_item
+                        )
+                        norm_sa = normalize_http_url(sa_raw)
+                        if norm_sa:
+                            append_unique(topic_same_as, norm_sa)
+
+            effective_id = cleaned_id if cleaned_id and not _is_blank_node_id(cleaned_id) else None
+            grounded = bool(
+                topic_same_as
+                or url
+                or (effective_id and _is_absolute_http_uri(effective_id))
+            )
+            if name or url or topic_same_as or effective_id:
+                topics.append(
+                    TopicEntity(
+                        relation=relation,
+                        name=name,
+                        entity_type=entity_type,
+                        entity_id=effective_id,
+                        url=url,
+                        same_as=topic_same_as,
+                        grounded=grounded,
+                    )
+                )
+    return topics
+
+
+def _extract_identifiers_from_value(value: object, target: list[str]) -> None:
+    if isinstance(value, str):
+        append_unique(target, value)
+    elif isinstance(value, dict):
+        prop_id = value.get("propertyID") or value.get("name")
+        val = value.get("value")
+        url = value.get("url") or value.get("@id")
+        if isinstance(prop_id, str) and prop_id.strip() and isinstance(val, str) and val.strip():
+            append_unique(target, f"{prop_id.strip()}:{val.strip()}")
+        elif isinstance(val, str) and val.strip():
+            append_unique(target, val.strip())
+        elif isinstance(url, str) and url.strip():
+            append_unique(target, url.strip())
+    elif isinstance(value, list):
+        for item in value:
+            _extract_identifiers_from_value(item, target)
 
 
 def build_normalized_graph(
@@ -1424,14 +1676,11 @@ def validate_metadata_graph(
             for ref_id, status in prop_dangling:
                 _record_dangling_issue(owner_label, prop_key, ref_id, status)
 
-        node_has_links = any(
-            _validate_property_value(
-                node.get(field_name),
-                graph.id_index,
-                base_url=base_url,
-                visited_ids=initial_visited,
-            )[0]
-            for field_name in ENTITY_LINK_FIELDS
+        node_has_links = _node_has_entity_links(
+            node,
+            graph.id_index,
+            base_url=base_url,
+            visited_ids=initial_visited,
         )
         if node_has_links:
             has_entity_links = True
@@ -1539,19 +1788,110 @@ def validate_metadata_graph(
                 f"Rendered-only JSON-LD types detected after JavaScript execution: {', '.join(rendered_only_types)}."
             )
 
+    # Extract sameAs authority signals and primary-entity topics/identifiers
+    _, merged_id_nodes = _build_merged_id_maps(graph.id_index, base_url=base_url)
+    self_targets = {
+        normalize_url_for_comparison(u)
+        for u in (base_url, canonical_url)
+        if u
+    }
+    valid_same_as_urls: list[str] = []
+    malformed_same_as_urls: list[str] = []
+    for entity in graph.entities:
+        raw_same_as = entity.node.get("sameAs")
+        if raw_same_as is None:
+            continue
+        candidates = raw_same_as if isinstance(raw_same_as, list) else [raw_same_as]
+        for cand in candidates:
+            raw_cand = (
+                cand.get("@id") or cand.get("url")
+                if isinstance(cand, dict)
+                else cand
+            )
+            normalized = normalize_http_url(raw_cand)
+            if normalized:
+                append_unique(valid_same_as_urls, normalized)
+            elif isinstance(raw_cand, str) and raw_cand.strip():
+                append_unique(malformed_same_as_urls, raw_cand.strip())
+            elif raw_cand is not None and not isinstance(raw_cand, str):
+                append_unique(malformed_same_as_urls, str(raw_cand))
+
+    same_as_links: list[SameAsLink] = []
+    authoritative_same_as: list[str] = []
+    same_as_authorities: list[str] = []
+    for bad_url in malformed_same_as_urls:
+        same_as_links.append(
+            SameAsLink(
+                url=bad_url,
+                authority=None,
+                is_authoritative=False,
+                is_self_referential=False,
+                valid=False,
+                error="Malformed sameAs URL",
+            )
+        )
+        issues.append(f"Malformed sameAs URL '{bad_url}' is not a valid absolute HTTP(S) URL.")
+
+    for sa_url in valid_same_as_urls:
+        is_self = bool(self_targets) and normalize_url_for_comparison(sa_url) in self_targets
+        authority, is_authoritative = classify_same_as_url(sa_url)
+        same_as_links.append(
+            SameAsLink(
+                url=sa_url,
+                authority=authority,
+                is_authoritative=is_authoritative and not is_self,
+                is_self_referential=is_self,
+                valid=True,
+            )
+        )
+        if is_self:
+            issues.append(f"Self-referential sameAs URL '{sa_url}' points to the current page.")
+        elif is_authoritative:
+            append_unique(authoritative_same_as, sa_url)
+            if authority:
+                append_unique(same_as_authorities, authority)
+
+    topic_entities: list[TopicEntity] = []
+    seen_topic_keys: set[tuple[str, str | None, str | None, str | None]] = set()
+    entity_identifiers: list[str] = []
+    for primary_entity in primary_entities:
+        p_node = primary_entity.node
+        for relation in _TOPIC_RELATION_FIELDS:
+            if relation in p_node:
+                for topic in _extract_topic_entities_from_value(
+                    relation,
+                    p_node[relation],
+                    merged_id_nodes,
+                    base_url=base_url,
+                ):
+                    t_key = (topic.relation, topic.name, topic.entity_id, topic.url)
+                    if t_key not in seen_topic_keys:
+                        seen_topic_keys.add(t_key)
+                        topic_entities.append(topic)
+        if "identifier" in p_node:
+            _extract_identifiers_from_value(p_node["identifier"], entity_identifiers)
+
     primary_checks = [check for check in entity_checks if check.is_primary]
+    primary_content_checks = [
+        check for check in primary_checks if check.entity_type not in SITE_WIDE_BOILERPLATE_TYPES
+    ]
+    if primary_content_checks:
+        primary_entities_complete = all(check.complete for check in primary_content_checks)
+    else:
+        primary_entities_complete = bool(primary_checks) and all(
+            check.complete for check in primary_checks
+        )
+
     has_valid_jsonld = (
         script_count > 0
         and invalid_script_count == 0
         and valid_context_count == script_count
     )
     has_valid_non_jsonld_schema = script_count == 0 and any(
-        check.source_format in ("microdata", "rdfa") and check.is_primary and check.complete
+        check.source_format in ("microdata", "rdfa") and check.is_primary
         for check in entity_checks
     )
-    schema_passed = (has_valid_jsonld or has_valid_non_jsonld_schema) and any(
-        check.complete for check in primary_checks
-    )
+    schema_passed = (has_valid_jsonld or has_valid_non_jsonld_schema) and primary_entities_complete
 
     detected_formats = [fmt for fmt in _FORMAT_ORDER if fmt in detected_format_set]
 
@@ -1571,6 +1911,11 @@ def validate_metadata_graph(
         twitter_cards=graph.twitter_cards,
         dublin_core=graph.dublin_core,
         scholarly_citation=graph.scholarly_citation,
+        authoritative_same_as=authoritative_same_as,
+        same_as_authorities=same_as_authorities,
+        same_as_links=same_as_links,
+        topic_entities=topic_entities,
+        entity_identifiers=entity_identifiers,
     )
 
     # Extract provenance signals from Microdata, RDFa, OpenGraph, Dublin Core,
@@ -1599,6 +1944,7 @@ def validate_metadata_graph(
         same_as=structured_same_as,
         entity_ids=structured_entity_ids,
         dates=structured_dates,
+        id_index=graph.id_index,
         license_urls=structured_license_urls,
         acquire_license_urls=structured_acquire_license_urls,
         credit_texts=structured_credit_texts,
@@ -1699,4 +2045,5 @@ def validate_metadata_graph(
         meta_publishers=meta_publishers,
         meta_published_date=meta_published_date,
         meta_modified_date=meta_modified_date,
+        graph=graph,
     )
