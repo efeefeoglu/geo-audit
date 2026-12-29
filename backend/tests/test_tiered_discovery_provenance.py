@@ -827,3 +827,79 @@ def test_sitemap_lastmod_validation_future_missing_invalid_stale_and_valid():
     assert rep_valid.future_lastmod_count == 0
     assert not any(f.code.startswith("sitemap_lastmod_") for f in rep_valid.findings)
 
+
+def test_provenance_extracts_media_attribution_licensing_and_transcript_signals():
+    html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/media-story" />
+        <meta name="author" content="Jane Doe" />
+        <meta property="article:published_time" content="2025-06-01" />
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@graph": [
+            {
+              "@type": "VideoObject",
+              "name": "GEO Deep Dive",
+              "contentUrl": "https://cdn.example.com/deep-dive.mp4",
+              "creditText": "Example Media Studio",
+              "copyrightNotice": "Copyright 2025 Example Media",
+              "license": "https://creativecommons.org/licenses/by/4.0/",
+              "acquireLicensePage": "https://example.com/licensing/video",
+              "transcript": "Full spoken transcript of the GEO deep dive.",
+              "digitalSourceType": "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture"
+            }
+          ]
+        }
+        </script>
+      </head>
+      <body>
+        <div itemscope itemtype="https://schema.org/ImageObject">
+          <meta itemprop="contentUrl" content="https://cdn.example.com/photo.jpg" />
+          <meta itemprop="creditText" content="Photo by Alex Smith" />
+          <meta itemprop="copyrightNotice" content="© 2025 Alex Smith" />
+          <meta itemprop="digitalSourceType" content="http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia" />
+        </div>
+      </body>
+    </html>
+    """
+    report, _ = analyze_provenance(html, base_url="https://example.com/media-story")
+    assert report.passed is True
+    assert report.credit_texts == ["Example Media Studio", "Photo by Alex Smith"]
+    assert report.copyright_notices == ["Copyright 2025 Example Media", "© 2025 Alex Smith"]
+    assert report.license_urls == ["https://creativecommons.org/licenses/by/4.0/"]
+    assert report.acquire_license_urls == ["https://example.com/licensing/video"]
+    assert report.transcripts == ["Full spoken transcript of the GEO deep dive."]
+    assert report.digital_source_types == [
+        "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture",
+        "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+    ]
+    assert not any(f.code == "media_missing_attribution" for f in report.findings)
+
+
+def test_provenance_emits_notice_when_primary_media_entity_lacks_attribution():
+    html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/unattributed-image" />
+        <meta name="author" content="Jane Doe" />
+        <meta property="article:published_time" content="2025-06-01" />
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "ImageObject",
+          "@id": "https://example.com/unattributed-image#hero",
+          "contentUrl": "https://cdn.example.com/hero.png"
+        }
+        </script>
+      </head>
+    </html>
+    """
+    report, _ = analyze_provenance(html, base_url="https://example.com/unattributed-image")
+    notices = [f for f in report.findings if f.code == "media_missing_attribution"]
+    assert len(notices) == 1
+    assert notices[0].severity == "info"
+    assert "ImageObject" in notices[0].message
+
+

@@ -728,3 +728,78 @@ def test_extract_page_metadata_http_link_canonical_and_duplicate_conflict():
     dup_extracted = extract_page_metadata(dup_html, base_url="https://example.com/a")
     assert any("conflicting canonical" in issue.lower() for issue in dup_extracted.schema_report.issues)
 
+
+def test_schema_report_validates_media_entities_in_jsonld_and_microdata():
+    for media_type in ("ImageObject", "VideoObject", "AudioObject", "MediaObject"):
+        assert media_type in KEY_ENTITIES
+
+    complete_video_html = """
+    <html>
+      <head>
+        <title>GEO Video Tutorial</title>
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "VideoObject",
+          "name": "GEO Video Tutorial",
+          "contentUrl": "https://cdn.example.com/geo-tutorial.mp4",
+          "transcript": "Welcome to our GEO audit tutorial."
+        }
+        </script>
+      </head>
+    </html>
+    """
+    video_report = extract_schema(complete_video_html, base_url="https://example.com/tutorial")
+    assert video_report.passed is True
+    assert video_report.key_entities["VideoObject"] is True
+    checks = {c.entity_type: c for c in video_report.entity_checks}
+    assert checks["VideoObject"].complete is True
+    assert checks["VideoObject"].missing_properties == []
+
+    incomplete_media_html = """
+    <html>
+      <head>
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@graph": [
+            {"@type": "ImageObject", "caption": "Missing contentUrl"},
+            {"@type": "AudioObject", "name": "Podcast Episode"},
+            {"@type": "MediaObject", "name": "Raw Asset"}
+          ]
+        }
+        </script>
+      </head>
+    </html>
+    """
+    incomplete_report = extract_schema(incomplete_media_html)
+    assert incomplete_report.passed is False
+    assert incomplete_report.key_entities["ImageObject"] is True
+    assert incomplete_report.key_entities["AudioObject"] is True
+    assert incomplete_report.key_entities["MediaObject"] is True
+    inc_checks = {c.entity_type: c for c in incomplete_report.entity_checks}
+    assert inc_checks["ImageObject"].complete is False
+    assert inc_checks["ImageObject"].missing_properties == ["contentUrl"]
+    assert inc_checks["AudioObject"].complete is False
+    assert inc_checks["AudioObject"].missing_properties == ["contentUrl"]
+    assert inc_checks["MediaObject"].complete is False
+    assert inc_checks["MediaObject"].missing_properties == ["contentUrl"]
+
+    microdata_image_html = """
+    <html>
+      <body>
+        <div itemscope itemtype="https://schema.org/ImageObject">
+          <meta itemprop="contentUrl" content="https://cdn.example.com/diagram.png" />
+          <span itemprop="caption">System architecture diagram</span>
+        </div>
+      </body>
+    </html>
+    """
+    microdata_report = extract_schema(microdata_image_html, base_url="https://example.com/diagram")
+    assert microdata_report.passed is True
+    assert microdata_report.key_entities["ImageObject"] is True
+    md_checks = {c.entity_type: c for c in microdata_report.entity_checks}
+    assert md_checks["ImageObject"].source_format == "microdata"
+    assert md_checks["ImageObject"].complete is True
+
+

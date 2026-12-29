@@ -158,6 +158,10 @@ def test_extract_schema_tracks_all_twelve_key_entities_and_required_properties()
         "SoftwareApplication",
         "Dataset",
         "BreadcrumbList",
+        "ImageObject",
+        "VideoObject",
+        "AudioObject",
+        "MediaObject",
     }
     assert set(KEY_ENTITIES) == expected_entities
 

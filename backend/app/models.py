@@ -279,6 +279,20 @@ class ContentStructureReport(BaseModel):
     image_count: int = 0
     images_with_alt_count: int = 0
     image_alt_coverage: float | None = None
+    svg_count: int = 0
+    accessible_svg_count: int = 0
+    svg_accessibility_coverage: float | None = None
+    video_count: int = 0
+    captioned_video_count: int = 0
+    audio_count: int = 0
+    captioned_audio_count: int = 0
+    canvas_count: int = 0
+    accessible_canvas_count: int = 0
+    figure_count: int = 0
+    figures_with_caption_count: int = 0
+    lazy_image_placeholder_count: int = 0
+    code_block_count: int = 0
+    code_blocks_with_language_count: int = 0
     blockquote_count: int = 0
     cite_count: int = 0
 
@@ -315,6 +329,10 @@ class ProvenanceReport(BaseModel):
     entity_ids: list[str] = Field(default_factory=list)
     license_urls: list[str] = Field(default_factory=list)
     acquire_license_urls: list[str] = Field(default_factory=list)
+    credit_texts: list[str] = Field(default_factory=list)
+    copyright_notices: list[str] = Field(default_factory=list)
+    transcripts: list[str] = Field(default_factory=list)
+    digital_source_types: list[str] = Field(default_factory=list)
     detected_formats: list[str] = Field(default_factory=list)
     issues: list[str] = Field(default_factory=list)
     findings: list[ValidationFinding] = Field(default_factory=list)

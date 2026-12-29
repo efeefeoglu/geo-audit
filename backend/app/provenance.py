@@ -431,6 +431,25 @@ def _collect_jsonld_urls(value: object, target: list[str], *, base_url: str = ""
             _collect_jsonld_urls(item, target, base_url=base_url)
 
 
+def _collect_jsonld_texts(
+    value: object,
+    target: list[str],
+    *,
+    dict_fields: tuple[str, ...] = ("text", "name", "url", "@id"),
+) -> None:
+    if isinstance(value, str):
+        _append_unique(target, value)
+    elif isinstance(value, dict):
+        for field_name in dict_fields:
+            raw = value.get(field_name)
+            if isinstance(raw, str) and raw.strip():
+                _append_unique(target, raw)
+                break
+    elif isinstance(value, list):
+        for item in value:
+            _collect_jsonld_texts(item, target, dict_fields=dict_fields)
+
+
 def _walk_jsonld_provenance(
     value: object,
     id_names: Mapping[str, list[str]],
@@ -445,6 +464,10 @@ def _walk_jsonld_provenance(
     base_url: str = "",
     license_urls: list[str] | None = None,
     acquire_license_urls: list[str] | None = None,
+    credit_texts: list[str] | None = None,
+    copyright_notices: list[str] | None = None,
+    transcripts: list[str] | None = None,
+    digital_source_types: list[str] | None = None,
 ) -> None:
     if isinstance(value, dict):
         node_id = value.get("@id")
@@ -496,6 +519,22 @@ def _walk_jsonld_provenance(
                 base_url=base_url,
             )
 
+        if credit_texts is not None and "creditText" in value:
+            _collect_jsonld_texts(value["creditText"], credit_texts)
+
+        if copyright_notices is not None and "copyrightNotice" in value:
+            _collect_jsonld_texts(value["copyrightNotice"], copyright_notices)
+
+        if transcripts is not None and "transcript" in value:
+            _collect_jsonld_texts(value["transcript"], transcripts)
+
+        if digital_source_types is not None and "digitalSourceType" in value:
+            _collect_jsonld_texts(
+                value["digitalSourceType"],
+                digital_source_types,
+                dict_fields=("@id", "url", "name"),
+            )
+
         for child in value.values():
             _walk_jsonld_provenance(
                 child,
@@ -511,6 +550,10 @@ def _walk_jsonld_provenance(
                 base_url=base_url,
                 license_urls=license_urls,
                 acquire_license_urls=acquire_license_urls,
+                credit_texts=credit_texts,
+                copyright_notices=copyright_notices,
+                transcripts=transcripts,
+                digital_source_types=digital_source_types,
             )
     elif isinstance(value, list):
         for child in value:
@@ -528,6 +571,10 @@ def _walk_jsonld_provenance(
                 base_url=base_url,
                 license_urls=license_urls,
                 acquire_license_urls=acquire_license_urls,
+                credit_texts=credit_texts,
+                copyright_notices=copyright_notices,
+                transcripts=transcripts,
+                digital_source_types=digital_source_types,
             )
 
 
@@ -636,6 +683,10 @@ def analyze_provenance(
     entity_ids: list[str] = []
     license_urls: list[str] = []
     acquire_license_urls: list[str] = []
+    credit_texts: list[str] = []
+    copyright_notices: list[str] = []
+    transcripts: list[str] = []
+    digital_source_types: list[str] = []
     jsonld_dates: dict[str, str | None] = {"published": None, "modified": None}
     meta_published_date: str | None = None
     meta_modified_date: str | None = None
@@ -768,6 +819,10 @@ def analyze_provenance(
                     base_url=base_url,
                     license_urls=license_urls,
                     acquire_license_urls=acquire_license_urls,
+                    credit_texts=credit_texts,
+                    copyright_notices=copyright_notices,
+                    transcripts=transcripts,
+                    digital_source_types=digital_source_types,
                 )
 
     for parsed_link in parse_link_headers(headers, base_url=base_url):
@@ -836,6 +891,27 @@ def analyze_provenance(
 
     for acq_url in extracted_metadata.structured_acquire_license_urls:
         _append_unique(acquire_license_urls, acq_url)
+
+    for credit in extracted_metadata.structured_credit_texts:
+        _append_unique(credit_texts, credit)
+
+    for notice in extracted_metadata.structured_copyright_notices:
+        _append_unique(copyright_notices, notice)
+
+    for transcript in extracted_metadata.structured_transcripts:
+        _append_unique(transcripts, transcript)
+
+    for source_type in extracted_metadata.structured_digital_source_types:
+        _append_unique(digital_source_types, source_type)
+
+    for media_label in extracted_metadata.primary_media_entities_missing_attribution:
+        _add_finding(
+            "media_missing_attribution",
+            "info",
+            f"Primary media entity {media_label} lacks Schema.org attribution or licensing fields "
+            "(creditText, copyrightNotice, license, or acquireLicensePage).",
+            target=media_label,
+        )
 
     for author in authors:
         if author.strip().lower() in _GENERIC_AUTHOR_NAMES:
@@ -1048,6 +1124,10 @@ def analyze_provenance(
         entity_ids=entity_ids,
         license_urls=license_urls,
         acquire_license_urls=acquire_license_urls,
+        credit_texts=credit_texts,
+        copyright_notices=copyright_notices,
+        transcripts=transcripts,
+        digital_source_types=digital_source_types,
         detected_formats=list(extracted_metadata.detected_formats),
         issues=provenance_issues,
         findings=findings,

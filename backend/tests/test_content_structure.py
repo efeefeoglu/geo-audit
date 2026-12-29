@@ -524,3 +524,151 @@ def test_settings_env_vars_override_chunkability_thresholds(monkeypatch):
     assert strict_report.passed is False
     assert any(f.code == "oversized_paragraphs" and f.severity == "warning" for f in strict_report.findings)
 
+
+def test_decorative_empty_alt_excluded_while_missing_alt_flagged():
+    html = """
+    <html>
+      <head>
+        <title>Decorative Images Test</title>
+        <meta name="description" content="Tests WHATWG alt='' decorative handling.">
+      </head>
+      <body>
+        <main>
+          <h1>Decorative Images</h1>
+          <p>Purely decorative icons use empty alt attributes.</p>
+          <img src="icon.png" alt="">
+          <img src="divider.png" alt="">
+        </main>
+      </body>
+    </html>
+    """
+    decorative_only = analyze_content_structure(html)
+    assert decorative_only.image_count == 0
+    assert decorative_only.images_with_alt_count == 0
+    assert decorative_only.image_alt_coverage is None
+    assert not any(f.code == "missing_image_alt" for f in decorative_only.findings)
+    assert decorative_only.score_breakdown["citation_media"] == 10
+
+    missing_alt_html = html.replace(
+        '<img src="divider.png" alt="">',
+        '<img src="chart.png">',
+    )
+    with_missing = analyze_content_structure(missing_alt_html)
+    assert with_missing.image_count == 1
+    assert with_missing.images_with_alt_count == 0
+    assert with_missing.image_alt_coverage == 0.0
+    assert any(f.code == "missing_image_alt" for f in with_missing.findings)
+    assert with_missing.score_breakdown["citation_media"] == 0
+
+
+def test_unlabeled_svg_uncaptioned_media_and_fallback_free_canvas_reduce_score():
+    for media_markup, expected_code in (
+        ('<svg viewBox="0 0 100 100"><rect width="100" height="100" /></svg>', "unlabeled_svg"),
+        ('<video src="demo.mp4" controls></video>', "uncaptioned_video"),
+        ('<audio src="podcast.mp3" controls></audio>', "uncaptioned_audio"),
+        ('<canvas id="revenue-chart" width="400" height="200"></canvas>', "missing_canvas_fallback"),
+    ):
+        html = f"""
+        <html>
+          <head>
+            <title>Media Gap Test</title>
+            <meta name="description" content="Verifies non-image media parseability scoring.">
+          </head>
+          <body>
+            <main>
+              <h1>Media Gap</h1>
+              <p>Zero img tags on this page, only rich non-text media.</p>
+              {media_markup}
+            </main>
+          </body>
+        </html>
+        """
+        report = analyze_content_structure(html)
+        assert report.image_count == 0
+        assert report.score_breakdown["citation_media"] == 0
+        codes = {f.code for f in report.findings}
+        assert expected_code in codes
+
+
+def test_accessible_multimodal_elements_figures_lazy_images_and_code_blocks():
+    html = """
+    <html>
+      <head>
+        <title>Technical Docs</title>
+        <meta name="description" content="Docs with accessible SVG, captioned media, canvas, figures, and code.">
+      </head>
+      <body>
+        <main>
+          <h1>Technical Documentation</h1>
+          <p>All diagrams and media include machine-readable alternatives.</p>
+          <figure>
+            <svg><title>System Architecture</title><rect width="10" height="10" /></svg>
+            <figcaption>Figure 1: System architecture overview.</figcaption>
+          </figure>
+          <figure>
+            <svg aria-label="Sequence flow"><path d="M0 0" /></svg>
+          </figure>
+          <svg role="img"><path d="M0 0" /></svg>
+          <svg role="presentation"><path d="M0 0" /></svg>
+          <video src="tutorial.mp4">
+            <track kind="captions" src="tutorial-en.vtt" srclang="en">
+          </video>
+          <audio src="episode.mp3">
+            <track kind="subtitles" src="episode-en.vtt" srclang="en">
+          </audio>
+          <canvas aria-label="Latency histogram">Fallback latency table text</canvas>
+          <pre><code class="language-python">print("hello")</code></pre>
+          <pre><code>plain snippet without language class</code></pre>
+          <blockquote>
+            <p>Accessible media improves AI citation fidelity.</p>
+            <cite>GEO Spec</cite>
+          </blockquote>
+        </main>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html)
+    assert report.passed is True
+    assert report.svg_count == 3
+    assert report.accessible_svg_count == 3
+    assert report.svg_accessibility_coverage == 1.0
+    assert report.video_count == 1
+    assert report.captioned_video_count == 1
+    assert report.audio_count == 1
+    assert report.captioned_audio_count == 1
+    assert report.canvas_count == 1
+    assert report.accessible_canvas_count == 1
+    assert report.figure_count == 2
+    assert report.figures_with_caption_count == 1
+    assert report.lazy_image_placeholder_count == 0
+    assert report.code_block_count == 2
+    assert report.code_blocks_with_language_count == 1
+    assert report.score_breakdown["citation_media"] == 15
+    assert report.findings == []
+
+
+def test_lazy_image_placeholder_without_src_or_srcset_flagged_and_withholds_full_credit():
+    html = """
+    <html>
+      <head>
+        <title>Dashboard</title>
+        <meta name="description" content="Dashboard with lazy-loaded image placeholder.">
+      </head>
+      <body>
+        <main>
+          <h1>Metrics Dashboard</h1>
+          <p>Client-side lazy images without src are invisible to non-rendering fetchers.</p>
+          <img data-src="/charts/q4.png" alt="Q4 revenue chart">
+          <img src="/charts/q3.png" data-src="/charts/q3-hd.png" alt="Q3 revenue chart">
+        </main>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html)
+    assert report.image_count == 2
+    assert report.images_with_alt_count == 2
+    assert report.lazy_image_placeholder_count == 1
+    assert any(f.code == "lazy_image_placeholder" for f in report.findings)
+    assert report.score_breakdown["citation_media"] == 5
+
+
