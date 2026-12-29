@@ -83,7 +83,9 @@ def test_api_audit_http_401_with_www_authenticate_returns_200_and_gate_metadata(
                 },
                 text=(
                     "<html><head><title>Sign In</title><meta name='description' content='Members only'></head>"
-                    "<body><main><h1>Sign In Required</h1><p>Please sign in to read this article.</p></main></body></html>"
+                    "<body><main><h1>Sign In Required</h1><p>"
+                    + " ".join(f"preview{i}" for i in range(55))
+                    + "</p></main></body></html>"
                 ),
             )
         if url == "https://members.example/robots.txt":
@@ -355,7 +357,8 @@ def test_schema_is_accessible_for_free_false_without_has_part_flags_issue():
 
 
 def test_content_structure_gated_short_teaser_emits_warning_and_withholds_heading_credit():
-    teaser_html = """
+    teaser_body = " ".join(f"teaser{i}" for i in range(55))
+    teaser_html = f"""
     <html>
       <head>
         <title>Short Teaser</title>
@@ -364,7 +367,7 @@ def test_content_structure_gated_short_teaser_emits_warning_and_withholds_headin
       <body>
         <main>
           <h1>Short Teaser</h1>
-          <p>This is a short teaser paragraph with fewer than three hundred words for subscribers.</p>
+          <p>{teaser_body}</p>
         </main>
       </body>
     </html>
@@ -408,31 +411,32 @@ def test_content_structure_gated_long_page_does_not_emit_teaser_warning():
 
 
 def test_run_audit_soft_paywall_teaser_applies_schema_gating_to_content_structure(monkeypatch):
-    soft_paywall_html = """
+    teaser_preview = " ".join(f"preview{i}" for i in range(55))
+    soft_paywall_html = f"""
     <html>
       <head>
         <title>Soft Paywall Teaser</title>
         <meta name="description" content="Preview of metered article.">
         <script type="application/ld+json">
-        {
+        {{
           "@context": "https://schema.org",
           "@type": "NewsArticle",
           "headline": "Soft Paywall Teaser",
-          "author": {"@type": "Person", "name": "Alex Editor"},
+          "author": {{"@type": "Person", "name": "Alex Editor"}},
           "datePublished": "2026-06-01",
           "isAccessibleForFree": false,
-          "hasPart": {
+          "hasPart": {{
             "@type": "WebPageElement",
             "isAccessibleForFree": false,
             "cssSelector": ".locked-body"
-          }
-        }
+          }}
+        }}
         </script>
       </head>
       <body>
         <main>
           <h1>Soft Paywall Teaser</h1>
-          <p>Only a brief preview is visible before the subscription modal.</p>
+          <p>{teaser_preview}</p>
           <div class="locked-body"><p>Subscribe to continue reading.</p></div>
         </main>
       </body>
