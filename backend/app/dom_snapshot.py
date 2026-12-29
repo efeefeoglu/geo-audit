@@ -8,6 +8,7 @@ LANDMARK_TAGS = ("main", "article", "section", "header", "nav", "footer", "aside
 PRIMARY_LANDMARK_TAGS = ("main", "article")
 HEADING_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 NON_CONTENT_TAGS = frozenset({"script", "style", "noscript", "template", "head", "svg"})
+STRIPPED_NON_CONTENT_TAGS = frozenset({"script", "style", "noscript", "template", "head"})
 BOILERPLATE_TAGS = frozenset({"header", "nav", "footer", "aside"})
 WORD_RE = re.compile(r"\b[\w'-]+\b")
 
@@ -56,7 +57,10 @@ class DOMSnapshot:
 
     def iter_primary_elements(self, names: str | Iterable[str]) -> list[Tag]:
         """Return visible elements matching `names` within the primary-content scope."""
+        target_names = {names} if isinstance(names, str) else set(names)
         excluded_tags = self.primary_excluded_tags
+        if "svg" in target_names:
+            excluded_tags = excluded_tags - {"svg"}
         roots: Iterable[Tag | BeautifulSoup] = (
             self.primary_nodes if self.uses_primary_landmarks else (self.body_scope,)
         )
@@ -157,7 +161,7 @@ def _strip_non_content_nodes(soup: BeautifulSoup) -> None:
     for tag in list(soup.find_all(True)):
         if tag.decomposed or tag.attrs is None:
             continue
-        if tag.name in NON_CONTENT_TAGS or is_hidden_element(tag):
+        if tag.name in STRIPPED_NON_CONTENT_TAGS or is_hidden_element(tag):
             tag.decompose()
 
 

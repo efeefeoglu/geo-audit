@@ -71,3 +71,48 @@ def test_dom_snapshot_fallback_without_primary_landmarks_excludes_boilerplate():
     assert snapshot.boilerplate_word_count == 8
     assert snapshot.total_word_count == 13
     assert snapshot.primary_headings == ((1, "Fallback Title"),)
+
+
+def test_dom_snapshot_preserves_visible_inline_svg_without_word_count_leakage():
+    baseline_html = """
+    <html>
+      <body>
+        <header><svg><title>Header Logo</title></svg>Site Nav</header>
+        <main>
+          <h1>Architecture Overview</h1>
+          <p>Deterministic parsing keeps metrics stable.</p>
+        </main>
+      </body>
+    </html>
+    """
+    svg_html = """
+    <html>
+      <body>
+        <header><svg><title>Header Logo</title></svg>Site Nav</header>
+        <main>
+          <h1>Architecture Overview</h1>
+          <p>Deterministic parsing keeps metrics stable.</p>
+          <svg aria-label="Pipeline diagram">
+            <title>Pipeline Diagram</title>
+            <desc>Shows HTML ingestion to structured reports.</desc>
+            <text>Ingest Validate Score</text>
+          </svg>
+          <svg aria-hidden="true"><title>Decorative Icon</title></svg>
+          <svg hidden><title>Hidden Diagram</title></svg>
+        </main>
+      </body>
+    </html>
+    """
+    baseline = build_dom_snapshot(baseline_html)
+    with_svg = build_dom_snapshot(svg_html)
+
+    assert with_svg.total_word_count == baseline.total_word_count
+    assert with_svg.primary_word_count == baseline.primary_word_count
+    assert with_svg.boilerplate_word_count == baseline.boilerplate_word_count
+    assert with_svg.primary_headings == baseline.primary_headings
+
+    primary_svgs = with_svg.iter_primary_elements("svg")
+    assert len(primary_svgs) == 1
+    assert primary_svgs[0].get("aria-label") == "Pipeline diagram"
+    assert primary_svgs[0].find("title").get_text(strip=True) == "Pipeline Diagram"
+

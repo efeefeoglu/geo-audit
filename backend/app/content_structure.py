@@ -8,12 +8,14 @@ from .dom_snapshot import (
     PRIMARY_LANDMARK_TAGS,
     build_dom_snapshot,
     count_visible_words,
+    get_visible_text,
     is_excluded_node,
 )
 from .models import ContentStructureFinding, ContentStructureReport
 
 LIST_TAGS = ("ul", "ol", "dl")
 DECORATIVE_IMAGE_ROLES = frozenset({"presentation", "none"})
+CAPTION_TRACK_KINDS = frozenset({"", "captions", "subtitles", "descriptions"})
 
 # Weighted deterministic RAG chunkability scorecard (total = 100 points).
 #
@@ -46,15 +48,96 @@ SCORECARD_WEIGHTS: dict[str, int] = {
 assert sum(SCORECARD_WEIGHTS.values()) == 100
 
 
-def _is_decorative_image(img: Tag) -> bool:
-    raw_role = img.get("role")
+def _role_tokens(tag: Tag) -> set[str]:
+    raw_role = tag.get("role")
     if isinstance(raw_role, str):
-        tokens = {token.lower() for token in raw_role.split()}
-    elif isinstance(raw_role, list):
-        tokens = {str(token).strip().lower() for token in raw_role}
+        return {token.lower() for token in raw_role.split()}
+    if isinstance(raw_role, list):
+        return {str(token).strip().lower() for token in raw_role}
+    return set()
+
+
+def _is_decorative_image(img: Tag) -> bool:
+    if img.has_attr("alt"):
+        raw_alt = img.get("alt")
+        if isinstance(raw_alt, str) and raw_alt == "":
+            return True
+    return bool(_role_tokens(img) & DECORATIVE_IMAGE_ROLES)
+
+
+def _is_decorative_media(tag: Tag) -> bool:
+    return bool(_role_tokens(tag) & DECORATIVE_IMAGE_ROLES)
+
+
+def _has_non_empty_attr(tag: Tag, attr: str) -> bool:
+    val = tag.get(attr)
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, list):
+        return any(isinstance(item, str) and bool(item.strip()) for item in val)
+    return False
+
+
+def _is_accessible_svg(svg: Tag) -> bool:
+    if _has_non_empty_attr(svg, "aria-label") or _has_non_empty_attr(svg, "aria-labelledby"):
+        return True
+    if "img" in _role_tokens(svg):
+        return True
+    for child in svg.find_all(("title", "desc", "text")):
+        if child.get_text(" ", strip=True):
+            return True
+    return False
+
+
+def _has_caption_track(media: Tag, excluded_tags: frozenset[str]) -> bool:
+    for track in media.find_all("track"):
+        if is_excluded_node(track, excluded_tags=excluded_tags):
+            continue
+        raw_kind = track.get("kind")
+        kind = raw_kind.strip().lower() if isinstance(raw_kind, str) else ""
+        if kind in CAPTION_TRACK_KINDS:
+            return True
+    return False
+
+
+def _is_accessible_canvas(canvas: Tag, excluded_tags: frozenset[str]) -> bool:
+    if _has_non_empty_attr(canvas, "aria-label") or _has_non_empty_attr(canvas, "aria-labelledby"):
+        return True
+    if count_visible_words(canvas, excluded_tags) > 0:
+        return True
+    for img in canvas.find_all("img"):
+        if is_excluded_node(img, excluded_tags=excluded_tags):
+            continue
+        if not _is_decorative_image(img) and _has_non_empty_attr(img, "alt"):
+            return True
+    return False
+
+
+def _is_lazy_image_placeholder(img: Tag) -> bool:
+    return (
+        _has_non_empty_attr(img, "data-src")
+        and not _has_non_empty_attr(img, "src")
+        and not _has_non_empty_attr(img, "srcset")
+    )
+
+
+def _has_language_tag(tag: Tag) -> bool:
+    if _has_non_empty_attr(tag, "data-language") or _has_non_empty_attr(tag, "data-lang"):
+        return True
+    raw_classes = tag.get("class")
+    if isinstance(raw_classes, str):
+        classes = raw_classes.split()
+    elif isinstance(raw_classes, list):
+        classes = [str(item) for item in raw_classes]
     else:
-        return False
-    return bool(tokens & DECORATIVE_IMAGE_ROLES)
+        classes = []
+    for cls in classes:
+        lowered = cls.strip().lower()
+        if (lowered.startswith("language-") and len(lowered) > len("language-")) or (
+            lowered.startswith("lang-") and len(lowered) > len("lang-")
+        ):
+            return True
+    return False
 
 
 def _score_semantic_structure(
@@ -140,11 +223,34 @@ def _score_citation_media(
     image_alt_coverage: float | None,
     blockquote_count: int,
     cite_count: int,
+    parseable_image_count: int | None = None,
+    svg_count: int = 0,
+    accessible_svg_count: int = 0,
+    video_count: int = 0,
+    captioned_video_count: int = 0,
+    audio_count: int = 0,
+    captioned_audio_count: int = 0,
+    canvas_count: int = 0,
+    accessible_canvas_count: int = 0,
 ) -> int:
-    if image_count == 0:
+    total_media = image_count + svg_count + video_count + audio_count + canvas_count
+    if total_media == 0:
         media_score = 10
     else:
-        media_score = round(10 * (image_alt_coverage or 0.0))
+        if parseable_image_count is not None:
+            effective_images = parseable_image_count
+        else:
+            effective_images = round(image_count * (image_alt_coverage or 0.0))
+        parseable_media = (
+            effective_images
+            + accessible_svg_count
+            + captioned_video_count
+            + captioned_audio_count
+            + accessible_canvas_count
+        )
+        media_score = round(10 * (parseable_media / total_media))
+        if parseable_media < total_media and media_score >= 10:
+            media_score = 9
 
     if blockquote_count > 0 and cite_count > 0:
         citation_score = 5
@@ -243,6 +349,76 @@ def analyze_content_structure(
     image_alt_coverage: float | None = (
         round(images_with_alt_count / image_count, 3) if image_count > 0 else None
     )
+    lazy_image_placeholder_count = sum(
+        1 for img in primary_images if _is_lazy_image_placeholder(img)
+    )
+    parseable_image_count = sum(
+        1
+        for img in primary_images
+        if isinstance(img.get("alt"), str)
+        and bool(img.get("alt").strip())
+        and not _is_lazy_image_placeholder(img)
+    )
+
+    primary_svgs = [
+        svg
+        for svg in snapshot.iter_primary_elements("svg")
+        if not _is_decorative_media(svg)
+        and not any(isinstance(parent, Tag) and parent.name == "svg" for parent in svg.parents)
+    ]
+    svg_count = len(primary_svgs)
+    accessible_svg_count = sum(1 for svg in primary_svgs if _is_accessible_svg(svg))
+    svg_accessibility_coverage: float | None = (
+        round(accessible_svg_count / svg_count, 3) if svg_count > 0 else None
+    )
+
+    primary_videos = snapshot.iter_primary_elements("video")
+    video_count = len(primary_videos)
+    captioned_video_count = sum(
+        1 for video in primary_videos if _has_caption_track(video, primary_excluded)
+    )
+
+    primary_audios = snapshot.iter_primary_elements("audio")
+    audio_count = len(primary_audios)
+    captioned_audio_count = sum(
+        1 for audio in primary_audios if _has_caption_track(audio, primary_excluded)
+    )
+
+    primary_canvases = [
+        canvas
+        for canvas in snapshot.iter_primary_elements("canvas")
+        if not _is_decorative_media(canvas)
+    ]
+    canvas_count = len(primary_canvases)
+    accessible_canvas_count = sum(
+        1 for canvas in primary_canvases if _is_accessible_canvas(canvas, primary_excluded)
+    )
+
+    primary_figures = snapshot.iter_primary_elements("figure")
+    figure_count = len(primary_figures)
+    figures_with_caption_count = sum(
+        1
+        for figure in primary_figures
+        if any(
+            not is_excluded_node(figcaption, excluded_tags=primary_excluded)
+            and bool(get_visible_text(figcaption, primary_excluded))
+            for figcaption in figure.find_all("figcaption")
+        )
+    )
+
+    code_block_count = 0
+    code_blocks_with_language_count = 0
+    for pre in snapshot.iter_primary_elements("pre"):
+        code_nodes = [
+            code
+            for code in pre.find_all("code")
+            if not is_excluded_node(code, excluded_tags=primary_excluded)
+        ]
+        if not code_nodes:
+            continue
+        code_block_count += 1
+        if _has_language_tag(pre) or any(_has_language_tag(code) for code in code_nodes):
+            code_blocks_with_language_count += 1
 
     blockquote_count = len(snapshot.iter_primary_elements("blockquote"))
     cite_count = len(snapshot.iter_primary_elements("cite"))
@@ -371,6 +547,65 @@ def analyze_content_structure(
                 ),
             )
         )
+    if lazy_image_placeholder_count > 0:
+        findings.append(
+            ContentStructureFinding(
+                code="lazy_image_placeholder",
+                severity="warning",
+                message=(
+                    f"{lazy_image_placeholder_count} primary-content <img> element(s) use data-src "
+                    "without a src or srcset attribute."
+                ),
+            )
+        )
+    if svg_count > 0 and accessible_svg_count < svg_count:
+        unlabeled_svgs = svg_count - accessible_svg_count
+        findings.append(
+            ContentStructureFinding(
+                code="unlabeled_svg",
+                severity="warning",
+                message=(
+                    f"{unlabeled_svgs} of {svg_count} primary-content inline <svg> element(s) lack "
+                    'accessible labels (<title>, <desc>, <text>, aria-label, aria-labelledby, or role="img").'
+                ),
+            )
+        )
+    if video_count > 0 and captioned_video_count < video_count:
+        uncaptioned_videos = video_count - captioned_video_count
+        findings.append(
+            ContentStructureFinding(
+                code="uncaptioned_video",
+                severity="warning",
+                message=(
+                    f"{uncaptioned_videos} of {video_count} primary-content <video> element(s) "
+                    "are missing caption or subtitle <track> elements."
+                ),
+            )
+        )
+    if audio_count > 0 and captioned_audio_count < audio_count:
+        uncaptioned_audios = audio_count - captioned_audio_count
+        findings.append(
+            ContentStructureFinding(
+                code="uncaptioned_audio",
+                severity="warning",
+                message=(
+                    f"{uncaptioned_audios} of {audio_count} primary-content <audio> element(s) "
+                    "are missing caption or subtitle <track> elements."
+                ),
+            )
+        )
+    if canvas_count > 0 and accessible_canvas_count < canvas_count:
+        missing_canvases = canvas_count - accessible_canvas_count
+        findings.append(
+            ContentStructureFinding(
+                code="missing_canvas_fallback",
+                severity="warning",
+                message=(
+                    f"{missing_canvases} of {canvas_count} primary-content <canvas> element(s) "
+                    "lack fallback text or aria-label attributes."
+                ),
+            )
+        )
 
     score_breakdown = {
         "semantic_structure": _score_semantic_structure(
@@ -399,6 +634,15 @@ def analyze_content_structure(
         "citation_media": _score_citation_media(
             image_count=image_count,
             image_alt_coverage=image_alt_coverage,
+            parseable_image_count=parseable_image_count,
+            svg_count=svg_count,
+            accessible_svg_count=accessible_svg_count,
+            video_count=video_count,
+            captioned_video_count=captioned_video_count,
+            audio_count=audio_count,
+            captioned_audio_count=captioned_audio_count,
+            canvas_count=canvas_count,
+            accessible_canvas_count=accessible_canvas_count,
             blockquote_count=blockquote_count,
             cite_count=cite_count,
         ),
@@ -436,6 +680,20 @@ def analyze_content_structure(
         image_count=image_count,
         images_with_alt_count=images_with_alt_count,
         image_alt_coverage=image_alt_coverage,
+        svg_count=svg_count,
+        accessible_svg_count=accessible_svg_count,
+        svg_accessibility_coverage=svg_accessibility_coverage,
+        video_count=video_count,
+        captioned_video_count=captioned_video_count,
+        audio_count=audio_count,
+        captioned_audio_count=captioned_audio_count,
+        canvas_count=canvas_count,
+        accessible_canvas_count=accessible_canvas_count,
+        figure_count=figure_count,
+        figures_with_caption_count=figures_with_caption_count,
+        lazy_image_placeholder_count=lazy_image_placeholder_count,
+        code_block_count=code_block_count,
+        code_blocks_with_language_count=code_blocks_with_language_count,
         blockquote_count=blockquote_count,
         cite_count=cite_count,
     )

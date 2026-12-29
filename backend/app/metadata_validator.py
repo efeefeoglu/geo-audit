@@ -43,6 +43,10 @@ KEY_ENTITIES = (
     "SoftwareApplication",
     "Dataset",
     "BreadcrumbList",
+    "ImageObject",
+    "VideoObject",
+    "AudioObject",
+    "MediaObject",
 )
 
 ENTITY_REQUIRED_PROPERTIES: dict[str, tuple[str, ...]] = {
@@ -60,7 +64,20 @@ ENTITY_REQUIRED_PROPERTIES: dict[str, tuple[str, ...]] = {
     "SoftwareApplication": ("name", "applicationCategory"),
     "Dataset": ("name", "description"),
     "BreadcrumbList": ("itemListElement",),
+    "ImageObject": ("contentUrl",),
+    "VideoObject": ("name", "contentUrl"),
+    "AudioObject": ("name", "contentUrl"),
+    "MediaObject": ("contentUrl",),
 }
+
+MEDIA_ENTITY_TYPES = frozenset({"ImageObject", "VideoObject", "AudioObject", "MediaObject"})
+_MEDIA_ATTRIBUTION_FIELDS = (
+    "creditText",
+    "copyrightNotice",
+    "license",
+    "acquireLicensePage",
+    "copyrightHolder",
+)
 
 ENTITY_LINK_FIELDS = ("@id", "sameAs", "publisher", "author")
 
@@ -171,6 +188,11 @@ class ExtractedMetadata:
     structured_entity_ids: list[str] = field(default_factory=list)
     structured_license_urls: list[str] = field(default_factory=list)
     structured_acquire_license_urls: list[str] = field(default_factory=list)
+    structured_credit_texts: list[str] = field(default_factory=list)
+    structured_copyright_notices: list[str] = field(default_factory=list)
+    structured_transcripts: list[str] = field(default_factory=list)
+    structured_digital_source_types: list[str] = field(default_factory=list)
+    primary_media_entities_missing_attribution: list[str] = field(default_factory=list)
     meta_authors: list[str] = field(default_factory=list)
     meta_publishers: list[str] = field(default_factory=list)
     meta_published_date: str | None = None
@@ -1068,6 +1090,25 @@ def _collect_schema_urls(value: object, target: list[str], *, base_url: str) -> 
             _collect_schema_urls(item, target, base_url=base_url)
 
 
+def _collect_schema_texts(
+    value: object,
+    target: list[str],
+    *,
+    dict_fields: tuple[str, ...] = ("text", "name", "url", "@id"),
+) -> None:
+    if isinstance(value, str):
+        append_unique(target, value)
+    elif isinstance(value, dict):
+        for field_name in dict_fields:
+            raw = value.get(field_name)
+            if isinstance(raw, str) and raw.strip():
+                append_unique(target, raw)
+                break
+    elif isinstance(value, list):
+        for item in value:
+            _collect_schema_texts(item, target, dict_fields=dict_fields)
+
+
 def _extract_structured_provenance(
     entities: Iterable[NormalizedEntity],
     *,
@@ -1081,6 +1122,10 @@ def _extract_structured_provenance(
     dates: dict[str, str | None],
     license_urls: list[str] | None = None,
     acquire_license_urls: list[str] | None = None,
+    credit_texts: list[str] | None = None,
+    copyright_notices: list[str] | None = None,
+    transcripts: list[str] | None = None,
+    digital_source_types: list[str] | None = None,
 ) -> None:
     for entity in entities:
         node = entity.node
@@ -1144,6 +1189,22 @@ def _extract_structured_provenance(
 
         if acquire_license_urls is not None and "acquireLicensePage" in node:
             _collect_schema_urls(node["acquireLicensePage"], acquire_license_urls, base_url=base_url)
+
+        if credit_texts is not None and "creditText" in node:
+            _collect_schema_texts(node["creditText"], credit_texts)
+
+        if copyright_notices is not None and "copyrightNotice" in node:
+            _collect_schema_texts(node["copyrightNotice"], copyright_notices)
+
+        if transcripts is not None and "transcript" in node:
+            _collect_schema_texts(node["transcript"], transcripts)
+
+        if digital_source_types is not None and "digitalSourceType" in node:
+            _collect_schema_texts(
+                node["digitalSourceType"],
+                digital_source_types,
+                dict_fields=("@id", "url", "name"),
+            )
 
 
 def _normalize_title_text(text: str) -> str:
@@ -1522,6 +1583,10 @@ def validate_metadata_graph(
     structured_entity_ids: list[str] = []
     structured_license_urls: list[str] = []
     structured_acquire_license_urls: list[str] = []
+    structured_credit_texts: list[str] = []
+    structured_copyright_notices: list[str] = []
+    structured_transcripts: list[str] = []
+    structured_digital_source_types: list[str] = []
     structured_dates: dict[str, str | None] = {"published": None, "modified": None}
 
     _extract_structured_provenance(
@@ -1536,7 +1601,35 @@ def validate_metadata_graph(
         dates=structured_dates,
         license_urls=structured_license_urls,
         acquire_license_urls=structured_acquire_license_urls,
+        credit_texts=structured_credit_texts,
+        copyright_notices=structured_copyright_notices,
+        transcripts=structured_transcripts,
+        digital_source_types=structured_digital_source_types,
     )
+
+    primary_media_entities_missing_attribution: list[str] = []
+    for primary_entity in primary_entities:
+        primary_node = primary_entity.node
+        media_types = [t for t in node_types(primary_node) if t in MEDIA_ENTITY_TYPES]
+        if not media_types:
+            continue
+        initial_visited = (
+            frozenset({primary_entity.entity_id}) if primary_entity.entity_id else frozenset()
+        )
+        has_attribution = any(
+            _validate_property_value(
+                primary_node.get(prop),
+                graph.id_index,
+                base_url=base_url,
+                visited_ids=initial_visited,
+            )[0]
+            for prop in _MEDIA_ATTRIBUTION_FIELDS
+        )
+        if not has_attribution:
+            label = media_types[0]
+            if primary_entity.entity_id:
+                label = f"{label} ({primary_entity.entity_id})"
+            append_unique(primary_media_entities_missing_attribution, label)
 
     meta_authors: list[str] = []
     for author in (
@@ -1597,6 +1690,11 @@ def validate_metadata_graph(
         structured_entity_ids=structured_entity_ids,
         structured_license_urls=structured_license_urls,
         structured_acquire_license_urls=structured_acquire_license_urls,
+        structured_credit_texts=structured_credit_texts,
+        structured_copyright_notices=structured_copyright_notices,
+        structured_transcripts=structured_transcripts,
+        structured_digital_source_types=structured_digital_source_types,
+        primary_media_entities_missing_attribution=primary_media_entities_missing_attribution,
         meta_authors=meta_authors,
         meta_publishers=meta_publishers,
         meta_published_date=meta_published_date,
