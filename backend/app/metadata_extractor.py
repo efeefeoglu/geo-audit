@@ -377,6 +377,7 @@ def extract_page_metadata(
         valid_context_count=meta_scan["valid_context_count"],  # type: ignore[arg-type]
         initial_issues=meta_scan["script_issues"],  # type: ignore[arg-type]
         rendered_types=rendered_types,
+        soup=parsed_soup,
     )
 
 

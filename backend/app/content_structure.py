@@ -183,6 +183,7 @@ def _score_chunkability(
     total_heading_count: int,
     words_per_heading: float | None,
     max_words_per_heading: int,
+    is_gated: bool = False,
 ) -> int:
     if oversized_paragraph_count == 0:
         paragraph_score = 15
@@ -197,7 +198,7 @@ def _score_chunkability(
         paragraph_score = 0
 
     if main_content_word_count < min_words_for_heading_density:
-        heading_density_score = 15
+        heading_density_score = 0 if is_gated else 15
     elif total_heading_count == 0:
         heading_density_score = 0
     elif words_per_heading is not None and words_per_heading <= max_words_per_heading:
@@ -266,6 +267,7 @@ def analyze_content_structure(
     source: str | DOMSnapshot,
     *,
     config: Settings | None = None,
+    is_gated: bool = False,
 ) -> ContentStructureReport:
     """Deterministically evaluate semantic HTML structure, RAG chunkability scorecard, and severity tiers."""
     cfg = config if config is not None else settings
@@ -507,6 +509,17 @@ def analyze_content_structure(
                 ),
             )
         )
+    if is_gated and main_content_word_count < cfg.min_words_for_heading_density:
+        findings.append(
+            ContentStructureFinding(
+                code="paywall_truncated_teaser",
+                severity="warning",
+                message=(
+                    f"Gated or paywalled page exposes only {main_content_word_count} primary words "
+                    f"(below {cfg.min_words_for_heading_density}); crawlers may only see a truncated teaser."
+                ),
+            )
+        )
     if main_content_word_count >= cfg.min_words_for_heading_density:
         if total_heading_count == 0:
             findings.append(
@@ -681,6 +694,7 @@ def analyze_content_structure(
             total_heading_count=total_heading_count,
             words_per_heading=words_per_heading,
             max_words_per_heading=cfg.max_words_per_heading,
+            is_gated=is_gated,
         ),
         "page_metadata": _score_page_metadata(
             has_title=has_title,

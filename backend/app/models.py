@@ -100,6 +100,10 @@ class CrawlAccessReport(BaseModel):
     waf_barriers: list[WafBarrier] = Field(default_factory=list)
     crawler_probes: list[CrawlerProbeResult] = Field(default_factory=list)
     probe_parity_passed: bool = True
+    access_gate_detected: bool = False
+    access_gate_type: Literal["auth_required", "payment_required"] | None = None
+    www_authenticate_schemes: list[str] = Field(default_factory=list)
+    payment_headers: dict[str, str] = Field(default_factory=dict)
     passed: bool = True
     error: str | None = None
 
@@ -262,6 +266,16 @@ class EntityCheck(BaseModel):
     entity_id: str | None = None
 
 
+class PaywallSelectorCheck(BaseModel):
+    css_selector: str | None = None
+    is_accessible_for_free: bool | None = None
+    valid_syntax: bool = True
+    matched_node_count: int = 0
+    entity_type: str = "WebPageElement"
+    owner_entity_type: str | None = None
+    error: str | None = None
+
+
 class SchemaReport(BaseModel):
     script_count: int
     types: list[str]
@@ -283,6 +297,12 @@ class SchemaReport(BaseModel):
     same_as_links: list[SameAsLink] = Field(default_factory=list)
     topic_entities: list[TopicEntity] = Field(default_factory=list)
     entity_identifiers: list[str] = Field(default_factory=list)
+    is_accessible_for_free: bool | None = None
+    paywall_declared: bool = False
+    paywall_has_part_count: int = 0
+    paywall_selector_checks: list[PaywallSelectorCheck] = Field(default_factory=list)
+    missing_paywall_selectors: list[str] = Field(default_factory=list)
+    invalid_paywall_selectors: list[str] = Field(default_factory=list)
 
 
 class ContentStructureFinding(BaseModel):

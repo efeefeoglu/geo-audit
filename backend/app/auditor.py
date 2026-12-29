@@ -2384,6 +2384,94 @@ async def check_discovery(
     )
 
 
+_AUTH_SCHEME_TOKEN_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+_PAYMENT_HEADER_NAMES = frozenset(
+    {
+        "payment-required",
+        "payment-response",
+        "x-payment",
+        "x-payment-required",
+        "x-payment-response",
+        "x-402-payment-required",
+        "x-paywall",
+        "x-crawl-price",
+        "x-toll-price",
+        "l402",
+    }
+)
+_PAYMENT_HEADER_PREFIXES = ("payment-", "x-payment-", "x-402-")
+
+
+def _parse_www_authenticate_schemes(headers: httpx.Headers | Mapping[str, str] | None) -> list[str]:
+    if not headers:
+        return []
+    raw_values: list[str] = []
+    if hasattr(headers, "get_list"):
+        raw_values.extend(headers.get_list("www-authenticate"))  # type: ignore[attr-defined]
+    else:
+        for key, value in headers.items():
+            if key.lower() == "www-authenticate" and isinstance(value, str):
+                raw_values.append(value)
+
+    schemes: list[str] = []
+    seen_lower: set[str] = set()
+    for raw in raw_values:
+        segments: list[str] = []
+        buf: list[str] = []
+        in_quotes = False
+        escape = False
+        for ch in raw:
+            if escape:
+                buf.append(ch)
+                escape = False
+            elif ch == "\\" and in_quotes:
+                buf.append(ch)
+                escape = True
+            elif ch == '"':
+                in_quotes = not in_quotes
+                buf.append(ch)
+            elif ch == "," and not in_quotes:
+                segments.append("".join(buf).strip())
+                buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            segments.append("".join(buf).strip())
+
+        for segment in segments:
+            if not segment:
+                continue
+            first_token = segment.split(None, 1)[0]
+            if "=" in first_token:
+                continue
+            if _AUTH_SCHEME_TOKEN_RE.match(first_token):
+                lower = first_token.lower()
+                if lower not in seen_lower:
+                    seen_lower.add(lower)
+                    schemes.append(first_token)
+    return schemes
+
+
+def _extract_payment_headers(headers: httpx.Headers | Mapping[str, str] | None) -> dict[str, str]:
+    if not headers:
+        return {}
+    payment_headers: dict[str, str] = {}
+    items = headers.multi_items() if hasattr(headers, "multi_items") else headers.items()  # type: ignore[attr-defined]
+    for key, value in items:
+        if not isinstance(value, str):
+            continue
+        cleaned_val = value.strip()
+        if not cleaned_val:
+            continue
+        key_lower = key.lower()
+        if key_lower in _PAYMENT_HEADER_NAMES or key_lower.startswith(_PAYMENT_HEADER_PREFIXES):
+            if key_lower in payment_headers:
+                payment_headers[key_lower] = f"{payment_headers[key_lower]}, {cleaned_val}"
+            else:
+                payment_headers[key_lower] = cleaned_val
+    return payment_headers
+
+
 def _merge_waf_barriers(existing: list[WafBarrier], incoming: Iterable[WafBarrier]) -> None:
     for barrier in incoming:
         if barrier not in existing:
@@ -2476,9 +2564,18 @@ async def _fetch_with_redirect_control(
         break
 
     final_status_code = int(getattr(response, "status_code", 200))
-    media_type = _normalize_media_type(_get_header(getattr(response, "headers", None), "content-type"))
+    resp_headers = getattr(response, "headers", None)
+    media_type = _normalize_media_type(_get_header(resp_headers, "content-type"))
     is_html = _is_html_response(media_type, raw_html)
     waf_detected = bool(waf_barriers)
+    access_gate_type: Literal["auth_required", "payment_required"] | None = None
+    if final_status_code == 401:
+        access_gate_type = "auth_required"
+    elif final_status_code == 402:
+        access_gate_type = "payment_required"
+    access_gate_detected = access_gate_type is not None
+    www_authenticate_schemes = _parse_www_authenticate_schemes(resp_headers)
+    payment_headers = _extract_payment_headers(resp_headers)
     crawl_access = CrawlAccessReport(
         initial_url=url,
         final_url=final_url,
@@ -2491,10 +2588,15 @@ async def _fetch_with_redirect_control(
         max_hops_exceeded=max_hops_exceeded,
         waf_detected=waf_detected,
         waf_barriers=waf_barriers,
+        access_gate_detected=access_gate_detected,
+        access_gate_type=access_gate_type,
+        www_authenticate_schemes=www_authenticate_schemes,
+        payment_headers=payment_headers,
         passed=(
             not redirect_loop
             and not max_hops_exceeded
             and not waf_detected
+            and not access_gate_detected
             and final_status_code not in ACCESS_BLOCK_STATUS_CODES
         ),
         error=access_error,
@@ -2931,7 +3033,10 @@ async def run_audit(
             return js_report, js_rendered_html, None
 
         raw_snapshot = build_dom_snapshot(raw_html)
-        content_structure = analyze_content_structure(raw_snapshot)
+        content_structure = analyze_content_structure(
+            raw_snapshot,
+            is_gated=crawl_access.access_gate_detected,
+        )
         robots_discovery_task = _robots_and_discovery()
         llms_tasks = [check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt")]
         javascript_task = _javascript_with_snapshot()
@@ -3009,6 +3114,9 @@ async def run_audit(
             headers=raw_response.headers,
             rendered_html=rendered_html,
         )
+
+        if schema_report.paywall_declared and not crawl_access.access_gate_detected:
+            content_structure = analyze_content_structure(raw_snapshot, is_gated=True)
 
         if javascript.rendering_available and rendered_html is not None:
             raw_meta_directives = (
