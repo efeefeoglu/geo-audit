@@ -1718,13 +1718,28 @@ def test_run_audit_and_api_endpoint_serialize_provenance_without_extra_requests(
         "https://example.com/llms-full.txt",
         "https://example.com/.well-known/tdmrep.json",
         "https://example.com/ai.txt",
+        "https://example.com/.well-known/agent-card.json",
+        "https://example.com/.well-known/agent.json",
+        "https://example.com/.well-known/api-catalog",
+        "https://example.com/.well-known/oauth-protected-resource",
+        "https://example.com/.well-known/mcp/server-card.json",
     }
 
     client = TestClient(app)
     response = client.post("/api/audit", json={"url": "https://example.com/article"})
     assert response.status_code == 200
     payload = response.json()
-    for key in ("requested_url", "final_url", "robots", "llms", "javascript", "schema", "provenance", "discovery"):
+    for key in (
+        "requested_url",
+        "final_url",
+        "robots",
+        "llms",
+        "javascript",
+        "schema",
+        "provenance",
+        "discovery",
+        "agent_discovery",
+    ):
         assert key in payload
     assert payload["provenance"]["passed"] is True
     assert payload["provenance"]["canonical_url"] == "https://example.com/article"
@@ -2972,16 +2987,21 @@ def test_api_audit_populates_passive_signals_on_robots_and_discovery_without_ext
         }
     ]
 
-    # Exact outbound requests including /ai.txt, bounded feed reachability probe, and bounded crawler probes
+    # Exact outbound requests including /ai.txt, well-known agent/API probes, bounded feed probe, and crawler probes
     probe_count = len(auditor.settings.crawler_probe_agents)
     requested_urls = [url for url, _ in requests_made]
-    assert len(requests_made) == 9 + probe_count
+    assert len(requests_made) == 14 + probe_count
     assert requested_urls.count("https://example.com/robots.txt") == 1
     assert requested_urls.count("https://example.com/sitemap.xml") == 1
     assert requested_urls.count("https://example.com/llms.txt") == 1
     assert requested_urls.count("https://example.com/llms-full.txt") == 1
     assert requested_urls.count("https://example.com/.well-known/tdmrep.json") == 1
     assert requested_urls.count("https://example.com/ai.txt") == 1
+    assert requested_urls.count("https://example.com/.well-known/agent-card.json") == 1
+    assert requested_urls.count("https://example.com/.well-known/agent.json") == 1
+    assert requested_urls.count("https://example.com/.well-known/api-catalog") == 1
+    assert requested_urls.count("https://example.com/.well-known/oauth-protected-resource") == 1
+    assert requested_urls.count("https://example.com/.well-known/mcp/server-card.json") == 1
     assert requested_urls.count("https://example.com/feed.xml") == 1
     assert requested_urls.count("https://example.com/docs/page") == 2 + probe_count
 

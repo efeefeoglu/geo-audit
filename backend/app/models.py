@@ -539,6 +539,112 @@ class MarkdownDeliveryReport(BaseModel):
     error: str | None = None
 
 
+class AgentLinkRelation(BaseModel):
+    rel: str
+    url: str
+    type: str | None = None
+    title: str | None = None
+    source: Literal["http_link_header", "api_catalog"] = "http_link_header"
+    reachable: bool | None = None
+    status_code: int | None = None
+    content_type: str | None = None
+    error: str | None = None
+
+
+class AgentCardReport(BaseModel):
+    url: str
+    final_url: str | None = None
+    found: bool = False
+    status_code: int | None = None
+    content_type: str | None = None
+    valid_media_type: bool = False
+    valid_json: bool = False
+    valid_schema: bool = False
+    byte_length: int | None = None
+    truncated: bool = False
+    legacy_fallback_used: bool = False
+    name: str | None = None
+    agent_url: str | None = None
+    version: str | None = None
+    capabilities: list[str] = Field(default_factory=list)
+    skills: list[str] = Field(default_factory=list)
+    passed: bool = True
+    findings: list[ValidationFinding] = Field(default_factory=list)
+    error: str | None = None
+
+
+class ApiCatalogReport(BaseModel):
+    url: str
+    final_url: str | None = None
+    found: bool = False
+    status_code: int | None = None
+    content_type: str | None = None
+    valid_media_type: bool = False
+    valid_json: bool = False
+    valid_schema: bool = False
+    byte_length: int | None = None
+    truncated: bool = False
+    linkset_count: int = 0
+    anchors: list[str] = Field(default_factory=list)
+    relations: list[AgentLinkRelation] = Field(default_factory=list)
+    passed: bool = True
+    findings: list[ValidationFinding] = Field(default_factory=list)
+    error: str | None = None
+
+
+class OAuthProtectedResourceReport(BaseModel):
+    url: str
+    final_url: str | None = None
+    found: bool = False
+    status_code: int | None = None
+    content_type: str | None = None
+    valid_media_type: bool = False
+    valid_json: bool = False
+    valid_schema: bool = False
+    byte_length: int | None = None
+    truncated: bool = False
+    resource: str | None = None
+    authorization_servers: list[str] = Field(default_factory=list)
+    scopes_supported: list[str] = Field(default_factory=list)
+    bearer_methods_supported: list[str] = Field(default_factory=list)
+    passed: bool = True
+    findings: list[ValidationFinding] = Field(default_factory=list)
+    error: str | None = None
+
+
+class MCPServerCardReport(BaseModel):
+    url: str
+    final_url: str | None = None
+    found: bool = False
+    status_code: int | None = None
+    content_type: str | None = None
+    valid_media_type: bool = False
+    valid_json: bool = False
+    valid_schema: bool = False
+    byte_length: int | None = None
+    truncated: bool = False
+    name: str | None = None
+    version: str | None = None
+    transport: str | None = None
+    endpoint: str | None = None
+    capabilities: list[str] = Field(default_factory=list)
+    passed: bool = True
+    findings: list[ValidationFinding] = Field(default_factory=list)
+    error: str | None = None
+
+
+class AgentDiscoveryReport(BaseModel):
+    agent_card: AgentCardReport
+    api_catalog: ApiCatalogReport
+    oauth_protected_resource: OAuthProtectedResourceReport
+    mcp_server_card: MCPServerCardReport
+    link_relations: list[AgentLinkRelation] = Field(default_factory=list)
+    deep_link_verification_performed: bool = False
+    passed: bool = True
+    issues: list[str] = Field(default_factory=list)
+    findings: list[ValidationFinding] = Field(default_factory=list)
+
+
 class AuditResponse(BaseModel):
     requested_url: str
     final_url: str
@@ -552,5 +658,6 @@ class AuditResponse(BaseModel):
     discovery: DiscoveryReport
     ai_policy: AIPolicyReport
     markdown_delivery: MarkdownDeliveryReport
+    agent_discovery: AgentDiscoveryReport
 
     model_config = {"populate_by_name": True}

@@ -16,6 +16,7 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
+from .agent_discovery import check_agent_discovery
 from .ai_policy import (
     AI_AGENT_CATEGORIES,
     build_ai_policy_report,
@@ -2745,6 +2746,16 @@ async def run_audit(
             llms_tasks = [check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt")]
             tdmrep_task = fetch_tdmrep_file(client, root, final_url)
             ai_txt_task = fetch_ai_txt_file(client, root, final_url)
+            agent_discovery_task = check_agent_discovery(
+                client,
+                root,
+                final_url,
+                response_headers=raw_response.headers,
+                depth=depth,
+                probe_deadline=probe_deadline,
+                deep_deadline=deep_deadline,
+                validate_url=validate_public_url,
+            )
             crawler_probes_task = _run_crawler_probes(
                 client,
                 url,
@@ -2758,12 +2769,14 @@ async def run_audit(
                 llms_full_txt,
                 tdmrep_file,
                 ai_txt_file,
+                agent_discovery,
                 (crawler_probes, probe_parity_passed),
             ) = await asyncio.gather(
                 robots_discovery_task,
                 *llms_tasks,
                 tdmrep_task,
                 ai_txt_task,
+                agent_discovery_task,
                 crawler_probes_task,
             )
 
@@ -2828,6 +2841,7 @@ async def run_audit(
                 discovery=discovery,
                 ai_policy=ai_policy,
                 markdown_delivery=markdown_delivery,
+                agent_discovery=agent_discovery,
             )
 
         async def _javascript_with_snapshot() -> tuple[JavaScriptReport, str | None, DOMSnapshot | None]:
@@ -2851,6 +2865,16 @@ async def run_audit(
         javascript_task = _javascript_with_snapshot()
         tdmrep_task = fetch_tdmrep_file(client, root, final_url)
         ai_txt_task = fetch_ai_txt_file(client, root, final_url)
+        agent_discovery_task = check_agent_discovery(
+            client,
+            root,
+            final_url,
+            response_headers=raw_response.headers,
+            depth=depth,
+            probe_deadline=probe_deadline,
+            deep_deadline=deep_deadline,
+            validate_url=validate_public_url,
+        )
         markdown_task = check_markdown_delivery(
             client,
             final_url,
@@ -2873,6 +2897,7 @@ async def run_audit(
             (javascript, rendered_html, rendered_snapshot),
             tdmrep_file,
             ai_txt_file,
+            agent_discovery,
             markdown_delivery,
             (crawler_probes, probe_parity_passed),
         ) = await asyncio.gather(
@@ -2881,6 +2906,7 @@ async def run_audit(
             javascript_task,
             tdmrep_task,
             ai_txt_task,
+            agent_discovery_task,
             markdown_task,
             crawler_probes_task,
         )
@@ -3031,4 +3057,5 @@ async def run_audit(
         discovery=discovery,
         ai_policy=ai_policy,
         markdown_delivery=markdown_delivery,
+        agent_discovery=agent_discovery,
     )
