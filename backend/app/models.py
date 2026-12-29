@@ -1,6 +1,7 @@
+import re
 from typing import Literal
 
-from pydantic import AnyHttpUrl, BaseModel, Field
+from pydantic import AnyHttpUrl, BaseModel, Field, field_validator
 
 
 LLMsLinkCheckMode = Literal["syntax", "sampled", "full"]
@@ -11,6 +12,20 @@ class AuditRequest(BaseModel):
     include_deep_verification: bool = False
     depth: Literal["standard", "deep"] = "standard"
     llms_link_check_mode: LLMsLinkCheckMode = "sampled"
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def default_to_https(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+
+        value = value.strip()
+        if value.startswith("//"):
+            return f"https:{value}"
+        # A numeric port on a bare host is not a URL scheme.
+        if value and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:(?!\d+(?:$|[/?#]))", value):
+            return f"https://{value}"
+        return value
 
 
 class ValidationFinding(BaseModel):
