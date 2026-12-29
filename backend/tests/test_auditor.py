@@ -1085,10 +1085,11 @@ def test_check_robots_parses_x_robots_tag_headers():
         PageDirective(source="x-robots-tag", directive="noai", target="GPTBot"),
         PageDirective(source="x-robots-tag", directive="noimageai", target="GPTBot"),
         PageDirective(source="x-robots-tag", directive="nosnippet", target="OAI-SearchBot"),
+        PageDirective(source="x-robots-tag", directive="max-snippet", target=None, value="0"),
     ]
-    assert bot_specific.search_passed is True
+    assert bot_specific.search_passed is False
     assert bot_specific.training_passed is False
-    assert bot_specific.passed is True
+    assert bot_specific.passed is False
 
     assert search_bot_block.page_directives == [
         PageDirective(source="x-robots-tag", directive="noindex", target="OAI-SearchBot"),
@@ -1096,6 +1097,190 @@ def test_check_robots_parses_x_robots_tag_headers():
     assert search_bot_block.search_passed is False
     assert search_bot_block.training_passed is True
     assert search_bot_block.passed is False
+
+
+def test_check_robots_snippet_and_expiration_directives_headers_and_meta():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+
+    html_meta_max_snippet_zero = """
+    <html>
+      <head>
+        <meta name="robots" content="max-snippet:0, max-image-preview:none, max-video-preview:0" />
+      </head>
+      <body>Hello</body>
+    </html>
+    """
+    html_meta_expired_rfc2822 = """
+    <html>
+      <head>
+        <meta name="robots" content="unavailable_after: Mon, 25 Jun 2020 15:00:00 GMT, max-snippet: 160" />
+      </head>
+      <body>Hello</body>
+    </html>
+    """
+    html_meta_future_iso = """
+    <html>
+      <head>
+        <meta name="robots" content="unavailable_after: 2099-12-31T23:59:59Z, max-snippet: -1" />
+      </head>
+      <body>Hello</body>
+    </html>
+    """
+    html_meta_malformed = """
+    <html>
+      <head>
+        <meta name="robots" content="max-snippet: not-a-number, unavailable_after: not-a-date" />
+      </head>
+      <body>Hello</body>
+    </html>
+    """
+
+    async def _run():
+        async with _mock_client(handler) as client:
+            nosnippet_search_bot = await check_robots(
+                client,
+                "https://example.com/page",
+                response_headers={"X-Robots-Tag": "OAI-SearchBot: nosnippet"},
+            )
+            nosnippet_training_bot = await check_robots(
+                client,
+                "https://example.com/page",
+                response_headers={"X-Robots-Tag": "GPTBot: nosnippet"},
+            )
+            header_expired_rfc2822 = await check_robots(
+                client,
+                "https://example.com/page",
+                response_headers=httpx.Headers([
+                    (
+                        "X-Robots-Tag",
+                        "OAI-SearchBot: unavailable_after: Mon, 25 Jun 2020 15:00:00 GMT, max-image-preview: standard",
+                    ),
+                ]),
+            )
+            header_future_rfc2822 = await check_robots(
+                client,
+                "https://example.com/page",
+                response_headers=httpx.Headers([
+                    ("X-Robots-Tag", "unavailable_after: Thu, 31 Dec 2099 23:59:59 GMT"),
+                ]),
+            )
+            meta_zero = await check_robots(
+                client, "https://example.com/page", html=html_meta_max_snippet_zero
+            )
+            meta_expired = await check_robots(
+                client, "https://example.com/page", html=html_meta_expired_rfc2822
+            )
+            meta_future = await check_robots(
+                client, "https://example.com/page", html=html_meta_future_iso
+            )
+            meta_malformed = await check_robots(
+                client, "https://example.com/page", html=html_meta_malformed
+            )
+            return (
+                nosnippet_search_bot,
+                nosnippet_training_bot,
+                header_expired_rfc2822,
+                header_future_rfc2822,
+                meta_zero,
+                meta_expired,
+                meta_future,
+                meta_malformed,
+            )
+
+    (
+        nosnippet_search_bot,
+        nosnippet_training_bot,
+        header_expired_rfc2822,
+        header_future_rfc2822,
+        meta_zero,
+        meta_expired,
+        meta_future,
+        meta_malformed,
+    ) = asyncio.run(_run())
+
+    assert nosnippet_search_bot.page_directives == [
+        PageDirective(source="x-robots-tag", directive="nosnippet", target="OAI-SearchBot"),
+    ]
+    assert nosnippet_search_bot.search_passed is False
+    assert nosnippet_search_bot.passed is False
+    assert nosnippet_search_bot.training_passed is True
+
+    assert nosnippet_training_bot.search_passed is True
+    assert nosnippet_training_bot.passed is True
+
+    assert header_expired_rfc2822.page_directives == [
+        PageDirective(
+            source="x-robots-tag",
+            directive="unavailable_after",
+            target="OAI-SearchBot",
+            value="Mon, 25 Jun 2020 15:00:00 GMT",
+        ),
+        PageDirective(
+            source="x-robots-tag",
+            directive="max-image-preview",
+            target="OAI-SearchBot",
+            value="standard",
+        ),
+    ]
+    assert header_expired_rfc2822.search_passed is False
+    assert header_expired_rfc2822.passed is False
+    assert header_expired_rfc2822.training_passed is True
+
+    assert header_future_rfc2822.page_directives == [
+        PageDirective(
+            source="x-robots-tag",
+            directive="unavailable_after",
+            target=None,
+            value="Thu, 31 Dec 2099 23:59:59 GMT",
+        ),
+    ]
+    assert header_future_rfc2822.search_passed is True
+    assert header_future_rfc2822.passed is True
+    assert header_future_rfc2822.training_passed is True
+
+    assert meta_zero.page_directives == [
+        PageDirective(source="meta", directive="max-snippet", target=None, value="0"),
+        PageDirective(source="meta", directive="max-image-preview", target=None, value="none"),
+        PageDirective(source="meta", directive="max-video-preview", target=None, value="0"),
+    ]
+    assert meta_zero.search_passed is False
+    assert meta_zero.passed is False
+    assert meta_zero.training_passed is True
+
+    assert meta_expired.page_directives == [
+        PageDirective(
+            source="meta",
+            directive="unavailable_after",
+            target=None,
+            value="Mon, 25 Jun 2020 15:00:00 GMT",
+        ),
+        PageDirective(source="meta", directive="max-snippet", target=None, value="160"),
+    ]
+    assert meta_expired.search_passed is False
+    assert meta_expired.training_passed is False
+    assert meta_expired.passed is False
+
+    assert meta_future.page_directives == [
+        PageDirective(
+            source="meta",
+            directive="unavailable_after",
+            target=None,
+            value="2099-12-31T23:59:59Z",
+        ),
+        PageDirective(source="meta", directive="max-snippet", target=None, value="-1"),
+    ]
+    assert meta_future.search_passed is True
+    assert meta_future.training_passed is True
+    assert meta_future.passed is True
+
+    assert meta_malformed.page_directives == [
+        PageDirective(source="meta", directive="max-snippet", target=None, value="not-a-number"),
+        PageDirective(source="meta", directive="unavailable_after", target=None, value="not-a-date"),
+    ]
+    assert meta_malformed.search_passed is True
+    assert meta_malformed.training_passed is True
+    assert meta_malformed.passed is True
 
 
 def test_check_robots_parses_html_meta_directives():

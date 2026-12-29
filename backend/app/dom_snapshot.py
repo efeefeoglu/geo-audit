@@ -40,6 +40,8 @@ class DOMSnapshot:
     primary_word_count: int
     boilerplate_word_count: int
     primary_headings: tuple[tuple[int, str], ...]
+    data_nosnippet_element_count: int = 0
+    data_nosnippet_primary_word_count: int = 0
 
     @property
     def primary_excluded_tags(self) -> frozenset[str]:
@@ -130,6 +132,51 @@ def count_visible_words(
             continue
         total += len(WORD_RE.findall(str(node)))
     return total
+
+
+def has_data_nosnippet(node: Tag | NavigableString) -> bool:
+    if isinstance(node, Tag) and node.attrs is not None and node.has_attr("data-nosnippet"):
+        return True
+    for parent in node.parents:
+        if isinstance(parent, Tag) and parent.attrs is not None and parent.has_attr("data-nosnippet"):
+            return True
+    return False
+
+
+def count_data_nosnippet_words(
+    root: Tag | BeautifulSoup,
+    excluded_tags: frozenset[str] = NON_CONTENT_TAGS,
+) -> int:
+    if isinstance(root, Tag) and is_excluded_node(root, excluded_tags=excluded_tags):
+        return 0
+    total = 0
+    for node in root.descendants:
+        if type(node) is not NavigableString:
+            continue
+        if is_excluded_node(node, excluded_tags=excluded_tags):
+            continue
+        if has_data_nosnippet(node):
+            total += len(WORD_RE.findall(str(node)))
+    return total
+
+
+def _count_data_nosnippet_elements(scope: Tag | BeautifulSoup) -> int:
+    count = 0
+    if (
+        isinstance(scope, Tag)
+        and scope.attrs is not None
+        and scope.has_attr("data-nosnippet")
+        and not is_excluded_node(scope, excluded_tags=NON_CONTENT_TAGS)
+    ):
+        count += 1
+    for tag in scope.find_all(True):
+        if (
+            tag.attrs is not None
+            and tag.has_attr("data-nosnippet")
+            and not is_excluded_node(tag, excluded_tags=NON_CONTENT_TAGS)
+        ):
+            count += 1
+    return count
 
 
 def _extract_head_metadata(soup: BeautifulSoup) -> HeadMetadata:
@@ -237,6 +284,19 @@ def build_dom_snapshot(raw_html: str) -> DOMSnapshot:
                 continue
             primary_headings.append((int(heading.name[1]), text))
 
+    data_nosnippet_element_count = _count_data_nosnippet_elements(body_scope)
+    if uses_primary_landmarks:
+        data_nosnippet_primary_word_count = sum(
+            count_data_nosnippet_words(node, NON_CONTENT_TAGS) for node in primary_nodes
+        )
+    else:
+        data_nosnippet_primary_word_count = count_data_nosnippet_words(
+            body_scope, NON_CONTENT_TAGS | BOILERPLATE_TAGS
+        )
+    data_nosnippet_primary_word_count = min(
+        data_nosnippet_primary_word_count, primary_word_count
+    )
+
     return DOMSnapshot(
         soup=soup,
         head_metadata=head_metadata,
@@ -249,4 +309,6 @@ def build_dom_snapshot(raw_html: str) -> DOMSnapshot:
         primary_word_count=primary_word_count,
         boilerplate_word_count=boilerplate_word_count,
         primary_headings=tuple(primary_headings),
+        data_nosnippet_element_count=data_nosnippet_element_count,
+        data_nosnippet_primary_word_count=data_nosnippet_primary_word_count,
     )

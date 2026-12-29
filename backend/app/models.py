@@ -33,8 +33,19 @@ class AgentRule(BaseModel):
 
 class PageDirective(BaseModel):
     source: Literal["x-robots-tag", "meta"]
-    directive: Literal["noindex", "noai", "noimageai", "nosnippet", "none"]
+    directive: Literal[
+        "noindex",
+        "noai",
+        "noimageai",
+        "nosnippet",
+        "none",
+        "max-snippet",
+        "max-image-preview",
+        "max-video-preview",
+        "unavailable_after",
+    ]
     target: str | None = None
+    value: str | None = None
     hop_url: str | None = None
 
 
@@ -295,6 +306,9 @@ class ContentStructureReport(BaseModel):
     code_blocks_with_language_count: int = 0
     blockquote_count: int = 0
     cite_count: int = 0
+    data_nosnippet_count: int = 0
+    data_nosnippet_word_count: int = 0
+    data_nosnippet_word_ratio: float = 0.0
 
 
 class HreflangLink(BaseModel):

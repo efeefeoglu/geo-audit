@@ -116,3 +116,49 @@ def test_dom_snapshot_preserves_visible_inline_svg_without_word_count_leakage():
     assert primary_svgs[0].get("aria-label") == "Pipeline diagram"
     assert primary_svgs[0].find("title").get_text(strip=True) == "Pipeline Diagram"
 
+
+def test_dom_snapshot_measures_data_nosnippet_without_changing_visible_word_counts():
+    baseline_html = """
+    <html>
+      <body>
+        <header>Site Header Nav</header>
+        <main>
+          <h1>Guide Title</h1>
+          <p>Visible intro paragraph.</p>
+          <section>
+            <p>Excluded main body text <span>with nested words</span>.</p>
+          </section>
+        </main>
+        <footer>Footer boilerplate text</footer>
+      </body>
+    </html>
+    """
+    nosnippet_html = """
+    <html>
+      <body>
+        <header>Site Header Nav</header>
+        <main>
+          <h1>Guide Title</h1>
+          <p>Visible intro paragraph.</p>
+          <section data-nosnippet>
+            <p>Excluded main body text <span data-nosnippet>with nested words</span>.</p>
+          </section>
+          <div hidden data-nosnippet><p>Hidden excluded text</p></div>
+        </main>
+        <footer data-nosnippet>Footer boilerplate text</footer>
+      </body>
+    </html>
+    """
+    baseline = build_dom_snapshot(baseline_html)
+    with_nosnippet = build_dom_snapshot(nosnippet_html)
+
+    assert with_nosnippet.total_word_count == baseline.total_word_count
+    assert with_nosnippet.primary_word_count == baseline.primary_word_count
+    assert with_nosnippet.boilerplate_word_count == baseline.boilerplate_word_count
+    assert with_nosnippet.primary_headings == baseline.primary_headings
+
+    # 3 visible data-nosnippet elements (section, nested span, footer); hidden div is stripped.
+    assert with_nosnippet.data_nosnippet_element_count == 3
+    # Primary words excluded: "Excluded main body text with nested words" = 7 (no double count, footer excluded).
+    assert with_nosnippet.data_nosnippet_primary_word_count == 7
+

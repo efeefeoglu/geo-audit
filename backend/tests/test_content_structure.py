@@ -672,3 +672,76 @@ def test_lazy_image_placeholder_without_src_or_srcset_flagged_and_withholds_full
     assert report.score_breakdown["citation_media"] == 5
 
 
+def test_data_nosnippet_emits_warning_or_error_for_primary_content_and_ignores_boilerplate():
+    boilerplate_only_html = """
+    <html>
+      <head>
+        <title>Article Title</title>
+        <meta name="description" content="Clean article with boilerplate data-nosnippet.">
+      </head>
+      <body>
+        <main>
+          <h1>Article Title</h1>
+          <p>Ten primary content words remain fully quotable for AI answer engines.</p>
+        </main>
+        <footer data-nosnippet>Cookie notice and legal links</footer>
+      </body>
+    </html>
+    """
+    boilerplate_report = analyze_content_structure(boilerplate_only_html)
+    assert boilerplate_report.passed is True
+    assert boilerplate_report.data_nosnippet_count == 1
+    assert boilerplate_report.data_nosnippet_word_count == 0
+    assert boilerplate_report.data_nosnippet_word_ratio == 0.0
+    assert not any("nosnippet" in f.code for f in boilerplate_report.findings)
+
+    partial_html = """
+    <html>
+      <head>
+        <title>Article Title</title>
+        <meta name="description" content="Article with partial primary data-nosnippet.">
+      </head>
+      <body>
+        <main>
+          <h1>Article Title</h1>
+          <p>This primary paragraph has plenty of visible quotable words for search engines.</p>
+          <div data-nosnippet><p>Four hidden snippet words.</p></div>
+        </main>
+      </body>
+    </html>
+    """
+    partial_report = analyze_content_structure(partial_html)
+    assert partial_report.passed is True
+    assert partial_report.data_nosnippet_count == 1
+    assert partial_report.data_nosnippet_word_count == 4
+    assert 0.0 < partial_report.data_nosnippet_word_ratio < 0.5
+    warning_findings = [f for f in partial_report.findings if f.code == "data_nosnippet_hides_primary_content"]
+    assert len(warning_findings) == 1
+    assert warning_findings[0].severity == "warning"
+
+    blocked_html = """
+    <html>
+      <head>
+        <title>Article Title</title>
+        <meta name="description" content="Article with majority primary data-nosnippet.">
+      </head>
+      <body>
+        <main>
+          <h1>Article Title</h1>
+          <section data-nosnippet>
+            <p>Most of the primary article content is wrapped in data-nosnippet so answer engines cannot quote it.</p>
+          </section>
+        </main>
+      </body>
+    </html>
+    """
+    blocked_report = analyze_content_structure(blocked_html)
+    assert blocked_report.passed is False
+    assert blocked_report.data_nosnippet_count == 1
+    assert blocked_report.data_nosnippet_word_count == 16
+    assert blocked_report.data_nosnippet_word_ratio >= 0.5
+    error_findings = [f for f in blocked_report.findings if f.code == "data_nosnippet_blocks_primary_content"]
+    assert len(error_findings) == 1
+    assert error_findings[0].severity == "error"
+
+
