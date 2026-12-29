@@ -3,10 +3,14 @@ from typing import Literal
 from pydantic import AnyHttpUrl, BaseModel, Field
 
 
+LLMsLinkCheckMode = Literal["syntax", "sampled", "full"]
+
+
 class AuditRequest(BaseModel):
     url: AnyHttpUrl
     include_deep_verification: bool = False
     depth: Literal["standard", "deep"] = "standard"
+    llms_link_check_mode: LLMsLinkCheckMode = "sampled"
 
 
 class ValidationFinding(BaseModel):
@@ -97,6 +101,15 @@ class RobotsReport(BaseModel):
     error: str | None = None
 
 
+class LLMsLinkCheck(BaseModel):
+    url: str
+    valid_syntax: bool = True
+    has_description: bool = False
+    reachable: bool | None = None
+    status_code: int | None = None
+    error: str | None = None
+
+
 class LLMsFileReport(BaseModel):
     url: str
     found: bool
@@ -112,7 +125,12 @@ class LLMsFileReport(BaseModel):
     checked_link_count: int = 0
     broken_link_count: int = 0
     described_link_count: int = 0
+    link_check_mode: LLMsLinkCheckMode = "sampled"
+    link_checks: list[LLMsLinkCheck] = Field(default_factory=list)
+    link_checks_truncated: bool = False
     estimated_tokens: int = 0
+    token_encoding: str | None = None
+    token_budget_tier: Literal["compact", "standard", "large", "oversized"] | None = None
     exceeds_token_budget: bool = False
     issues: list[str] = Field(default_factory=list)
     error: str | None = None
