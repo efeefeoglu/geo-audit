@@ -154,6 +154,12 @@ class JavaScriptReport(BaseModel):
     raw_primary_heading_count: int | None = None
     rendered_primary_heading_count: int | None = None
     primary_heading_parity: bool | None = None
+    parity_passed: bool | None = None
+    directive_parity: bool | None = None
+    metadata_parity: bool | None = None
+    schema_parity: bool | None = None
+    structure_parity: bool | None = None
+    findings: list[ValidationFinding] = Field(default_factory=list)
 
 
 class EntityCheck(BaseModel):

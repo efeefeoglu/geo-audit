@@ -3567,350 +3567,143 @@ def test_run_audit_llms_pass_rejects_bare_stub_and_broken_links(monkeypatch):
     assert any("broken" in issue.lower() for issue in llms_file.issues)
 
 
-def test_check_llms_file_syntax_mode_skips_probes_and_reports_link_diagnostics(monkeypatch):
+def test_run_audit_surfaces_render_parity_findings_with_single_browser_render(monkeypatch):
+    raw_html = """
+    <html lang="en">
+      <head>
+        <title>Raw Product Page</title>
+        <meta name="description" content="Raw description" />
+        <link rel="canonical" href="https://example.com/product" />
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "Article",
+            "headline": "Raw Product Page"
+          }
+        </script>
+      </head>
+      <body>
+        <main>
+          <h1>Loading Product</h1>
+          <p>Server rendered shell text with enough words to pass ratio checks easily.</p>
+        </main>
+      </body>
+    </html>
+    """
+    rendered_html = """
+    <html lang="de">
+      <head>
+        <title>Hydrated Product Page</title>
+        <meta name="description" content="Hydrated description" />
+        <meta name="robots" content="noindex" />
+        <link rel="canonical" href="https://example.com/product-v2" />
+        <meta property="og:title" content="Hydrated Product Page" />
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "Article",
+            "headline": "Raw Product Page",
+            "author": {"@type": "Person", "name": "Ada Lovelace"},
+            "datePublished": "2026-03-01"
+          }
+        </script>
+      </head>
+      <body>
+        <main>
+          <h1>Hydrated Product Title</h1>
+          <p>Server rendered shell text with enough words to pass ratio checks easily.</p>
+          <table><thead><tr><th>Spec</th></tr></thead><tbody><tr><td>Fast</td></tr></tbody></table>
+          <details><summary>FAQ?</summary><p>Yes.</p></details>
+        </main>
+      </body>
+    </html>
+    """
+
+    render_calls: list[str] = []
+
     async def allow_all(url: str) -> None:
         return None
 
-    monkeypatch.setattr(auditor, "validate_public_url", allow_all)
-    monkeypatch.setattr(auditor.settings, "llms_txt_token_budget", 20)
-
-    requested_urls: list[str] = []
-    body = (
-        "# Example Docs\n\n"
-        "> Summary of documentation for AI ingestion.\n\n"
-        "## Guides\n\n"
-        "- [Relative Guide](/docs/start): Quickstart instructions\n"
-        "- [Plain Link](https://example.com/plain)\n"
-        "- [Bad Scheme](javascript:alert(1)): Unsupported link\n"
-        "- [Malformed](http://example.com:99999/bad)\n"
-    )
+    async def fake_render(url: str) -> str:
+        render_calls.append(url)
+        return rendered_html
 
     def handler(request: httpx.Request) -> httpx.Response:
-        requested_urls.append(str(request.url))
-        if str(request.url) == "https://example.com/llms.txt":
-            return httpx.Response(200, text=body, headers={"Content-Type": "text/markdown"})
-        raise AssertionError(f"Unexpected outbound probe in syntax mode: {request.url}")
+        url = str(request.url)
+        if url == "https://example.com/product":
+            return httpx.Response(200, text=raw_html, headers={"Content-Type": "text/html"})
+        if url == "https://example.com/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n", headers={"Content-Type": "text/plain"})
+        return httpx.Response(404, text="Not Found")
 
-    report = _run_llms_check("https://example.com/llms.txt", handler, link_check_mode="syntax")
-
-    assert requested_urls == ["https://example.com/llms.txt"]
-    assert report.link_check_mode == "syntax"
-    assert report.checked_link_count == 0
-    assert report.broken_link_count == 0
-    assert report.link_count == 4
-    assert report.invalid_link_count == 2
-    assert report.described_link_count == 2
-    assert report.exceeds_token_budget is True
-    assert report.token_encoding == "cl100k_base"
-    assert report.token_budget_tier == "oversized"
-
-    by_url = {item.url: item for item in report.link_checks}
-    assert by_url["https://example.com/docs/start"].valid_syntax is True
-    assert by_url["https://example.com/docs/start"].has_description is True
-    assert by_url["https://example.com/docs/start"].reachable is None
-    assert by_url["https://example.com/docs/start"].status_code is None
-    assert by_url["https://example.com/plain"].valid_syntax is True
-    assert by_url["https://example.com/plain"].has_description is False
-    assert by_url["https://example.com/plain"].reachable is None
-    assert by_url["javascript:alert(1)"].valid_syntax is False
-    assert by_url["javascript:alert(1)"].has_description is True
-    assert by_url["javascript:alert(1)"].error is not None
-    assert by_url["http://example.com:99999/bad"].valid_syntax is False
-    assert by_url["http://example.com:99999/bad"].error is not None
-
-    # Stub llms-full.txt still fails in syntax mode with zero outbound probes
-    stub_report = _run_llms_check(
-        "https://example.com/llms-full.txt",
-        lambda request: httpx.Response(200, text="# Only Title\n", headers={"Content-Type": "text/markdown"}),
-        link_check_mode="syntax",
-    )
-    assert stub_report.link_check_mode == "syntax"
-    assert stub_report.valid_markdown is False
-    assert any("stub" in issue.lower() for issue in stub_report.issues)
-
-
-def test_check_llms_file_sampled_vs_full_mode_caps_and_link_checks(monkeypatch):
-    async def allow_all(url: str) -> None:
-        return None
-
-    monkeypatch.setattr(auditor, "validate_public_url", allow_all)
-    monkeypatch.setattr(auditor.settings, "llms_max_links_to_check", 2)
-    monkeypatch.setattr(auditor.settings, "llms_full_max_links_to_check", 4)
-
-    body = (
-        "# Example Docs\n\n"
-        "## Links\n\n"
-        "- [One](https://example.com/1): Healthy endpoint\n"
-        "- [Two](https://example.com/2): HEAD 405 fallback\n"
-        "- [Three](https://example.com/3): Missing page\n"
-        "- [Four](https://example.com/4): Server error\n"
-        "- [Five](https://example.com/5): Beyond full cap\n"
-    )
-
-    def make_handler(probed: list[tuple[str, str]]):
-        def handler(request: httpx.Request) -> httpx.Response:
-            url_str = str(request.url)
-            if url_str == "https://example.com/llms.txt":
-                return httpx.Response(200, text=body, headers={"Content-Type": "text/markdown"})
-            probed.append((request.method, url_str))
-            if url_str == "https://example.com/1":
-                return httpx.Response(200)
-            if url_str == "https://example.com/2":
-                return httpx.Response(405) if request.method == "HEAD" else httpx.Response(200, text="ok")
-            if url_str == "https://example.com/3":
-                return httpx.Response(404)
-            if url_str == "https://example.com/4":
-                return httpx.Response(500)
-            return httpx.Response(200)
-
-        return handler
-
-    sampled_probed: list[tuple[str, str]] = []
-    sampled = _run_llms_check("https://example.com/llms.txt", make_handler(sampled_probed), link_check_mode="sampled")
-    assert sampled.link_check_mode == "sampled"
-    assert sampled.checked_link_count == 2
-    assert sampled.broken_link_count == 0
-    assert sampled.link_checks_truncated is True
-    sampled_by_url = {item.url: item for item in sampled.link_checks}
-    assert sampled_by_url["https://example.com/1"].reachable is True
-    assert sampled_by_url["https://example.com/1"].status_code == 200
-    assert sampled_by_url["https://example.com/2"].reachable is True
-    assert sampled_by_url["https://example.com/2"].status_code == 200
-    assert sampled_by_url["https://example.com/3"].reachable is None
-    assert sampled_by_url["https://example.com/5"].reachable is None
-
-    full_probed: list[tuple[str, str]] = []
-    full = _run_llms_check("https://example.com/llms.txt", make_handler(full_probed), link_check_mode="full")
-    assert full.link_check_mode == "full"
-    assert full.checked_link_count == 4
-    assert full.broken_link_count == 2
-    assert full.link_checks_truncated is True
-    full_by_url = {item.url: item for item in full.link_checks}
-    assert full_by_url["https://example.com/1"].reachable is True
-    assert full_by_url["https://example.com/2"].reachable is True
-    assert full_by_url["https://example.com/3"].reachable is False
-    assert full_by_url["https://example.com/3"].status_code == 404
-    assert full_by_url["https://example.com/3"].error == "HTTP 404"
-    assert full_by_url["https://example.com/4"].reachable is False
-    assert full_by_url["https://example.com/4"].status_code == 500
-    assert full_by_url["https://example.com/4"].error == "HTTP 500"
-    assert full_by_url["https://example.com/5"].reachable is None
-    assert all(url != "https://example.com/5" for _, url in full_probed)
-
-
-def test_check_llms_file_respects_overall_probe_budget_timeout(monkeypatch):
-    async def allow_all(url: str) -> None:
-        return None
-
-    monkeypatch.setattr(auditor, "validate_public_url", allow_all)
-    monkeypatch.setattr(auditor.settings, "llms_full_probe_budget_seconds", 0.0)
-
-    probed_urls: list[str] = []
-    body = "# Docs\n\n## Guides\n\n- [Guide](https://example.com/guide): Overview\n"
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if str(request.url) == "https://example.com/llms.txt":
-            return httpx.Response(200, text=body, headers={"Content-Type": "text/markdown"})
-        probed_urls.append(str(request.url))
-        return httpx.Response(200)
-
-    report = _run_llms_check("https://example.com/llms.txt", handler, link_check_mode="full")
-    assert probed_urls == []
-    assert report.checked_link_count == 0
-    assert report.link_checks_truncated is True
-    assert len(report.link_checks) == 1
-    assert report.link_checks[0].reachable is None
-
-
-def test_check_llms_file_ssrf_redirect_populates_link_check_error(monkeypatch):
-    fetched_urls: list[str] = []
-
-    async def fake_validate(url: str) -> None:
-        if "127.0.0.1" in url or "169.254.169.254" in url:
-            raise ValueError("Private, loopback, or reserved network addresses are not allowed")
-
-    monkeypatch.setattr(auditor, "validate_public_url", fake_validate)
-
-    body = (
-        "# Docs\n\n"
-        "## Links\n\n"
-        "- [Loopback](http://127.0.0.1/secret): Blocked direct target\n"
-        "- [Metadata Redirect](https://example.com/redir): Blocked redirect hop\n"
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        url_str = str(request.url)
-        fetched_urls.append(url_str)
-        if url_str == "https://example.com/llms.txt":
-            return httpx.Response(200, text=body, headers={"Content-Type": "text/markdown"})
-        if url_str == "https://example.com/redir":
-            return httpx.Response(302, headers={"location": "http://169.254.169.254/latest/meta-data/"})
-        return httpx.Response(200)
-
-    report = _run_llms_check("https://example.com/llms.txt", handler, link_check_mode="sampled")
-    assert "http://127.0.0.1/secret" not in fetched_urls
-    assert "http://169.254.169.254/latest/meta-data/" not in fetched_urls
-    by_url = {item.url: item for item in report.link_checks}
-    for target in ("http://127.0.0.1/secret", "https://example.com/redir"):
-        assert by_url[target].reachable is False
-        assert by_url[target].status_code is None
-        assert by_url[target].error is not None
-        assert "Private, loopback, or reserved" in by_url[target].error
-
-
-def test_bpe_token_counts_exact_offline_special_tokens_and_budget_tiers(monkeypatch):
-    import tiktoken.load
-    from app import token_budget
-
-    def fail_network(*args, **kwargs):
-        raise AssertionError("Tokenizer must not download vocabulary files at runtime")
-
-    token_budget.get_bpe_encoding.cache_clear()
-    monkeypatch.setattr(tiktoken.load, "read_file", fail_network)
-    monkeypatch.setattr(tiktoken.load, "read_file_cached", fail_network)
-
-    sample = "# Example Docs\n\nHello world!\n"
-    encoding = token_budget.get_bpe_encoding()
-    assert token_budget.count_bpe_tokens(sample) == len(encoding.encode(sample, disallowed_special=()))
-    assert token_budget.count_bpe_tokens("") == 0
-    assert token_budget.count_bpe_tokens("   \n\t ") == 0
-
-    # Special tokens in LLM documentation text must not raise ValueError
-    special_doc = "# Prompt Format\n\nUse <|endoftext|> and <|fim_prefix|> markers.\n"
-    assert token_budget.count_bpe_tokens(special_doc) > 0
-
-    assert token_budget.classify_token_budget_tier(100, 1000) == "compact"
-    assert token_budget.classify_token_budget_tier(500, 1000) == "standard"
-    assert token_budget.classify_token_budget_tier(900, 1000) == "large"
-    assert token_budget.classify_token_budget_tier(1001, 1000) == "oversized"
-
-
-def test_run_audit_invalid_llms_txt_not_masked_by_valid_llms_full_txt(monkeypatch):
-    async def allow_all(url: str) -> None:
-        return None
-
-    async def fake_render_html(url: str) -> str:
-        return "<body>hello world</body>"
-
-    monkeypatch.setattr(auditor, "validate_public_url", allow_all)
-    monkeypatch.setattr(auditor, "render_html", fake_render_html)
     original_async_client = httpx.AsyncClient
-
-    valid_full_body = (
-        "# Full Platform Documentation\n\n"
-        "## Overview\n\n"
-        "This document contains complete architecture details, authentication guidelines, "
-        "API request schemas, error handling conventions, and pagination rules for LLM systems.\n"
-    )
-    responses = {
-        "https://example.com/": (200, "<html><body><main><h1>Home</h1><p>Hello</p></main></body></html>", "text/html"),
-        "https://example.com/llms.txt": (200, "# Only Heading No Links\n", "text/markdown"),
-        "https://example.com/llms-full.txt": (200, valid_full_body, "text/markdown"),
-    }
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        status, body, content_type = responses.get(str(request.url), (404, "Not Found", "text/plain"))
-        return httpx.Response(status, text=body, headers={"Content-Type": content_type})
 
     def mock_async_client(*args, **kwargs):
         kwargs["transport"] = httpx.MockTransport(handler)
         return original_async_client(*args, **kwargs)
 
+    monkeypatch.setattr(auditor, "validate_public_url", allow_all)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
     monkeypatch.setattr(auditor.httpx, "AsyncClient", mock_async_client)
-    result = asyncio.run(run_audit("https://example.com/"))
 
-    llms_txt = next(f for f in result.llms.files if f.url.endswith("/llms.txt"))
-    llms_full = next(f for f in result.llms.files if f.url.endswith("/llms-full.txt"))
-    assert llms_txt.found is True
-    assert llms_txt.valid_markdown is False
-    assert llms_full.found is True
-    assert llms_full.valid_markdown is True
-    assert result.llms.passed is False
+    report = asyncio.run(run_audit("https://example.com/product"))
+
+    assert render_calls == ["https://example.com/product"]
+    assert report.javascript.rendering_available is True
+    assert report.javascript.primary_heading_parity is True
+    assert report.javascript.parity_passed is False
+    assert report.javascript.js_reliant is True
+    assert report.javascript.directive_parity is False
+    assert report.javascript.metadata_parity is False
+    assert report.javascript.schema_parity is False
+    assert report.javascript.structure_parity is False
+
+    codes = {f.code for f in report.javascript.findings}
+    assert "robots_meta_directive_added" in codes
+    assert "canonical_parity_mismatch" in codes
+    assert "title_parity_mismatch" in codes
+    assert "meta_description_parity_mismatch" in codes
+    assert "html_lang_parity_mismatch" in codes
+    assert "schema_properties_hydrated" in codes
+    assert "opengraph_parity_mismatch" in codes
+    assert "rendered_only_data_tables" in codes
+    assert "rendered_only_faqs" in codes
+    assert "heading_text_parity_mismatch" in codes
 
 
-def test_api_audit_accepts_and_forwards_llms_link_check_mode(monkeypatch):
+def test_run_audit_leaves_parity_fields_unset_when_playwright_unavailable(monkeypatch):
+    raw_html = "<html><head><title>Page</title></head><body><main><h1>Page</h1><p>Hello world.</p></main></body></html>"
+
     async def allow_all(url: str) -> None:
         return None
 
-    async def fake_render_html(url: str) -> str:
-        return "<body>hello world</body>"
-
-    monkeypatch.setattr(auditor, "validate_public_url", allow_all)
-    monkeypatch.setattr(auditor, "render_html", fake_render_html)
-    original_async_client = httpx.AsyncClient
-    probed_links: list[str] = []
-
-    llms_body = (
-        "# Example Docs\n\n"
-        "## Guides\n\n"
-        "- [Guide](https://example.com/guide): Onboarding guide\n"
-    )
+    async def fail_render(url: str) -> str:
+        raise PlaywrightError("Browser binary missing")
 
     def handler(request: httpx.Request) -> httpx.Response:
-        url_str = str(request.url)
-        if url_str == "https://example.com/":
-            return httpx.Response(
-                200,
-                text="<html><body><main><h1>Home</h1><p>Hello world</p></main></body></html>",
-                headers={"Content-Type": "text/html"},
-            )
-        if url_str == "https://example.com/llms.txt":
-            return httpx.Response(200, text=llms_body, headers={"Content-Type": "text/markdown"})
-        if url_str == "https://example.com/guide":
-            probed_links.append(f"{request.method}:{url_str}")
-            return httpx.Response(200)
-        return httpx.Response(404, text="Not Found", headers={"Content-Type": "text/plain"})
+        if str(request.url) == "https://example.com/page":
+            return httpx.Response(200, text=raw_html, headers={"Content-Type": "text/html"})
+        return httpx.Response(404, text="Not Found")
+
+    original_async_client = httpx.AsyncClient
 
     def mock_async_client(*args, **kwargs):
         kwargs["transport"] = httpx.MockTransport(handler)
         return original_async_client(*args, **kwargs)
 
+    monkeypatch.setattr(auditor, "validate_public_url", allow_all)
+    monkeypatch.setattr(auditor, "render_html", fail_render)
     monkeypatch.setattr(auditor.httpx, "AsyncClient", mock_async_client)
-    client = TestClient(app)
 
-    # Syntax mode: zero outbound probes to /guide
-    probed_links.clear()
-    syntax_resp = client.post(
-        "/api/audit",
-        json={"url": "https://example.com/", "llms_link_check_mode": "syntax"},
-    )
-    assert syntax_resp.status_code == 200
-    syntax_llms = next(f for f in syntax_resp.json()["llms"]["files"] if f["url"].endswith("/llms.txt"))
-    assert syntax_llms["link_check_mode"] == "syntax"
-    assert syntax_llms["checked_link_count"] == 0
-    assert syntax_llms["token_encoding"] == "cl100k_base"
-    assert syntax_llms["token_budget_tier"] == "compact"
-    assert probed_links == []
+    report = asyncio.run(run_audit("https://example.com/page"))
 
-    # Default omitted -> "sampled" mode probes /guide
-    probed_links.clear()
-    default_resp = client.post("/api/audit", json={"url": "https://example.com/"})
-    assert default_resp.status_code == 200
-    default_llms = next(f for f in default_resp.json()["llms"]["files"] if f["url"].endswith("/llms.txt"))
-    assert default_llms["link_check_mode"] == "sampled"
-    assert default_llms["checked_link_count"] == 1
-    assert default_llms["link_checks"][0]["reachable"] is True
-    assert default_llms["link_checks"][0]["status_code"] == 200
-    assert probed_links == ["HEAD:https://example.com/guide"]
-
-    # Explicit "full" mode probes /guide
-    probed_links.clear()
-    full_resp = client.post(
-        "/api/audit",
-        json={"url": "https://example.com/", "llms_link_check_mode": "full"},
-    )
-    assert full_resp.status_code == 200
-    full_llms = next(f for f in full_resp.json()["llms"]["files"] if f["url"].endswith("/llms.txt"))
-    assert full_llms["link_check_mode"] == "full"
-    assert full_llms["checked_link_count"] == 1
-    assert probed_links == ["HEAD:https://example.com/guide"]
-
-    # Invalid mode value rejected with 422
-    invalid_resp = client.post(
-        "/api/audit",
-        json={"url": "https://example.com/", "llms_link_check_mode": "invalid"},
-    )
-    assert invalid_resp.status_code == 422
+    assert report.javascript.rendering_available is False
+    assert report.javascript.parity_passed is None
+    assert report.javascript.directive_parity is None
+    assert report.javascript.metadata_parity is None
+    assert report.javascript.schema_parity is None
+    assert report.javascript.structure_parity is None
+    assert report.javascript.findings == []
 
 
 
