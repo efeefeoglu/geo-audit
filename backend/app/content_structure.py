@@ -1,3 +1,5 @@
+from urllib.parse import urljoin, urlsplit
+
 from bs4 import Tag
 
 from .config import Settings, settings
@@ -16,33 +18,39 @@ from .models import ContentStructureFinding, ContentStructureReport
 LIST_TAGS = ("ul", "ol", "dl")
 DECORATIVE_IMAGE_ROLES = frozenset({"presentation", "none"})
 CAPTION_TRACK_KINDS = frozenset({"", "captions", "subtitles", "descriptions"})
+EXCLUDED_LINK_RELS = frozenset({"nofollow", "ugc", "sponsored"})
 
 # Weighted deterministic RAG chunkability scorecard (total = 100 points).
 #
-# Group 1 — Semantic structure (35 pts):
+# Group 1 — Semantic structure (40 pts):
 #   - Primary landmark (<main> or <article>): 10 pts
 #   - Single visible <h1>: 10 pts (4 pts if multiple <h1>, 0 if missing)
 #   - Heading hierarchy without skipped levels: 5 pts (2 pts for 1 skip, 0 for 2+)
 #   - Content density & readable primary text: 10 pts (proportional below threshold, 0 if empty)
+#   - Structured content & table semantics: up to 5 pts
+#       (+2 lists, +2 data tables with <th>/<thead>, +2 FAQs, +1 captioned tables; capped at 5)
+#       minus headerless non-decorative table penalty (3 pts per table, up to -6 pts)
 #
 # Group 2 — Chunkability (30 pts):
 #   - Paragraph length (<= max_paragraph_words): 15 pts
 #       (7 pts for 1 borderline paragraph <= 1.25x limit,
 #        4 pts if max <= 1.5x limit, 0 pts for severe walls of text)
 #   - Words per heading (<= max_words_per_heading, exempt below min_words_for_heading_density):
-#       15 pts (0 pts if long content has no headings or exceeds max_words_per_heading)
+#       15 pts (0 pts if long content has no headings, exceeds max_words_per_heading, or is gated)
+#   - Scaled proportionally by main_content_word_count / min_primary_words when below min_primary_words
 #
-# Group 3 — Page metadata (20 pts):
-#   - Non-empty <title> in <head>: 12 pts
-#   - Non-empty <meta name="description"> in <head>: 8 pts
+# Group 3 — Page metadata (15 pts):
+#   - Non-empty <title> in <head>: 9 pts
+#   - Non-empty <meta name="description"> in <head>: 6 pts
 #
 # Group 4 — Citation & media readiness (15 pts):
-#   - Primary-content <img> alt coverage: 10 pts (full credit if 0 non-decorative images)
-#   - Citation elements (<blockquote> / <cite>): 5 pts (5 if both, 3 if either, 0 if neither)
+#   - Primary-content media parseability coverage: 10 pts (full credit if 0 non-decorative media)
+#   - Citation & reference signals (<blockquote>, <cite>, external editorial <a>, <pre><code>):
+#       5 pts (5 if 2+ distinct signal types or 2+ external citation links, 3 if 1 signal type, 0 if none)
 SCORECARD_WEIGHTS: dict[str, int] = {
-    "semantic_structure": 35,
+    "semantic_structure": 40,
     "chunkability": 30,
-    "page_metadata": 20,
+    "page_metadata": 15,
     "citation_media": 15,
 }
 assert sum(SCORECARD_WEIGHTS.values()) == 100
@@ -140,6 +148,52 @@ def _has_language_tag(tag: Tag) -> bool:
     return False
 
 
+def _rel_tokens(tag: Tag) -> set[str]:
+    raw_rel = tag.get("rel")
+    if isinstance(raw_rel, str):
+        return {token.lower() for token in raw_rel.split()}
+    if isinstance(raw_rel, list):
+        return {token.lower() for item in raw_rel for token in str(item).split()}
+    return set()
+
+
+def _normalize_host(url: str) -> str | None:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return None
+    return parsed.hostname.lower().rstrip(".")
+
+
+def _count_external_citation_links(links: list[Tag], page_url: str | None) -> int:
+    if not page_url:
+        return 0
+    page_host = _normalize_host(page_url)
+    if page_host is None:
+        return 0
+    count = 0
+    for link in links:
+        raw_href = link.get("href")
+        if not isinstance(raw_href, str):
+            continue
+        href = raw_href.strip()
+        if not href:
+            continue
+        if _rel_tokens(link) & EXCLUDED_LINK_RELS:
+            continue
+        try:
+            resolved = urljoin(page_url, href)
+        except ValueError:
+            continue
+        target_host = _normalize_host(resolved)
+        if target_host is None or target_host == page_host:
+            continue
+        count += 1
+    return count
+
+
 def _score_semantic_structure(
     *,
     has_primary_landmark: bool,
@@ -149,6 +203,11 @@ def _score_semantic_structure(
     main_content_word_count: int,
     content_density: float,
     min_content_density: float,
+    list_count: int = 0,
+    data_table_count: int = 0,
+    faq_count: int = 0,
+    tables_with_caption_count: int = 0,
+    headerless_table_count: int = 0,
 ) -> int:
     score = 0
     if has_primary_landmark:
@@ -170,7 +229,21 @@ def _score_semantic_structure(
         else:
             score += round(10 * (content_density / min_content_density))
 
-    return min(score, SCORECARD_WEIGHTS["semantic_structure"])
+    structured_bonus = 0
+    if list_count > 0:
+        structured_bonus += 2
+    if data_table_count > 0:
+        structured_bonus += 2
+    if faq_count > 0:
+        structured_bonus += 2
+    if tables_with_caption_count > 0:
+        structured_bonus += 1
+    score += min(structured_bonus, 5)
+
+    if headerless_table_count > 0:
+        score -= min(headerless_table_count * 3, 6)
+
+    return max(0, min(score, SCORECARD_WEIGHTS["semantic_structure"]))
 
 
 def _score_chunkability(
@@ -179,6 +252,7 @@ def _score_chunkability(
     max_paragraph_word_count: int,
     max_paragraph_words: int,
     main_content_word_count: int,
+    min_primary_words: int = 50,
     min_words_for_heading_density: int,
     total_heading_count: int,
     words_per_heading: float | None,
@@ -206,15 +280,20 @@ def _score_chunkability(
     else:
         heading_density_score = 0
 
+    if min_primary_words > 0 and main_content_word_count < min_primary_words:
+        scale = max(0.0, main_content_word_count / min_primary_words)
+        paragraph_score = round(paragraph_score * scale)
+        heading_density_score = round(heading_density_score * scale)
+
     return min(paragraph_score + heading_density_score, SCORECARD_WEIGHTS["chunkability"])
 
 
 def _score_page_metadata(*, has_title: bool, has_meta_description: bool) -> int:
     score = 0
     if has_title:
-        score += 12
+        score += 9
     if has_meta_description:
-        score += 8
+        score += 6
     return min(score, SCORECARD_WEIGHTS["page_metadata"])
 
 
@@ -224,6 +303,8 @@ def _score_citation_media(
     image_alt_coverage: float | None,
     blockquote_count: int,
     cite_count: int,
+    external_citation_link_count: int = 0,
+    code_block_count: int = 0,
     parseable_image_count: int | None = None,
     svg_count: int = 0,
     accessible_svg_count: int = 0,
@@ -253,9 +334,15 @@ def _score_citation_media(
         if parseable_media < total_media and media_score >= 10:
             media_score = 9
 
-    if blockquote_count > 0 and cite_count > 0:
+    citation_signal_types = (
+        int(blockquote_count > 0)
+        + int(cite_count > 0)
+        + int(external_citation_link_count > 0)
+        + int(code_block_count > 0)
+    )
+    if citation_signal_types >= 2 or external_citation_link_count >= 2:
         citation_score = 5
-    elif blockquote_count > 0 or cite_count > 0:
+    elif citation_signal_types == 1:
         citation_score = 3
     else:
         citation_score = 0
@@ -268,6 +355,7 @@ def analyze_content_structure(
     *,
     config: Settings | None = None,
     is_gated: bool = False,
+    page_url: str | None = None,
 ) -> ContentStructureReport:
     """Deterministically evaluate semantic HTML structure, RAG chunkability scorecard, and severity tiers."""
     cfg = config if config is not None else settings
@@ -291,12 +379,28 @@ def analyze_content_structure(
     heading_hierarchy_valid = h1_count == 1 and not skipped_heading_levels
 
     list_count = len(snapshot.iter_primary_elements(LIST_TAGS))
+    primary_tables = [
+        table
+        for table in snapshot.iter_primary_elements("table")
+        if not _is_decorative_media(table)
+    ]
+    total_table_count = len(primary_tables)
     data_table_count = sum(
         1
-        for table in snapshot.iter_primary_elements("table")
+        for table in primary_tables
         if any(
             not is_excluded_node(cell, excluded_tags=primary_excluded)
             for cell in table.find_all(["th", "thead"])
+        )
+    )
+    headerless_table_count = total_table_count - data_table_count
+    tables_with_caption_count = sum(
+        1
+        for table in primary_tables
+        if any(
+            not is_excluded_node(caption, excluded_tags=primary_excluded)
+            and bool(get_visible_text(caption, primary_excluded))
+            for caption in table.find_all("caption")
         )
     )
     faq_count = sum(
@@ -424,6 +528,10 @@ def analyze_content_structure(
 
     blockquote_count = len(snapshot.iter_primary_elements("blockquote"))
     cite_count = len(snapshot.iter_primary_elements("cite"))
+    external_citation_link_count = _count_external_citation_links(
+        snapshot.iter_primary_elements("a"),
+        page_url,
+    )
 
     data_nosnippet_count = snapshot.data_nosnippet_element_count
     data_nosnippet_word_count = snapshot.data_nosnippet_primary_word_count
@@ -494,6 +602,28 @@ def analyze_content_structure(
                 message=(
                     f"Low main-content word density ({round(content_density * 100)}%); "
                     "reduce boilerplate outside <main> or <article>."
+                ),
+            )
+        )
+    if 0 < main_content_word_count < cfg.min_primary_words:
+        findings.append(
+            ContentStructureFinding(
+                code="thin_primary_content",
+                severity="warning",
+                message=(
+                    f"Thin primary content ({main_content_word_count} words, below minimum "
+                    f"{cfg.min_primary_words}); add substantive text for reliable AI retrieval."
+                ),
+            )
+        )
+    if headerless_table_count > 0:
+        findings.append(
+            ContentStructureFinding(
+                code="headerless_table",
+                severity="warning",
+                message=(
+                    f"Found {headerless_table_count} primary-content <table> element(s) without "
+                    '<th> or <thead> headers; add table headers or mark layout tables with role="presentation".'
                 ),
             )
         )
@@ -684,12 +814,18 @@ def analyze_content_structure(
             main_content_word_count=main_content_word_count,
             content_density=content_density,
             min_content_density=cfg.min_content_density,
+            list_count=list_count,
+            data_table_count=data_table_count,
+            faq_count=faq_count,
+            tables_with_caption_count=tables_with_caption_count,
+            headerless_table_count=headerless_table_count,
         ),
         "chunkability": _score_chunkability(
             oversized_paragraph_count=oversized_paragraph_count,
             max_paragraph_word_count=max_paragraph_word_count,
             max_paragraph_words=cfg.max_paragraph_words,
             main_content_word_count=main_content_word_count,
+            min_primary_words=cfg.min_primary_words,
             min_words_for_heading_density=cfg.min_words_for_heading_density,
             total_heading_count=total_heading_count,
             words_per_heading=words_per_heading,
@@ -714,6 +850,8 @@ def analyze_content_structure(
             accessible_canvas_count=accessible_canvas_count,
             blockquote_count=blockquote_count,
             cite_count=cite_count,
+            external_citation_link_count=external_citation_link_count,
+            code_block_count=code_block_count,
         ),
     }
     chunkability_score = sum(score_breakdown.values())
@@ -765,6 +903,10 @@ def analyze_content_structure(
         code_blocks_with_language_count=code_blocks_with_language_count,
         blockquote_count=blockquote_count,
         cite_count=cite_count,
+        total_table_count=total_table_count,
+        headerless_table_count=headerless_table_count,
+        tables_with_caption_count=tables_with_caption_count,
+        external_citation_link_count=external_citation_link_count,
         data_nosnippet_count=data_nosnippet_count,
         data_nosnippet_word_count=data_nosnippet_word_count,
         data_nosnippet_word_ratio=data_nosnippet_word_ratio,

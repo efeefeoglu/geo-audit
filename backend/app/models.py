@@ -354,6 +354,10 @@ class ContentStructureReport(BaseModel):
     code_blocks_with_language_count: int = 0
     blockquote_count: int = 0
     cite_count: int = 0
+    total_table_count: int = 0
+    headerless_table_count: int = 0
+    tables_with_caption_count: int = 0
+    external_citation_link_count: int = 0
     data_nosnippet_count: int = 0
     data_nosnippet_word_count: int = 0
     data_nosnippet_word_ratio: float = 0.0

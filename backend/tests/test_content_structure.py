@@ -14,7 +14,11 @@ def test_semantic_page_passes_with_landmarks_headings_and_patterns():
         <main>
           <article>
             <h1>Geo Audit Documentation</h1>
-            <p>Clear documentation helps AI systems parse and cite technical content reliably.</p>
+            <p>
+              Clear documentation helps AI systems parse and cite technical content reliably.
+              Providing structured landmarks, semantic lists, tabular comparisons, and concise
+              explanatory text ensures deterministic chunking without boilerplate noise.
+            </p>
             <section>
               <h2>Key Checks</h2>
               <ul>
@@ -121,7 +125,8 @@ def test_skipped_heading_levels_and_multiple_h1s_are_flagged():
 
 
 def test_citation_patterns_distinguish_layout_tables_and_summaryless_details():
-    html = """
+    filler = " ".join(f"detail{i}" for i in range(45))
+    html = f"""
     <html>
       <head>
         <title>Patterns</title>
@@ -130,6 +135,7 @@ def test_citation_patterns_distinguish_layout_tables_and_summaryless_details():
       <body>
         <main>
           <h1>Patterns</h1>
+          <p>{filler}</p>
           <table><tr><td>Layout cell</td></tr></table>
           <table><tr><th>Header cell</th></tr><tr><td>Value</td></tr></table>
           <details><p>Missing summary</p></details>
@@ -140,8 +146,11 @@ def test_citation_patterns_distinguish_layout_tables_and_summaryless_details():
     """
     report = analyze_content_structure(html)
 
+    assert report.total_table_count == 2
     assert report.data_table_count == 1
+    assert report.headerless_table_count == 1
     assert report.faq_count == 1
+    assert any(f.code == "headerless_table" and f.severity == "warning" for f in report.findings)
     assert report.passed is True
 
 
@@ -198,9 +207,10 @@ def test_empty_and_malformed_html_handled_safely():
     assert head_only_report.total_word_count == 0
     assert head_only_report.passed is False
 
+    malformed_body = " ".join(f"word{i}" for i in range(55))
     malformed_report = analyze_content_structure(
         "<head><title>Malformed</title><meta name='description' content='Still parses'></head>"
-        "<body><main><h1>Unclosed heading<p>Some text<div>broken"
+        f"<body><main><h1>Unclosed heading<p>{malformed_body}<div>broken"
     )
     assert malformed_report.has_primary_landmark is True
     assert malformed_report.h1_count == 1
@@ -239,8 +249,8 @@ def test_svg_hidden_and_aria_hidden_elements_excluded_from_structure_and_words()
     """
     report = analyze_content_structure(html)
 
-    assert report.passed is True
-    assert report.issues == []
+    assert report.passed is False
+    assert [f.code for f in report.findings] == ["thin_primary_content"]
     assert report.h1_count == 1
     assert report.heading_counts["h2"] == 0
     assert report.heading_counts["h4"] == 0
@@ -268,7 +278,13 @@ def test_boilerplate_lists_and_footer_headings_do_not_distort_primary_checks():
         <main>
           <h1>Guide Title</h1>
           <h2>Section One</h2>
-          <p>Clear primary content explaining how retrieval chunking works.</p>
+          <p>
+            Clear primary content explaining how retrieval chunking works across semantic
+            documents, ensuring that boilerplate navigation lists and footer headings outside
+            the primary landmark never distort primary word counts, heading hierarchies, or
+            structural diagnostics for AI answer engines and deterministic crawlers when
+            evaluating real documentation pages.
+          </p>
           <ul><li>Primary list item</li></ul>
         </main>
         <footer>
@@ -412,7 +428,8 @@ def test_weighted_rag_scorecard_reaches_100_with_full_signals():
 
     assert sum(SCORECARD_WEIGHTS.values()) == 100
 
-    html = """
+    body_words = " ".join(f"chunk{i}" for i in range(50))
+    html = f"""
     <html>
       <head>
         <title>Complete RAG Article</title>
@@ -421,7 +438,13 @@ def test_weighted_rag_scorecard_reaches_100_with_full_signals():
       <body>
         <main>
           <h1>Complete RAG Article</h1>
-          <p>Well-structured primary text designed for clean deterministic retrieval chunks.</p>
+          <p>Well-structured primary text designed for clean deterministic retrieval chunks. {body_words}</p>
+          <ul><li>Semantic landmarks</li><li>Structured tables</li></ul>
+          <table>
+            <caption>Benchmark Metrics</caption>
+            <thead><tr><th>Metric</th><th>Value</th></tr></thead>
+            <tbody><tr><td>Recall</td><td>99%</td></tr></tbody>
+          </table>
           <img src="architecture.png" alt="Unified DOM pipeline diagram">
           <blockquote>
             <p>Normalized DOM snapshots keep retrieval diagnostics consistent.</p>
@@ -436,9 +459,9 @@ def test_weighted_rag_scorecard_reaches_100_with_full_signals():
     assert report.passed is True
     assert report.chunkability_score == 100
     assert report.score_breakdown == {
-        "semantic_structure": 35,
+        "semantic_structure": 40,
         "chunkability": 30,
-        "page_metadata": 20,
+        "page_metadata": 15,
         "citation_media": 15,
     }
     assert report.findings == []
@@ -467,7 +490,7 @@ def test_borderline_single_oversized_paragraph_warns_without_failing_strong_arti
     report = analyze_content_structure(html)
 
     assert report.passed is True
-    assert report.chunkability_score == 87
+    assert report.chunkability_score == 82
     assert len(report.findings) == 1
     assert report.findings[0].code == "oversized_paragraphs"
     assert report.findings[0].severity == "warning"
@@ -600,7 +623,11 @@ def test_accessible_multimodal_elements_figures_lazy_images_and_code_blocks():
       <body>
         <main>
           <h1>Technical Documentation</h1>
-          <p>All diagrams and media include machine-readable alternatives.</p>
+          <p>
+            All diagrams and media include machine-readable alternatives so retrieval systems
+            and assistive technologies can ground claims accurately from inline vector graphics,
+            captioned audio and video tracks, canvas fallbacks, and annotated code examples.
+          </p>
           <figure>
             <svg><title>System Architecture</title><rect width="10" height="10" /></svg>
             <figcaption>Figure 1: System architecture overview.</figcaption>
@@ -673,7 +700,8 @@ def test_lazy_image_placeholder_without_src_or_srcset_flagged_and_withholds_full
 
 
 def test_data_nosnippet_emits_warning_or_error_for_primary_content_and_ignores_boilerplate():
-    boilerplate_only_html = """
+    substantive_body = " ".join(f"quotable{i}" for i in range(50))
+    boilerplate_only_html = f"""
     <html>
       <head>
         <title>Article Title</title>
@@ -682,7 +710,7 @@ def test_data_nosnippet_emits_warning_or_error_for_primary_content_and_ignores_b
       <body>
         <main>
           <h1>Article Title</h1>
-          <p>Ten primary content words remain fully quotable for AI answer engines.</p>
+          <p>Primary content words remain fully quotable for AI answer engines. {substantive_body}</p>
         </main>
         <footer data-nosnippet>Cookie notice and legal links</footer>
       </body>
@@ -695,7 +723,7 @@ def test_data_nosnippet_emits_warning_or_error_for_primary_content_and_ignores_b
     assert boilerplate_report.data_nosnippet_word_ratio == 0.0
     assert not any("nosnippet" in f.code for f in boilerplate_report.findings)
 
-    partial_html = """
+    partial_html = f"""
     <html>
       <head>
         <title>Article Title</title>
@@ -704,7 +732,7 @@ def test_data_nosnippet_emits_warning_or_error_for_primary_content_and_ignores_b
       <body>
         <main>
           <h1>Article Title</h1>
-          <p>This primary paragraph has plenty of visible quotable words for search engines.</p>
+          <p>This primary paragraph has plenty of visible quotable words for search engines. {substantive_body}</p>
           <div data-nosnippet><p>Four hidden snippet words.</p></div>
         </main>
       </body>
@@ -811,6 +839,194 @@ def test_iframe_counts_and_warning_when_primary_content_is_missing_or_sparse():
     assert rich_report.iframe_count == 1
     assert rich_report.primary_iframe_count == 1
     assert not any(f.code == "iframe_content_trap" for f in rich_report.findings)
+
+
+def test_two_word_stub_page_fails_thin_content_gating():
+    stub_html = """
+    <html>
+      <head>
+        <title>Stub</title>
+        <meta name="description" content="Two-word placeholder page.">
+      </head>
+      <body>
+        <main>
+          <h1>Hello</h1>
+          <p>World</p>
+        </main>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(stub_html)
+
+    assert report.main_content_word_count == 2
+    assert report.chunkability_score < 75
+    assert report.passed is False
+    assert report.score_breakdown["chunkability"] < 5
+    thin_findings = [f for f in report.findings if f.code == "thin_primary_content"]
+    assert len(thin_findings) == 1
+    assert thin_findings[0].severity == "warning"
+
+
+def test_table_semantics_audit_headerless_vs_decorative_vs_captioned_data_tables():
+    body = " ".join(f"metric{i}" for i in range(60))
+    base_html = f"""
+    <html>
+      <head>
+        <title>Data Tables</title>
+        <meta name="description" content="Table semantics evaluation.">
+      </head>
+      <body>
+        <main>
+          <h1>Data Tables</h1>
+          <p>{body}</p>
+          {{table_markup}}
+        </main>
+      </body>
+    </html>
+    """
+
+    baseline = analyze_content_structure(base_html.format(table_markup=""))
+    headerless = analyze_content_structure(
+        base_html.format(
+            table_markup="<table><tbody><tr><td>Cell A</td><td>Cell B</td></tr></tbody></table>"
+        )
+    )
+    decorative_presentation = analyze_content_structure(
+        base_html.format(
+            table_markup='<table role="presentation"><tr><td>Layout A</td></tr></table>'
+        )
+    )
+    decorative_none = analyze_content_structure(
+        base_html.format(
+            table_markup='<table role="none"><tr><td>Layout B</td></tr></table>'
+        )
+    )
+    captioned_data = analyze_content_structure(
+        base_html.format(
+            table_markup=(
+                "<table><caption>Quarterly Results</caption>"
+                "<thead><tr><th>Quarter</th><th>Revenue</th></tr></thead>"
+                "<tbody><tr><td>Q1</td><td>100</td></tr></tbody></table>"
+            )
+        )
+    )
+
+    assert headerless.total_table_count == 1
+    assert headerless.data_table_count == 0
+    assert headerless.headerless_table_count == 1
+    assert headerless.tables_with_caption_count == 0
+    assert any(f.code == "headerless_table" and f.severity == "warning" for f in headerless.findings)
+    assert headerless.score_breakdown["semantic_structure"] < baseline.score_breakdown["semantic_structure"]
+
+    for decorative in (decorative_presentation, decorative_none):
+        assert decorative.total_table_count == 0
+        assert decorative.data_table_count == 0
+        assert decorative.headerless_table_count == 0
+        assert not any(f.code == "headerless_table" for f in decorative.findings)
+        assert decorative.score_breakdown["semantic_structure"] == baseline.score_breakdown["semantic_structure"]
+
+    assert captioned_data.total_table_count == 1
+    assert captioned_data.data_table_count == 1
+    assert captioned_data.headerless_table_count == 0
+    assert captioned_data.tables_with_caption_count == 1
+    assert not any(f.code == "headerless_table" for f in captioned_data.findings)
+    assert captioned_data.score_breakdown["semantic_structure"] > baseline.score_breakdown["semantic_structure"]
+
+
+def test_external_editorial_links_and_code_blocks_earn_citation_points():
+    body = " ".join(f"analysis{i}" for i in range(60))
+    links_html = f"""
+    <html>
+      <head>
+        <title>Cited Research</title>
+        <meta name="description" content="Article citing external primary sources.">
+      </head>
+      <body>
+        <main>
+          <h1>Cited Research</h1>
+          <p>
+            {body}
+            <a href="/internal-guide">Internal relative link</a>
+            <a href="https://example.com/same-host">Same host link</a>
+            <a href="mailto:editor@other.org">Mailto link</a>
+            <a href="javascript:void(0)">JS link</a>
+            <a href="https://arxiv.org/abs/2501.00001">Primary paper</a>
+            <a href="https://w3.org/TR/html/" rel="noopener noreferrer">W3C spec</a>
+            <a href="https://ads.example.net/offer" rel="sponsored">Sponsored</a>
+            <a href="https://forum.example.org/post" rel="ugc">User post</a>
+            <a href="https://untrusted.example.org/ref" rel="noopener nofollow">Nofollow ref</a>
+          </p>
+        </main>
+      </body>
+    </html>
+    """
+
+    with_url = analyze_content_structure(links_html, page_url="https://example.com/articles/research")
+    assert with_url.blockquote_count == 0
+    assert with_url.cite_count == 0
+    assert with_url.code_block_count == 0
+    assert with_url.external_citation_link_count == 2
+    assert with_url.score_breakdown["citation_media"] == 15
+
+    without_url = analyze_content_structure(links_html)
+    assert without_url.external_citation_link_count == 0
+    assert without_url.score_breakdown["citation_media"] == 10
+
+    code_only_html = f"""
+    <html>
+      <head>
+        <title>Code Tutorial</title>
+        <meta name="description" content="Technical guide with code blocks only.">
+      </head>
+      <body>
+        <main>
+          <h1>Code Tutorial</h1>
+          <p>{body}</p>
+          <pre><code class="language-python">def greet(): return "hi"</code></pre>
+        </main>
+      </body>
+    </html>
+    """
+    code_report = analyze_content_structure(code_only_html)
+    assert code_report.blockquote_count == 0
+    assert code_report.cite_count == 0
+    assert code_report.external_citation_link_count == 0
+    assert code_report.code_block_count == 1
+    assert code_report.score_breakdown["citation_media"] == 13
+
+
+def test_min_primary_words_env_override_controls_thin_content_gating(monkeypatch):
+    from app.config import Settings
+
+    monkeypatch.setenv("GEO_AUDIT_MIN_PRIMARY_WORDS", "100")
+    strict_settings = Settings()
+
+    body = " ".join(f"term{i}" for i in range(60))
+    html = f"""
+    <html>
+      <head>
+        <title>Medium Length Page</title>
+        <meta name="description" content="Testing GEO_AUDIT_MIN_PRIMARY_WORDS override.">
+      </head>
+      <body>
+        <main>
+          <h1>Medium Length Page</h1>
+          <p>{body}</p>
+        </main>
+      </body>
+    </html>
+    """
+
+    default_report = analyze_content_structure(html)
+    strict_report = analyze_content_structure(html, config=strict_settings)
+
+    assert default_report.passed is True
+    assert not any(f.code == "thin_primary_content" for f in default_report.findings)
+    assert default_report.score_breakdown["chunkability"] == 30
+
+    assert any(f.code == "thin_primary_content" and f.severity == "warning" for f in strict_report.findings)
+    assert strict_report.score_breakdown["chunkability"] < 30
+
 
 
 

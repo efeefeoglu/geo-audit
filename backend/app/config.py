@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     crawler_probe_max_redirect_hops: int = 5
     crawler_probe_min_body_size_ratio: float = 0.5
     min_content_density: float = 0.3
+    min_primary_words: int = 50
     max_paragraph_words: int = 150
     max_words_per_heading: int = 300
     min_words_for_heading_density: int = 300

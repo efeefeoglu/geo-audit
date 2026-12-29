@@ -2309,7 +2309,7 @@ async def check_markdown_delivery(
         headings = html_headings
         if cs is None and raw_html:
             snapshot = build_dom_snapshot(raw_html)
-            cs = analyze_content_structure(snapshot, config=config)
+            cs = analyze_content_structure(snapshot, config=config, page_url=probed_final_url)
             headings = snapshot.primary_headings
         if cs is not None:
             parity = analyze_markdown_parity(
@@ -3036,6 +3036,7 @@ async def run_audit(
         content_structure = analyze_content_structure(
             raw_snapshot,
             is_gated=crawl_access.access_gate_detected,
+            page_url=final_url,
         )
         robots_discovery_task = _robots_and_discovery()
         llms_tasks = [check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt")]
@@ -3116,7 +3117,11 @@ async def run_audit(
         )
 
         if schema_report.paywall_declared and not crawl_access.access_gate_detected:
-            content_structure = analyze_content_structure(raw_snapshot, is_gated=True)
+            content_structure = analyze_content_structure(
+                raw_snapshot,
+                is_gated=True,
+                page_url=final_url,
+            )
 
         if javascript.rendering_available and rendered_html is not None:
             raw_meta_directives = (

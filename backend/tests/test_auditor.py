@@ -941,7 +941,13 @@ def test_run_audit_returns_content_structure_when_rendering_unavailable(monkeypa
         <main>
           <h1>Structured Page</h1>
           <h2>Overview</h2>
-          <p>This page has clear semantic landmarks and readable content.</p>
+          <p>
+            This page has clear semantic landmarks and readable content designed for reliable
+            deterministic retrieval by AI answer engines and crawlers, with enough substantive
+            primary text to satisfy the minimum primary word count threshold without boilerplate.
+            Structured documentation pages expose headings, lists, and clean prose directly in
+            the initial server-rendered HTML payload.
+          </p>
           <ul><li>Item one</li><li>Item two</li></ul>
         </main>
       </body>
@@ -1858,7 +1864,13 @@ def test_run_audit_parses_raw_and_rendered_html_once_into_dom_snapshots(monkeypa
       <body>
         <main>
           <h1>Unified Pipeline</h1>
-          <p>Server rendered primary content for deterministic auditing.</p>
+          <p>
+            Server rendered primary content for deterministic auditing across semantic landmarks,
+            heading hierarchy, paragraph chunking, and metadata checks. Having substantive visible
+            text directly in the initial HTML response ensures search crawlers and retrieval
+            pipelines parse the complete page without depending on client-side script execution,
+            deferred hydration, or dynamic client templates.
+          </p>
         </main>
       </body>
     </html>
@@ -1904,7 +1916,7 @@ def test_run_audit_parses_raw_and_rendered_html_once_into_dom_snapshots(monkeypa
     assert report.javascript.primary_heading_parity is True
     assert report.javascript.js_reliant is False
     assert report.content_structure.passed is True
-    assert report.content_structure.chunkability_score == 95
+    assert report.content_structure.chunkability_score == 90
 
 
 def test_check_robots_rfc9309_specificity_and_matched_rule_reporting():
@@ -4337,7 +4349,9 @@ def test_run_audit_falls_back_to_html_when_content_type_is_missing(monkeypatch):
     raw_html = (
         "<!doctype html><html><head><title>No Header HTML</title>"
         '<meta name="description" content="Fallback HTML parsing test."></head>'
-        "<body><main><h1>Fallback Heading</h1><p>Readable fallback body text.</p></main></body></html>"
+        "<body><main><h1>Fallback Heading</h1><p>"
+        + " ".join(f"fallback{i}" for i in range(55))
+        + "</p></main></body></html>"
     )
 
     async def allow_all(url: str) -> None:
