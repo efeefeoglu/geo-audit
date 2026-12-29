@@ -54,6 +54,8 @@ from .models import (
     EntityCheck,
     JavaScriptReport,
     LLMsFileReport,
+    LLMsLinkCheck,
+    LLMsLinkCheckMode,
     LLMsReport,
     MarkdownAlternateLink,
     MarkdownAlternateVerification,
@@ -77,6 +79,7 @@ from .provenance import (
 from .render_parity import analyze_render_parity
 from .robots_parser import RobotsTxtParser
 from .security import validate_public_url
+from .token_budget import BPE_ENCODING_NAME, classify_token_budget_tier, count_bpe_tokens
 from .waf import detect_waf_barriers
 
 AI_AGENTS = tuple(AI_AGENT_CATEGORIES)
@@ -543,6 +546,14 @@ def _is_llms_full_url(url: str) -> bool:
 
 
 @dataclass
+class _ParsedLLMsLink:
+    url: str
+    valid_syntax: bool
+    has_description: bool = False
+    error: str | None = None
+
+
+@dataclass
 class _LLMsMarkdownAnalysis:
     has_h1: bool = False
     has_blockquote_summary: bool = False
@@ -553,58 +564,71 @@ class _LLMsMarkdownAnalysis:
     body_word_count: int = 0
     body_paragraph_count: int = 0
     valid_links: list[str] = field(default_factory=list)
+    parsed_links: list[_ParsedLLMsLink] = field(default_factory=list)
+
+
+@dataclass
+class _LinkProbeResult:
+    reachable: bool
+    status_code: int | None = None
+    error: str | None = None
+    ssrf_blocked: bool = False
 
 
 def _estimate_tokens(text: str) -> int:
-    """Estimate token count deterministically using a zero-dependency char-and-word heuristic."""
-    if not text or not text.strip():
-        return 0
-    word_count = len(WORD_RE.findall(text))
-    char_estimate = len(text) / 4.0
-    word_estimate = word_count * 1.3
-    return max(1, math.ceil((char_estimate + word_estimate) / 2.0))
+    """Compute exact cl100k_base BPE token count offline."""
+    return count_bpe_tokens(text)
 
 
-def _normalize_llms_link(raw_href: str | None, base_url: str | None) -> str | None:
+def _normalize_llms_link_with_error(raw_href: str | None, base_url: str | None) -> tuple[str | None, str | None]:
     if raw_href is None:
-        return None
+        return None, "Empty link URL"
     href = raw_href.strip()
-    if not href or any(ch.isspace() or ord(ch) < 32 for ch in href):
-        return None
+    if not href:
+        return None, "Empty link URL"
+    if any(ch.isspace() or ord(ch) < 32 for ch in href):
+        return None, "URL contains whitespace or control characters"
 
     try:
         parsed_raw = urlsplit(href)
     except ValueError:
-        return None
+        return None, "Malformed URL syntax"
 
     if parsed_raw.scheme:
         if parsed_raw.scheme.lower() not in {"http", "https"}:
-            return None
+            return None, f"Unsupported URL scheme '{parsed_raw.scheme.lower()}'"
         resolved = href
     else:
-        if "://" in href or not base_url:
-            return None
+        if "://" in href:
+            return None, "Malformed URL syntax"
+        if not base_url:
+            return None, "Relative URL cannot be resolved without a base URL"
         try:
             resolved = urljoin(base_url, href)
         except ValueError:
-            return None
+            return None, "Malformed relative URL"
 
     try:
         parsed = urlsplit(resolved)
         _ = parsed.port
     except ValueError:
-        return None
+        return None, "Malformed URL port or authority"
 
     scheme = parsed.scheme.lower()
     hostname = parsed.hostname
     if scheme not in {"http", "https"} or not parsed.netloc or not hostname:
-        return None
+        return None, "URL must be a valid HTTP(S) address with a hostname"
     if parsed.username or parsed.password:
-        return None
+        return None, "URLs containing credentials are not supported"
     if ".." in hostname or hostname.startswith("."):
-        return None
+        return None, "Invalid hostname in URL"
 
-    return urlunsplit((scheme, parsed.netloc, parsed.path, parsed.query, ""))
+    return urlunsplit((scheme, parsed.netloc, parsed.path, parsed.query, "")), None
+
+
+def _normalize_llms_link(raw_href: str | None, base_url: str | None) -> str | None:
+    normalized, _ = _normalize_llms_link_with_error(raw_href, base_url)
+    return normalized
 
 
 def _has_list_link_description(children: Sequence[object], close_index: int) -> bool:
@@ -676,19 +700,36 @@ def _analyze_llms_markdown(text: str, base_url: str | None = None) -> _LLMsMarkd
                         paragraph_has_words = True
             if token.children:
                 children = token.children
+                open_link_stack: list[_ParsedLLMsLink] = []
                 for idx, child in enumerate(children):
                     if child.type == "link_open":
                         raw_href = child.attrGet("href")
                         analysis.link_count += 1
-                        normalized = _normalize_llms_link(raw_href, base_url)
+                        normalized, syntax_error = _normalize_llms_link_with_error(raw_href, base_url)
                         if normalized is None:
                             analysis.invalid_link_count += 1
-                        elif normalized not in seen_valid_links:
-                            seen_valid_links.add(normalized)
-                            analysis.valid_links.append(normalized)
-                    elif child.type == "link_close" and list_item_depth > 0:
-                        if _has_list_link_description(children, idx):
+                            display_url = (raw_href or "").strip() or "(empty)"
+                            entry = _ParsedLLMsLink(
+                                url=display_url,
+                                valid_syntax=False,
+                                error=syntax_error,
+                            )
+                        else:
+                            entry = _ParsedLLMsLink(
+                                url=normalized,
+                                valid_syntax=True,
+                            )
+                            if normalized not in seen_valid_links:
+                                seen_valid_links.add(normalized)
+                                analysis.valid_links.append(normalized)
+                        analysis.parsed_links.append(entry)
+                        open_link_stack.append(entry)
+                    elif child.type == "link_close":
+                        entry = open_link_stack.pop() if open_link_stack else None
+                        if list_item_depth > 0 and _has_list_link_description(children, idx):
                             analysis.described_link_count += 1
+                            if entry is not None:
+                                entry.has_description = True
 
     return analysis
 
@@ -699,11 +740,8 @@ async def _probe_llms_link(
     *,
     timeout: float,
     max_redirects: int,
-) -> tuple[bool, bool]:
-    """Probe a single link URL with SSRF-safe manual redirect validation.
-
-    Returns (reachable, ssrf_blocked).
-    """
+) -> _LinkProbeResult:
+    """Probe a single link URL with SSRF-safe manual redirect validation."""
     deadline = time.monotonic() + timeout
 
     def _remaining_timeout() -> float:
@@ -712,7 +750,7 @@ async def _probe_llms_link(
             raise asyncio.TimeoutError()
         return remaining
 
-    async def _request_with_redirects(method: Literal["HEAD", "GET"], start_url: str) -> tuple[int, str]:
+    async def _request_with_redirects(method: Literal["HEAD", "GET"], start_url: str) -> tuple[int, str, str | None]:
         current_url = start_url
         hops = 0
         while True:
@@ -738,7 +776,7 @@ async def _probe_llms_link(
 
             if is_redirect:
                 if not location:
-                    return 0, current_url
+                    return status_code, current_url, "Redirect response missing Location header"
                 hops += 1
                 if hops > max_redirects:
                     raise httpx.TooManyRedirects(
@@ -748,56 +786,142 @@ async def _probe_llms_link(
                 current_url = urljoin(response_url, location)
                 continue
 
-            return status_code, current_url
+            return status_code, current_url, None
 
     try:
-        status_code, final_url = await asyncio.wait_for(
+        status_code, final_url, redirect_error = await asyncio.wait_for(
             _request_with_redirects("HEAD", url),
             timeout=_remaining_timeout(),
         )
-        if status_code in {405, 501}:
-            status_code, _ = await asyncio.wait_for(
+        if redirect_error is None and status_code in {405, 501}:
+            status_code, _, redirect_error = await asyncio.wait_for(
                 _request_with_redirects("GET", final_url),
                 timeout=_remaining_timeout(),
             )
-    except ValueError:
-        return False, True
-    except (httpx.HTTPError, asyncio.TimeoutError):
-        return False, False
+    except ValueError as exc:
+        return _LinkProbeResult(reachable=False, status_code=None, error=str(exc), ssrf_blocked=True)
+    except httpx.TooManyRedirects as exc:
+        return _LinkProbeResult(
+            reachable=False,
+            status_code=None,
+            error=str(exc) or "Exceeded maximum link probe redirects",
+        )
+    except (asyncio.TimeoutError, httpx.TimeoutException):
+        return _LinkProbeResult(reachable=False, status_code=None, error="Request timed out")
+    except httpx.HTTPError as exc:
+        return _LinkProbeResult(
+            reachable=False,
+            status_code=None,
+            error=str(exc) or exc.__class__.__name__,
+        )
 
-    return 200 <= status_code < 400, False
+    if redirect_error is not None:
+        return _LinkProbeResult(reachable=False, status_code=status_code, error=redirect_error)
+
+    if 200 <= status_code < 400:
+        return _LinkProbeResult(reachable=True, status_code=status_code)
+    return _LinkProbeResult(reachable=False, status_code=status_code, error=f"HTTP {status_code}")
 
 
 async def _probe_llms_links(
     client: httpx.AsyncClient,
     urls: Sequence[str],
-) -> tuple[int, int, int]:
-    """Probe up to a capped number of deduplicated HTTP(S) links with bounded concurrency.
+    *,
+    mode: LLMsLinkCheckMode = "sampled",
+) -> tuple[dict[str, _LinkProbeResult], int, bool]:
+    """Probe deduplicated HTTP(S) links honoring mode-specific caps and overall timeout budgets.
 
-    Returns (checked_count, broken_count, ssrf_blocked_count).
+    Returns (probe_results_by_url, ssrf_blocked_count, was_capped_or_timed_out).
     """
-    max_links = max(0, settings.llms_max_links_to_check)
+    if mode == "syntax":
+        return {}, 0, False
+
+    if mode == "full":
+        max_links = max(0, settings.llms_full_max_links_to_check)
+        overall_budget = max(0.0, settings.llms_full_probe_budget_seconds)
+    else:
+        max_links = max(0, settings.llms_max_links_to_check)
+        overall_budget = max(0.0, settings.llms_sampled_probe_budget_seconds)
+
     targets = list(urls[:max_links])
+    was_capped = len(urls) > len(targets)
     if not targets:
-        return 0, 0, 0
+        return {}, 0, was_capped
+    if overall_budget <= 0:
+        return {}, 0, True
 
     semaphore = asyncio.Semaphore(max(1, settings.llms_link_check_concurrency))
     probe_timeout = settings.llms_link_probe_timeout_seconds
     max_redirects = settings.llms_link_max_redirect_hops
+    overall_deadline = time.monotonic() + overall_budget
 
-    async def _bounded_probe(target_url: str) -> tuple[bool, bool]:
+    async def _bounded_probe(target_url: str) -> tuple[str, _LinkProbeResult | None]:
         async with semaphore:
-            return await _probe_llms_link(
+            remaining = overall_deadline - time.monotonic()
+            if remaining <= 0:
+                return target_url, None
+            step_timeout = min(probe_timeout, remaining)
+            result = await _probe_llms_link(
                 client,
                 target_url,
-                timeout=probe_timeout,
+                timeout=step_timeout,
                 max_redirects=max_redirects,
             )
+            return target_url, result
 
-    results = await asyncio.gather(*(_bounded_probe(target) for target in targets))
-    broken_count = sum(1 for reachable, _ in results if not reachable)
-    ssrf_blocked_count = sum(1 for _, blocked in results if blocked)
-    return len(targets), broken_count, ssrf_blocked_count
+    raw_results = await asyncio.gather(*(_bounded_probe(target) for target in targets))
+    probe_results: dict[str, _LinkProbeResult] = {}
+    for target_url, result in raw_results:
+        if result is None:
+            was_capped = True
+            continue
+        probe_results[target_url] = result
+
+    ssrf_blocked_count = sum(1 for result in probe_results.values() if result.ssrf_blocked)
+    return probe_results, ssrf_blocked_count, was_capped
+
+
+def _build_llms_link_checks(
+    parsed_links: Sequence[_ParsedLLMsLink],
+    probe_results: Mapping[str, _LinkProbeResult],
+) -> tuple[list[LLMsLinkCheck], bool]:
+    """Build bounded per-link diagnostic records deduplicating valid URLs in first-seen order."""
+    entries: list[LLMsLinkCheck] = []
+    valid_by_url: dict[str, LLMsLinkCheck] = {}
+
+    for parsed in parsed_links:
+        if parsed.valid_syntax:
+            existing = valid_by_url.get(parsed.url)
+            if existing is not None:
+                if parsed.has_description and not existing.has_description:
+                    existing.has_description = True
+                continue
+            probe = probe_results.get(parsed.url)
+            record = LLMsLinkCheck(
+                url=parsed.url,
+                valid_syntax=True,
+                has_description=parsed.has_description,
+                reachable=probe.reachable if probe is not None else None,
+                status_code=probe.status_code if probe is not None else None,
+                error=probe.error if probe is not None else None,
+            )
+            valid_by_url[parsed.url] = record
+            entries.append(record)
+        else:
+            entries.append(
+                LLMsLinkCheck(
+                    url=parsed.url,
+                    valid_syntax=False,
+                    has_description=parsed.has_description,
+                    reachable=None,
+                    status_code=None,
+                    error=parsed.error,
+                )
+            )
+
+    max_reported = max(0, settings.llms_max_link_checks_reported)
+    truncated = len(entries) > max_reported
+    return entries[:max_reported], truncated
 
 
 def _evaluate_llms_report_passed(llms_files: Sequence[LLMsFileReport]) -> bool:
@@ -815,7 +939,12 @@ def _evaluate_llms_report_passed(llms_files: Sequence[LLMsFileReport]) -> bool:
     return has_valid_file and not has_critical_failure
 
 
-async def check_llms_file(client: httpx.AsyncClient, url: str) -> LLMsFileReport:
+async def check_llms_file(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    link_check_mode: LLMsLinkCheckMode = "sampled",
+) -> LLMsFileReport:
     try:
         response, text, byte_length, truncated = await _get_text(client, url, validate_redirects=True)
         media_type = _normalize_media_type(response.headers.get("content-type"))
@@ -824,6 +953,7 @@ async def check_llms_file(client: httpx.AsyncClient, url: str) -> LLMsFileReport
         token_budget = (
             settings.llms_full_txt_token_budget if is_full else settings.llms_txt_token_budget
         )
+        token_budget_tier = classify_token_budget_tier(estimated_tokens, token_budget)
         exceeds_token_budget = estimated_tokens > token_budget
         issues: list[str] = []
 
@@ -837,7 +967,7 @@ async def check_llms_file(client: httpx.AsyncClient, url: str) -> LLMsFileReport
         if issues:
             if exceeds_token_budget:
                 issues.append(
-                    f"Estimated token count ({estimated_tokens:,}) exceeds recommended budget "
+                    f"Exact token count ({estimated_tokens:,}, {BPE_ENCODING_NAME}) exceeds recommended budget "
                     f"({token_budget:,} tokens)"
                 )
             return LLMsFileReport(
@@ -848,7 +978,10 @@ async def check_llms_file(client: httpx.AsyncClient, url: str) -> LLMsFileReport
                 content_type=media_type,
                 byte_length=byte_length,
                 truncated=truncated,
+                link_check_mode=link_check_mode,
                 estimated_tokens=estimated_tokens,
+                token_encoding=BPE_ENCODING_NAME,
+                token_budget_tier=token_budget_tier,
                 exceeds_token_budget=exceeds_token_budget,
                 issues=issues,
             )
@@ -889,10 +1022,16 @@ async def check_llms_file(client: httpx.AsyncClient, url: str) -> LLMsFileReport
                 "(unsupported scheme or malformed URL)"
             )
 
-        checked_link_count, broken_link_count, ssrf_blocked_count = await _probe_llms_links(
+        probe_results, ssrf_blocked_count, probed_truncated = await _probe_llms_links(
             client,
             analysis.valid_links,
+            mode=link_check_mode,
         )
+        checked_link_count = len(probe_results)
+        broken_link_count = sum(1 for result in probe_results.values() if not result.reachable)
+        link_checks, reported_truncated = _build_llms_link_checks(analysis.parsed_links, probe_results)
+        link_checks_truncated = probed_truncated or reported_truncated
+
         if broken_link_count > 0:
             ssrf_note = (
                 f" ({ssrf_blocked_count} blocked by SSRF protection)"
@@ -906,7 +1045,7 @@ async def check_llms_file(client: httpx.AsyncClient, url: str) -> LLMsFileReport
 
         if exceeds_token_budget:
             issues.append(
-                f"Estimated token count ({estimated_tokens:,}) exceeds recommended budget "
+                f"Exact token count ({estimated_tokens:,}, {BPE_ENCODING_NAME}) exceeds recommended budget "
                 f"({token_budget:,} tokens)"
             )
 
@@ -925,16 +1064,45 @@ async def check_llms_file(client: httpx.AsyncClient, url: str) -> LLMsFileReport
             checked_link_count=checked_link_count,
             broken_link_count=broken_link_count,
             described_link_count=analysis.described_link_count,
+            link_check_mode=link_check_mode,
+            link_checks=link_checks,
+            link_checks_truncated=link_checks_truncated,
             estimated_tokens=estimated_tokens,
+            token_encoding=BPE_ENCODING_NAME,
+            token_budget_tier=token_budget_tier,
             exceeds_token_budget=exceeds_token_budget,
             issues=issues,
         )
     except ValueError as exc:
-        return LLMsFileReport(url=url, found=False, valid_markdown=False, has_h1=False, error=str(exc))
+        return LLMsFileReport(
+            url=url,
+            found=False,
+            valid_markdown=False,
+            has_h1=False,
+            link_check_mode=link_check_mode,
+            error=str(exc),
+        )
     except httpx.HTTPStatusError as exc:
-        return LLMsFileReport(url=url, found=False, valid_markdown=False, has_h1=False, error=f"HTTP {exc.response.status_code}")
+        return LLMsFileReport(
+            url=url,
+            found=False,
+            valid_markdown=False,
+            has_h1=False,
+            link_check_mode=link_check_mode,
+            error=f"HTTP {exc.response.status_code}",
+        )
     except httpx.HTTPError as exc:
-        return LLMsFileReport(url=url, found=False, valid_markdown=False, has_h1=False, error=str(exc))
+        return LLMsFileReport(
+            url=url,
+            found=False,
+            valid_markdown=False,
+            has_h1=False,
+            link_check_mode=link_check_mode,
+            error=str(exc),
+        )
+
+
+_DEFAULT_CHECK_LLMS_FILE = check_llms_file
 
 
 def _get_header(headers: Mapping[str, str] | None, name: str) -> str | None:
@@ -1796,6 +1964,7 @@ async def run_audit(
     *,
     include_deep_verification: bool = False,
     depth: Literal["standard", "deep"] = "standard",
+    llms_link_check_mode: LLMsLinkCheckMode = "sampled",
 ) -> AuditResponse:
     audit_start = time.monotonic()
     deep_deadline = audit_start + settings.deep_audit_budget_seconds if depth == "deep" else None

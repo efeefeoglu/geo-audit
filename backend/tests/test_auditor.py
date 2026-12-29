@@ -29,11 +29,11 @@ def _mock_client(handler) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
-def _run_llms_check(url: str, handler) -> LLMsFileReport:
+def _run_llms_check(url: str, handler, *, link_check_mode: str = "sampled") -> LLMsFileReport:
     async def _run():
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
-            return await check_llms_file(client, url)
+            return await check_llms_file(client, url, link_check_mode=link_check_mode)  # type: ignore[arg-type]
 
     return asyncio.run(_run())
 

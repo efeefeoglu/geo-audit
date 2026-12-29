@@ -333,24 +333,66 @@ function buildLlmsCard(llms) {
   const files = Array.isArray(llms.files) ? llms.files : [];
   const items = [];
   const diagnostics = [];
+  const linkProblems = [];
 
   for (const file of files) {
     const path = getPathLabel(file.url);
     const issues = Array.isArray(file.issues) ? file.issues : [];
     const sectionCount = Number(file.section_count) || 0;
     const linkCount = Number(file.link_count) || 0;
+    const invalidLinks = Number(file.invalid_link_count) || 0;
+    const brokenLinks = Number(file.broken_link_count) || 0;
+    const checkedLinks = Number(file.checked_link_count);
+    const hasLinkProblems = invalidLinks > 0 || brokenLinks > 0;
 
     if (file.found && file.valid_markdown) {
-      items.push({ text: `${path} · Valid`, tone: "pass" });
+      const markdownTone = hasLinkProblems ? "neutral" : "pass";
+      items.push({ text: `${path} · Valid Markdown`, tone: markdownTone });
+      const problems = [];
+      if (invalidLinks > 0) {
+        const problem = pluralize(invalidLinks, "invalid Markdown link");
+        items.push({ text: `${path} · ${problem}`, tone: "fail" });
+        problems.push(problem);
+      }
+      if (brokenLinks > 0) {
+        const problem = pluralize(brokenLinks, "broken or unreachable link");
+        items.push({ text: `${path} · ${problem}`, tone: "fail" });
+        problems.push(checkedLinks > 0 ? `${problem} out of ${checkedLinks} checked` : problem);
+      }
+      if (problems.length) {
+        linkProblems.push(`${path}: ${problems.join("; ")}`);
+      }
       if (file.truncated) {
         items.push({ text: `${path} · Truncated`, tone: "warn" });
       }
-      diagnostics.push({ label: path, value: "Valid Markdown", tone: "pass" });
+      diagnostics.push({ label: path, value: "Valid Markdown", tone: markdownTone });
       diagnostics.push({
         label: `${path} structure`,
         value: `${pluralize(sectionCount, "section")} · ${pluralize(linkCount, "link")}`,
         tone: "neutral",
       });
+      if (invalidLinks > 0) {
+        diagnostics.push({
+          label: `${path} link syntax`,
+          value: pluralize(invalidLinks, "invalid Markdown link"),
+          tone: "fail",
+        });
+      }
+      if (checkedLinks > 0 || brokenLinks > 0 || (checkedLinks === 0 && linkCount > 0)) {
+        const reachability = checkedLinks > 0
+          ? `${checkedLinks} checked · ${pluralize(brokenLinks, "broken or unreachable link")}`
+          : brokenLinks > 0
+            ? pluralize(brokenLinks, "broken or unreachable link")
+            : "Not checked";
+        diagnostics.push({
+          label: `${path} link reachability`,
+          value: reachability,
+          tone: brokenLinks > 0 ? "fail" : "neutral",
+        });
+      }
+      for (const issue of issues) {
+        diagnostics.push({ text: issue, tone: "warn" });
+      }
       if (file.has_blockquote_summary) {
         diagnostics.push({ label: `${path} summary`, value: "Blockquote present", tone: "pass" });
       }
@@ -430,6 +472,19 @@ function buildLlmsCard(llms) {
     };
   }
 
+  if (linkProblems.length) {
+    return {
+      icon: "≡",
+      title: "LLM guidance",
+      state: "warn",
+      label: "Improve",
+      summary: "Fix links in your LLM guidance",
+      detail: `Found guidance with valid Markdown, but link validation failed: ${linkProblems.join(". ")}. Correct invalid URLs and check unreachable destinations.`,
+      items,
+      diagnostics,
+    };
+  }
+
   const errorFiles = files.filter((file) => !file.found && file.error && file.error !== "HTTP 404");
   if (errorFiles.length) {
     const errorSummary = errorFiles
@@ -442,6 +497,19 @@ function buildLlmsCard(llms) {
       label: "Check failed",
       summary: "Could not check LLM guidance files",
       detail: `Fetching guidance files failed: ${errorSummary}.`,
+      items,
+      diagnostics,
+    };
+  }
+
+  if (files.some((file) => file.found)) {
+    return {
+      icon: "≡",
+      title: "LLM guidance",
+      state: "warn",
+      label: "Improve",
+      summary: "Review LLM guidance diagnostics",
+      detail: "Guidance was found, but the overall check did not pass. Inspect the diagnostics or raw audit response.",
       items,
       diagnostics,
     };

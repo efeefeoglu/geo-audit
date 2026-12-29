@@ -492,6 +492,94 @@ test("buildLlmsCard evaluates valid_markdown, surfaces issues and truncation, an
   assert.ok(!card.items.some((i) => i.text.includes("· Valid") && i.tone === "pass"));
 });
 
+function validLlmsFile(overrides = {}) {
+  return {
+    url: "https://example.com/llms.txt",
+    found: true,
+    valid_markdown: true,
+    section_count: 1,
+    link_count: 5,
+    invalid_link_count: 0,
+    checked_link_count: 3,
+    broken_link_count: 0,
+    issues: [],
+    ...overrides,
+  };
+}
+
+test("buildLlmsCard identifies a found file with broken links instead of recommending a missing file", () => {
+  const file = validLlmsFile({
+    broken_link_count: 1,
+    issues: ["Found 1 broken or unreachable link(s) out of 3 checked"],
+  });
+  const card = buildLlmsCard({ passed: false, files: [file] });
+  assert.equal(card.state, "warn");
+  assert.match(card.summary, /fix.*links/i);
+  assert.match(card.detail, /\/llms\.txt.*1 broken or unreachable link.*3 checked/i);
+  assert.ok(card.items.some((i) => i.text.includes("1 broken") && i.tone === "fail"));
+  assert.ok(card.diagnostics.some((d) => d.text === file.issues[0]));
+  assert.ok(!card.items.some((i) => i.text === "/llms.txt · Valid" && i.tone === "pass"));
+});
+
+test("buildLlmsCard distinguishes invalid link syntax from unreachable links in multiple found files", () => {
+  const card = buildLlmsCard({
+    passed: false,
+    files: [
+      validLlmsFile({ invalid_link_count: 2, checked_link_count: 0 }),
+      validLlmsFile({ url: "https://example.com/llms-full.txt", broken_link_count: 1 }),
+    ],
+  });
+  assert.equal(card.state, "warn");
+  assert.match(card.detail, /\/llms\.txt.*2 invalid Markdown links/);
+  assert.match(card.detail, /\/llms-full\.txt.*1 broken or unreachable link.*3 checked/);
+});
+
+test("buildLlmsCard preserves true missing, fetch failure, and unknown validation states", () => {
+  const file = { url: "https://example.com/llms.txt", found: false, error: "HTTP 404" };
+  const missing = buildLlmsCard({ passed: false, files: [file] });
+  assert.equal(missing.summary, "Add an llms.txt file");
+  const error = buildLlmsCard({ passed: false, files: [{ ...file, error: "HTTP 503" }] });
+  assert.equal(error.state, "fail");
+  assert.match(error.detail, /HTTP 503/);
+  const unexplained = buildLlmsCard({ passed: false, files: [validLlmsFile()] });
+  assert.match(unexplained.detail, /found/i);
+  assert.doesNotMatch(unexplained.summary, /add an llms/i);
+});
+
+test("buildLlmsCard communicates checked and unchecked reachability without claiming every link was verified", () => {
+  const sampled = buildLlmsCard({ passed: true, files: [validLlmsFile()] });
+  assert.equal(sampled.state, "pass");
+  assert.ok(sampled.diagnostics.some((d) => d.label === "/llms.txt link reachability" && /3 checked/.test(d.value)));
+  const skipped = buildLlmsCard({ passed: true, files: [validLlmsFile({ checked_link_count: 0 })] });
+  assert.equal(skipped.state, "pass");
+  assert.ok(skipped.diagnostics.some((d) => d.label === "/llms.txt link reachability" && /not checked/i.test(d.value)));
+});
+
+test("buildLlmsCard does not let a valid full file hide invalid short-file Markdown", () => {
+  const card = buildLlmsCard({
+    passed: false,
+    files: [
+      validLlmsFile({ valid_markdown: false, issues: ["Missing H1 title heading"] }),
+      validLlmsFile({ url: "https://example.com/llms-full.txt" }),
+    ],
+  });
+  assert.equal(card.state, "warn");
+  assert.match(card.summary, /^llms\.txt needs valid Markdown/);
+  assert.match(card.detail, /Missing H1 title heading/);
+});
+
+test("renderReport shows the corrected link recommendation and attention filter in the audit UI", () => {
+  const dom = createFakeDom();
+  const fixture = createBaseAuditFixture();
+  fixture.llms = { passed: false, files: [validLlmsFile({ broken_link_count: 1 })] };
+  renderReport(fixture, dom);
+  const html = dom.elements["#check-grid"].innerHTML;
+  assert.match(html, /data-category="llms" data-filter-status="attention"/);
+  assert.match(html, /Fix.*links/i);
+  assert.match(html, /1 broken or unreachable link/);
+  assert.doesNotMatch(html, /Add an llms\.txt file/);
+});
+
 test("buildSchemaCard reports missing context, incomplete entities, and rendered-only types without false missing JSON-LD copy", () => {
   const incompleteCard = buildSchemaCard(
     {
