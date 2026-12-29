@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     llms_full_min_body_words: int = 20
     llms_txt_token_budget: int = 10_000
     llms_full_txt_token_budget: int = 100_000
+    max_agent_manifest_bytes: int = 512_000
+    agent_discovery_timeout_seconds: float = 4.0
+    agent_discovery_max_redirect_hops: int = 5
+    agent_discovery_concurrency: int = 4
+    deep_max_agent_link_checks: int = 5
 
     model_config = SettingsConfigDict(env_prefix="GEO_AUDIT_", env_file=".env")
 
