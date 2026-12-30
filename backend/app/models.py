@@ -279,6 +279,7 @@ class EntityCheck(BaseModel):
     is_primary: bool = True
     source_format: Literal["json-ld", "microdata", "rdfa"] = "json-ld"
     entity_id: str | None = None
+    resolved_type: str | None = None
 
 
 class PaywallSelectorCheck(BaseModel):

@@ -56,6 +56,18 @@ KEY_ENTITIES = (
     "VideoObject",
     "AudioObject",
     "MediaObject",
+    "LocalBusiness",
+    "Event",
+    "Course",
+    "ClaimReview",
+    "Recipe",
+    "QAPage",
+    "WebApplication",
+    "NewsMediaOrganization",
+    "Review",
+    "WebPage",
+    "ProfilePage",
+    "ItemList",
 )
 
 ENTITY_REQUIRED_PROPERTIES: dict[str, tuple[str, ...]] = {
@@ -77,7 +89,170 @@ ENTITY_REQUIRED_PROPERTIES: dict[str, tuple[str, ...]] = {
     "VideoObject": ("name", "contentUrl"),
     "AudioObject": ("name", "contentUrl"),
     "MediaObject": ("contentUrl",),
+    "LocalBusiness": ("name", "address"),
+    "Event": ("name", "startDate", "location"),
+    "Course": ("name", "description"),
+    "ClaimReview": ("claimReviewed", "reviewRating"),
+    "Recipe": ("name", "recipeIngredient", "recipeInstructions"),
+    "QAPage": ("mainEntity",),
+    "WebApplication": ("name", "applicationCategory"),
+    "NewsMediaOrganization": ("name", "url"),
+    "Review": ("itemReviewed", "reviewRating"),
+    "WebPage": ("name",),
+    "ProfilePage": ("mainEntity",),
+    "ItemList": ("itemListElement",),
 }
+
+SCHEMA_SUBTYPE_PARENTS: dict[str, str] = {
+    # Article hierarchy
+    "NewsArticle": "Article",
+    "TechArticle": "Article",
+    "BlogPosting": "Article",
+    "ScholarlyArticle": "Article",
+    "SocialMediaPosting": "Article",
+    "LiveBlogPosting": "BlogPosting",
+    "Report": "Article",
+    "SatiricalArticle": "Article",
+    "AdvertiserContentArticle": "Article",
+    "AnalysisNewsArticle": "NewsArticle",
+    "OpinionNewsArticle": "NewsArticle",
+    "ReportageNewsArticle": "NewsArticle",
+    "ReviewNewsArticle": "NewsArticle",
+    "MedicalScholarlyArticle": "ScholarlyArticle",
+    # Organization hierarchy
+    "NewsMediaOrganization": "Organization",
+    "Corporation": "Organization",
+    "EducationalOrganization": "Organization",
+    "CollegeOrUniversity": "EducationalOrganization",
+    "School": "EducationalOrganization",
+    "GovernmentOrganization": "Organization",
+    "NGO": "Organization",
+    "SportsOrganization": "Organization",
+    "MedicalOrganization": "Organization",
+    "FundingScheme": "Organization",
+    "OnlineBusiness": "Organization",
+    "OnlineStore": "OnlineBusiness",
+    # LocalBusiness hierarchy
+    "FoodEstablishment": "LocalBusiness",
+    "Restaurant": "FoodEstablishment",
+    "Bakery": "FoodEstablishment",
+    "BarOrPub": "FoodEstablishment",
+    "CafeOrCoffeeShop": "FoodEstablishment",
+    "FastFoodRestaurant": "FoodEstablishment",
+    "Store": "LocalBusiness",
+    "AutoDealer": "Store",
+    "BookStore": "Store",
+    "ClothingStore": "Store",
+    "ElectronicsStore": "Store",
+    "GroceryStore": "Store",
+    "HardwareStore": "Store",
+    "HomeGoodsStore": "Store",
+    "JewelryStore": "Store",
+    "ShoeStore": "Store",
+    "SportingGoodsStore": "Store",
+    "LodgingBusiness": "LocalBusiness",
+    "Hotel": "LodgingBusiness",
+    "Motel": "LodgingBusiness",
+    "Resort": "LodgingBusiness",
+    "MedicalBusiness": "LocalBusiness",
+    "Dentist": "MedicalBusiness",
+    "Hospital": "MedicalBusiness",
+    "Pharmacy": "MedicalBusiness",
+    "Physician": "MedicalBusiness",
+    "AutomotiveBusiness": "LocalBusiness",
+    "AutoRepair": "AutomotiveBusiness",
+    "FinancialService": "LocalBusiness",
+    "AccountingService": "FinancialService",
+    "BankOrCreditUnion": "FinancialService",
+    "InsuranceAgency": "FinancialService",
+    "HealthAndBeautyBusiness": "LocalBusiness",
+    "BeautySalon": "HealthAndBeautyBusiness",
+    "DaySpa": "HealthAndBeautyBusiness",
+    "HairSalon": "HealthAndBeautyBusiness",
+    "HomeAndConstructionBusiness": "LocalBusiness",
+    "Electrician": "HomeAndConstructionBusiness",
+    "HVACBusiness": "HomeAndConstructionBusiness",
+    "Plumber": "HomeAndConstructionBusiness",
+    "LegalService": "LocalBusiness",
+    "Attorney": "LegalService",
+    "RealEstateAgent": "LocalBusiness",
+    "SportsActivityLocation": "LocalBusiness",
+    "ExerciseGym": "SportsActivityLocation",
+    "EntertainmentBusiness": "LocalBusiness",
+    "MovieTheater": "EntertainmentBusiness",
+    "Library": "LocalBusiness",
+    "ProfessionalService": "LocalBusiness",
+    "TravelAgency": "LocalBusiness",
+    "VeterinaryCare": "LocalBusiness",
+    # SoftwareApplication hierarchy
+    "WebApplication": "SoftwareApplication",
+    "MobileApplication": "SoftwareApplication",
+    "VideoGame": "SoftwareApplication",
+    # Event hierarchy
+    "BusinessEvent": "Event",
+    "ChildrensEvent": "Event",
+    "ComedyEvent": "Event",
+    "CourseInstance": "Event",
+    "DanceEvent": "Event",
+    "DeliveryEvent": "Event",
+    "EducationEvent": "Event",
+    "ExhibitionEvent": "Event",
+    "Festival": "Event",
+    "FoodEvent": "Event",
+    "Hackathon": "Event",
+    "LiteraryEvent": "Event",
+    "MusicEvent": "Event",
+    "PublicationEvent": "Event",
+    "SaleEvent": "Event",
+    "ScreeningEvent": "Event",
+    "SocialEvent": "Event",
+    "SportsEvent": "Event",
+    "TheaterEvent": "Event",
+    "VisualArtsEvent": "Event",
+    # Product hierarchy
+    "IndividualProduct": "Product",
+    "ProductCollection": "Product",
+    "ProductGroup": "Product",
+    "ProductModel": "Product",
+    "SomeProducts": "Product",
+    "Vehicle": "Product",
+    "Car": "Vehicle",
+    # WebPage hierarchy
+    "AboutPage": "WebPage",
+    "CheckoutPage": "WebPage",
+    "CollectionPage": "WebPage",
+    "ContactPage": "WebPage",
+    "ItemPage": "WebPage",
+    "MedicalWebPage": "WebPage",
+    "SearchResultsPage": "WebPage",
+    "RealEstateListing": "WebPage",
+    "FAQPage": "WebPage",
+    "QAPage": "WebPage",
+    "ProfilePage": "WebPage",
+    # Review hierarchy
+    "ClaimReview": "Review",
+    "CriticReview": "Review",
+    "EmployerReview": "Review",
+    "MediaReview": "Review",
+    "Recommendation": "Review",
+    "UserReview": "Review",
+    # MediaObject hierarchy
+    "ImageObject": "MediaObject",
+    "VideoObject": "MediaObject",
+    "AudioObject": "MediaObject",
+    "Barcode": "ImageObject",
+    "DataDownload": "MediaObject",
+    "MusicVideoObject": "VideoObject",
+    "3DModel": "MediaObject",
+    # ItemList / HowTo hierarchies
+    "BreadcrumbList": "ItemList",
+    "OfferCatalog": "ItemList",
+    "Recipe": "HowTo",
+}
+
+BASELINE_THING_PROPERTIES: tuple[str, ...] = ("name", "headline", "url")
+_JSONLD_METADATA_KEYS = frozenset({"@id", "@type", "@context", "@graph"})
+_VALID_SCHEMA_TYPE_RE = re.compile(r"^[A-Z0-9][A-Za-z0-9]*$")
 
 MEDIA_ENTITY_TYPES = frozenset({"ImageObject", "VideoObject", "AudioObject", "MediaObject"})
 _MEDIA_ATTRIBUTION_FIELDS = (
@@ -90,7 +265,7 @@ _MEDIA_ATTRIBUTION_FIELDS = (
 
 ENTITY_LINK_FIELDS = ("@id", "sameAs", "publisher", "author")
 
-SITE_WIDE_BOILERPLATE_TYPES = frozenset({"WebSite", "Organization", "BreadcrumbList"})
+SITE_WIDE_BOILERPLATE_TYPES = frozenset({"WebSite", "Organization", "BreadcrumbList", "WebPage"})
 _TOPIC_RELATION_FIELDS: tuple[Literal["about", "mentions", "knowsAbout"], ...] = (
     "about",
     "mentions",
@@ -101,6 +276,7 @@ _SITE_LEVEL_URL_EXEMPT_TYPES = frozenset(
     {
         "WebSite",
         "Organization",
+        "NewsMediaOrganization",
         "Person",
         "BreadcrumbList",
     }
@@ -326,15 +502,159 @@ def _has_concrete_value(value: object) -> bool:
     return True
 
 
+def resolve_schema_rule_type(entity_type: str) -> str:
+    """Resolve a Schema.org type to its nearest supported rule type, or 'Thing'."""
+    current = entity_type
+    visited: set[str] = set()
+    while current and current not in visited:
+        if current in ENTITY_REQUIRED_PROPERTIES:
+            return current
+        visited.add(current)
+        parent = SCHEMA_SUBTYPE_PARENTS.get(current)
+        if not parent:
+            break
+        current = parent
+    return "Thing"
+
+
+def is_schema_subtype_of(entity_type: str, ancestor: str) -> bool:
+    """Return True if entity_type equals ancestor or inherits from it via SCHEMA_SUBTYPE_PARENTS."""
+    current = entity_type
+    visited: set[str] = set()
+    while current and current not in visited:
+        if current == ancestor:
+            return True
+        visited.add(current)
+        parent = SCHEMA_SUBTYPE_PARENTS.get(current)
+        if not parent:
+            break
+        current = parent
+    return False
+
+
+@dataclass(frozen=True)
+class NestedBranchSpec:
+    """One valid shape for a nested child entity inside a parent property."""
+
+    allowed_types: frozenset[str]
+    required_fields: tuple[tuple[str, ...], ...] = ()
+    nested_subfields: tuple[tuple[tuple[str, ...], str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class NestedPropertyRule:
+    """Declarative nested validation rule for a compound entity property."""
+
+    property_name: str
+    branches: tuple[NestedBranchSpec, ...]
+    optional: bool = False
+    require_all_matching: bool = False
+    fallback_missing_path: str = ""
+
+
+COMPOUND_ENTITY_RULES: dict[str, tuple[NestedPropertyRule, ...]] = {
+    "FAQPage": (
+        NestedPropertyRule(
+            property_name="mainEntity",
+            branches=(
+                NestedBranchSpec(
+                    allowed_types=frozenset({"Question"}),
+                    required_fields=(("name",),),
+                    nested_subfields=(
+                        (("acceptedAnswer",), "text", "mainEntity.acceptedAnswer.text"),
+                    ),
+                ),
+            ),
+            fallback_missing_path="mainEntity.Question",
+        ),
+    ),
+    "QAPage": (
+        NestedPropertyRule(
+            property_name="mainEntity",
+            branches=(
+                NestedBranchSpec(
+                    allowed_types=frozenset({"Question"}),
+                    required_fields=(("name",),),
+                    nested_subfields=(
+                        (
+                            ("acceptedAnswer", "suggestedAnswer"),
+                            "text",
+                            "mainEntity.acceptedAnswer.text",
+                        ),
+                    ),
+                ),
+            ),
+            fallback_missing_path="mainEntity.Question",
+        ),
+    ),
+    "Product": (
+        NestedPropertyRule(
+            property_name="offers",
+            branches=(
+                NestedBranchSpec(
+                    allowed_types=frozenset({"Offer"}),
+                    required_fields=(("price",), ("priceCurrency",)),
+                ),
+                NestedBranchSpec(
+                    allowed_types=frozenset({"AggregateOffer"}),
+                    required_fields=(("lowPrice",), ("priceCurrency",)),
+                ),
+            ),
+            fallback_missing_path="offers.Offer",
+        ),
+        NestedPropertyRule(
+            property_name="aggregateRating",
+            branches=(
+                NestedBranchSpec(
+                    allowed_types=frozenset({"AggregateRating"}),
+                    required_fields=(("ratingValue",), ("reviewCount", "ratingCount")),
+                ),
+            ),
+            optional=True,
+            fallback_missing_path="aggregateRating.ratingValue",
+        ),
+    ),
+    "HowTo": (
+        NestedPropertyRule(
+            property_name="step",
+            branches=(
+                NestedBranchSpec(
+                    allowed_types=frozenset({"HowToStep"}),
+                    required_fields=(("text",),),
+                ),
+                NestedBranchSpec(
+                    allowed_types=frozenset({"HowToSection"}),
+                    required_fields=(("itemListElement",),),
+                ),
+            ),
+            fallback_missing_path="step.HowToStep",
+        ),
+    ),
+    "BreadcrumbList": (
+        NestedPropertyRule(
+            property_name="itemListElement",
+            branches=(
+                NestedBranchSpec(
+                    allowed_types=frozenset({"ListItem"}),
+                    required_fields=(("position",), ("name", "item")),
+                ),
+            ),
+            require_all_matching=True,
+            fallback_missing_path="itemListElement.ListItem",
+        ),
+    ),
+}
+
+
 def _is_id_only_ref(value: object) -> str | None:
-    """Return the referenced @id string if value is a dict with only @id (or empty other keys)."""
+    """Return the referenced @id string if value is a dict with only @id/metadata keys (or empty other keys)."""
     if not isinstance(value, dict):
         return None
     raw_id = value.get("@id")
     if not isinstance(raw_id, str) or not raw_id.strip():
         return None
     for key, val in value.items():
-        if key == "@id":
+        if key in _JSONLD_METADATA_KEYS:
             continue
         if _has_concrete_value(val):
             return None
@@ -390,7 +710,7 @@ def _node_defines_properties_beyond_id(
     visited_ids: frozenset[str] = frozenset(),
 ) -> bool:
     for key, val in node.items():
-        if key == "@id":
+        if key in _JSONLD_METADATA_KEYS:
             continue
         if _validate_property_value(
             val,
@@ -419,8 +739,8 @@ def _resolve_id_reference(
     saw_non_stub = False
     saw_cycle = False
     for target in targets:
-        non_id_keys = [k for k in target.keys() if k != "@id"]
-        if not non_id_keys:
+        non_meta_keys = [k for k in target.keys() if k not in _JSONLD_METADATA_KEYS]
+        if not non_meta_keys:
             continue
         saw_non_stub = True
         if _node_defines_properties_beyond_id(
@@ -430,7 +750,7 @@ def _resolve_id_reference(
             visited_ids=next_visited,
         ):
             return True, "ok"
-        for key in non_id_keys:
+        for key in non_meta_keys:
             val = target.get(key)
             nested_ref = _is_id_only_ref(val)
             if nested_ref and nested_ref in next_visited:
@@ -480,7 +800,8 @@ def _validate_property_value(
                 base_url=base_url,
                 visited_ids=visited_ids,
             )[0]
-            for child in value.values()
+            for key, child in value.items()
+            if key not in _JSONLD_METADATA_KEYS
         ), False
     if isinstance(value, list):
         if not value:
@@ -501,6 +822,171 @@ def _validate_property_value(
                 any_dangling = True
         return any_valid, any_dangling
     return True, False
+
+
+def _resolve_node_candidates(
+    value: object,
+    id_index: Mapping[str, list[dict[str, object]]],
+    *,
+    base_url: str = "",
+    visited_ids: frozenset[str] = frozenset(),
+) -> list[tuple[dict[str, object], frozenset[str]]]:
+    """Expand a property value (inline dict, list, or @id ref) into concrete node dicts with cycle guards."""
+    if value is None:
+        return []
+    if isinstance(value, list):
+        results: list[tuple[dict[str, object], frozenset[str]]] = []
+        for item in value:
+            results.extend(
+                _resolve_node_candidates(
+                    item,
+                    id_index,
+                    base_url=base_url,
+                    visited_ids=visited_ids,
+                )
+            )
+        return results
+    if isinstance(value, dict):
+        ref_id = _is_id_only_ref(value)
+        if ref_id is not None:
+            if ref_id in visited_ids:
+                return []
+            next_visited = visited_ids | {ref_id}
+            targets = _lookup_id_targets(ref_id, id_index, base_url=base_url)
+            resolved_nodes: list[tuple[dict[str, object], frozenset[str]]] = []
+            for target in targets:
+                if any(k not in _JSONLD_METADATA_KEYS for k in target.keys()):
+                    resolved_nodes.append((target, next_visited))
+            return resolved_nodes
+        own_id = value.get("@id")
+        next_visited = (
+            visited_ids | {own_id.strip()}
+            if isinstance(own_id, str) and own_id.strip()
+            else visited_ids
+        )
+        return [(value, next_visited)]
+    return []
+
+
+def _evaluate_nested_branch(
+    candidate: Mapping[str, object],
+    branch: NestedBranchSpec,
+    property_name: str,
+    id_index: Mapping[str, list[dict[str, object]]],
+    *,
+    base_url: str = "",
+    visited_ids: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Return missing dotted property paths for a candidate against a NestedBranchSpec."""
+    missing: list[str] = []
+    for field_alts in branch.required_fields:
+        satisfied = any(
+            _validate_property_value(
+                candidate.get(field_name),
+                id_index,
+                base_url=base_url,
+                visited_ids=visited_ids,
+            )[0]
+            for field_name in field_alts
+        )
+        if not satisfied:
+            missing.append(f"{property_name}.{'|'.join(field_alts)}")
+
+    for sub_prop_alts, required_child_field, missing_label in branch.nested_subfields:
+        sub_satisfied = False
+        for sub_prop in sub_prop_alts:
+            sub_candidates = _resolve_node_candidates(
+                candidate.get(sub_prop),
+                id_index,
+                base_url=base_url,
+                visited_ids=visited_ids,
+            )
+            for sub_node, sub_visited in sub_candidates:
+                if _validate_property_value(
+                    sub_node.get(required_child_field),
+                    id_index,
+                    base_url=base_url,
+                    visited_ids=sub_visited,
+                )[0]:
+                    sub_satisfied = True
+                    break
+            if sub_satisfied:
+                break
+        if not sub_satisfied:
+            missing.append(missing_label)
+
+    return missing
+
+
+def _validate_nested_rule(
+    node: Mapping[str, object],
+    rule: NestedPropertyRule,
+    id_index: Mapping[str, list[dict[str, object]]],
+    *,
+    base_url: str = "",
+    visited_ids: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Evaluate a declarative NestedPropertyRule on a compound entity node."""
+    raw_value = node.get(rule.property_name)
+    if raw_value is None:
+        return []
+
+    candidates = _resolve_node_candidates(
+        raw_value,
+        id_index,
+        base_url=base_url,
+        visited_ids=visited_ids,
+    )
+    if not candidates:
+        return [rule.fallback_missing_path] if rule.fallback_missing_path else []
+
+    matched_evaluations: list[list[str]] = []
+    for cand_node, cand_visited in candidates:
+        cand_types = set(node_types(cand_node))
+        matching_branches = [
+            branch for branch in rule.branches if cand_types & branch.allowed_types
+        ]
+        if not matching_branches:
+            continue
+        best_branch_missing: list[str] | None = None
+        for branch in matching_branches:
+            branch_missing = _evaluate_nested_branch(
+                cand_node,
+                branch,
+                rule.property_name,
+                id_index,
+                base_url=base_url,
+                visited_ids=cand_visited,
+            )
+            if best_branch_missing is None or len(branch_missing) < len(best_branch_missing):
+                best_branch_missing = branch_missing
+        if best_branch_missing is not None:
+            matched_evaluations.append(best_branch_missing)
+
+    if not matched_evaluations:
+        return [rule.fallback_missing_path] if rule.fallback_missing_path else []
+
+    if rule.require_all_matching:
+        aggregated: list[str] = []
+        for eval_missing in matched_evaluations:
+            for path in eval_missing:
+                if path not in aggregated:
+                    aggregated.append(path)
+        return aggregated
+
+    if any(len(eval_missing) == 0 for eval_missing in matched_evaluations):
+        return []
+
+    return min(matched_evaluations, key=len)
+
+
+def _is_valid_iso_date_value(value: object) -> bool:
+    """Validate that a datePublished value contains at least one valid ISO 8601 date string."""
+    if isinstance(value, str):
+        return parse_iso_date(value) is not None
+    if isinstance(value, list):
+        return any(isinstance(item, str) and parse_iso_date(item) is not None for item in value)
+    return False
 
 
 def _add_prop_value(target: dict[str, object], prop_name: str, value: object) -> None:
@@ -1931,9 +2417,24 @@ def validate_metadata_graph(
         if node_has_links:
             has_entity_links = True
 
+        # Skip duplicate EntityCheck on nested @id-only references that resolve to a full node
+        is_resolved_nested_ref = False
+        if not is_primary:
+            nested_ref_id = _is_id_only_ref(node)
+            if nested_ref_id is not None:
+                is_resolved_nested_ref, _ = _resolve_id_reference(
+                    nested_ref_id,
+                    graph.id_index,
+                    base_url=base_url,
+                )
+
         for entity_type in e_types:
             types.add(entity_type)
-            required_fields = ENTITY_REQUIRED_PROPERTIES.get(entity_type)
+            if is_resolved_nested_ref:
+                continue
+
+            resolved_rule_type = resolve_schema_rule_type(entity_type)
+            required_fields = ENTITY_REQUIRED_PROPERTIES.get(resolved_rule_type)
             if required_fields is not None:
                 missing: list[str] = []
                 for req_field in required_fields:
@@ -1950,6 +2451,34 @@ def validate_metadata_graph(
                     if not is_populated:
                         missing.append(req_field)
 
+                # Validate ISO 8601 datePublished syntax on Article and its subtypes
+                invalid_date_published = False
+                if (
+                    is_schema_subtype_of(entity_type, "Article")
+                    and "datePublished" not in missing
+                ):
+                    if not _is_valid_iso_date_value(node.get("datePublished")):
+                        missing.append("datePublished")
+                        invalid_date_published = True
+
+                # Evaluate declarative nested-property rules for compound entities
+                nested_rules = COMPOUND_ENTITY_RULES.get(resolved_rule_type, ())
+                for nested_rule in nested_rules:
+                    if not nested_rule.optional and nested_rule.property_name in missing:
+                        continue
+                    if nested_rule.optional and node.get(nested_rule.property_name) is None:
+                        continue
+                    nested_missing = _validate_nested_rule(
+                        node,
+                        nested_rule,
+                        graph.id_index,
+                        base_url=base_url,
+                        visited_ids=initial_visited,
+                    )
+                    for path in nested_missing:
+                        if path not in missing:
+                            missing.append(path)
+
                 entity_checks.append(
                     EntityCheck(
                         entity_type=entity_type,
@@ -1959,13 +2488,58 @@ def validate_metadata_graph(
                         is_primary=is_primary,
                         source_format=source_fmt,
                         entity_id=own_id_str,
+                        resolved_type=resolved_rule_type,
                     )
                 )
                 if missing:
                     scope_label = "Primary " if is_primary else "Nested "
                     fmt_suffix = "" if source_fmt == "json-ld" else f" ({source_fmt})"
+                    if invalid_date_published:
+                        issues.append(
+                            f"{scope_label}{entity_type}{fmt_suffix} has invalid ISO 8601 datePublished value."
+                        )
+                    non_date_missing = [
+                        prop for prop in missing if not (invalid_date_published and prop == "datePublished")
+                    ]
+                    if non_date_missing:
+                        issues.append(
+                            f"{scope_label}{entity_type}{fmt_suffix} is missing required properties: {', '.join(non_date_missing)}."
+                        )
+            elif is_primary and _VALID_SCHEMA_TYPE_RE.match(entity_type):
+                # Baseline Thing check for valid unrecognized Schema.org primary types
+                thing_populated = False
+                for baseline_field in BASELINE_THING_PROPERTIES:
+                    dangling_refs = []
+                    is_populated, _ = _validate_property_value(
+                        node.get(baseline_field),
+                        graph.id_index,
+                        base_url=base_url,
+                        visited_ids=initial_visited,
+                        dangling_refs=dangling_refs,
+                    )
+                    for ref_id, status in dangling_refs:
+                        _record_dangling_issue(entity_type, baseline_field, ref_id, status)
+                    if is_populated:
+                        thing_populated = True
+                        break
+
+                baseline_missing = [] if thing_populated else ["|".join(BASELINE_THING_PROPERTIES)]
+                entity_checks.append(
+                    EntityCheck(
+                        entity_type=entity_type,
+                        complete=thing_populated,
+                        missing_properties=baseline_missing,
+                        has_entity_links=node_has_links,
+                        is_primary=is_primary,
+                        source_format=source_fmt,
+                        entity_id=own_id_str,
+                        resolved_type="Thing",
+                    )
+                )
+                if baseline_missing:
+                    fmt_suffix = "" if source_fmt == "json-ld" else f" ({source_fmt})"
                     issues.append(
-                        f"{scope_label}{entity_type}{fmt_suffix} is missing required properties: {', '.join(missing)}."
+                        f"Primary {entity_type}{fmt_suffix} is missing required properties: {', '.join(baseline_missing)}."
                     )
 
     # Cross-format consistency checks (URLs and titles/headlines)
@@ -1990,7 +2564,9 @@ def validate_metadata_graph(
         fmt_label = "JSON-LD" if primary_entity.source_format == "json-ld" else primary_entity.source_format
 
         is_site_level_entity = bool(primary_types) and any(
-            entity_type in _SITE_LEVEL_URL_EXEMPT_TYPES for entity_type in primary_types
+            entity_type in _SITE_LEVEL_URL_EXEMPT_TYPES
+            or resolve_schema_rule_type(entity_type) in _SITE_LEVEL_URL_EXEMPT_TYPES
+            for entity_type in primary_types
         )
         if not is_site_level_entity:
             entity_url = _extract_primary_entity_url(

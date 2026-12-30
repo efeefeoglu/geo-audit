@@ -342,9 +342,12 @@ def _is_non_empty_prop_value(value: object) -> bool:
     return True
 
 
+_JSONLD_METADATA_KEYS = frozenset({"@id", "@type", "@context", "@graph"})
+
+
 def _is_non_stub_node(node: Mapping[str, object]) -> bool:
     return any(
-        key != "@id" and _is_non_empty_prop_value(val)
+        key not in _JSONLD_METADATA_KEYS and _is_non_empty_prop_value(val)
         for key, val in node.items()
     )
 
