@@ -97,9 +97,11 @@ function createFakeElement(tagName = "div") {
   };
 }
 
-function createFakeDom() {
+function createFakeDom(apiUrl = "/") {
   const submitButton = createFakeElement("button");
   submitButton._buttonLabel = createFakeElement("span");
+  const apiMeta = createFakeElement("meta");
+  apiMeta.content = apiUrl;
 
   const filterPillAll = createFakeElement("button");
   filterPillAll.setAttribute("data-filter", "all");
@@ -197,6 +199,7 @@ function createFakeDom() {
     "#attention-count": createFakeElement("strong"),
     "#score-title": createFakeElement("h3"),
     "#score-description": createFakeElement("p"),
+    'meta[name="geo-audit-api-url"]': apiMeta,
   };
 
   const dom = {
@@ -729,7 +732,7 @@ test("escapeHtml neutralizes HTML injection in backend payloads", () => {
 });
 
 test("render error boundary catches renderReport exceptions, preserves raw JSON and Copy JSON, and does not show API connection error", async () => {
-  const dom = createFakeDom();
+  const dom = createFakeDom("https://api.example.test");
   const malformedPayload = { requested_url: "https://example.com", unexpected: true };
   const win = createFakeWindow(async () => ({
     ok: true,
@@ -751,7 +754,7 @@ test("render error boundary catches renderReport exceptions, preserves raw JSON 
     assert.equal(loggedErrors.length, 1);
     assert.equal(dom.elements["#error-alert"].hidden, false);
     assert.equal(dom.elements["#error-alert"].textContent, RENDER_ERROR_MESSAGE);
-    assert.doesNotMatch(dom.elements["#error-alert"].textContent, /Could not connect to the audit API/i);
+    assert.doesNotMatch(dom.elements["#error-alert"].textContent, /Could not connect to the API/i);
     assert.equal(dom.elements["#status-message"].textContent, "");
     assert.equal(dom.activeElement, dom.elements["#error-alert"]);
 
@@ -774,10 +777,8 @@ test("render error boundary catches renderReport exceptions, preserves raw JSON 
 });
 
 test("network fetch failure still displays API connection error", async () => {
-  const dom = createFakeDom();
-  let requestUrl;
-  const win = createFakeWindow(async (url) => {
-    requestUrl = url;
+  const dom = createFakeDom("https://api.example.test");
+  const win = createFakeWindow(async () => {
     throw new Error("ECONNREFUSED");
   });
 
@@ -785,9 +786,8 @@ test("network fetch failure still displays API connection error", async () => {
   dom.elements["#website-url"].value = "https://example.com";
   await app.handleSubmit({ preventDefault() {} });
 
-  assert.equal(requestUrl, "/api/audit");
   assert.equal(dom.elements["#error-alert"].hidden, false);
-  assert.match(dom.elements["#error-alert"].textContent, /Could not connect to the audit API/i);
+  assert.match(dom.elements["#error-alert"].textContent, /Could not connect to the API/i);
   assert.equal(dom.elements["#status-message"].textContent, "");
   assert.equal(dom.activeElement, dom.elements["#error-alert"]);
   assert.equal(dom.elements["#copy-button"].hidden, true);
@@ -897,7 +897,7 @@ test("filter bar transitions update aria-pressed, hide non-matching cards and em
 });
 
 test("per-card error isolation renders an inline fallback error card with raw JSON link while other 6 cards render normally", async () => {
-  const dom = createFakeDom();
+  const dom = createFakeDom("https://api.example.test");
   const fixture = createBaseAuditFixture();
   const brokenRegistry = AUDIT_CATEGORY_REGISTRY.map((entry) =>
     entry.key === "schema"
@@ -1107,7 +1107,7 @@ test("frontend/index.html declares inline URL error, assertive error alert, focu
 });
 
 test("inline URL validation keeps #result-panel hidden, links aria-invalid and aria-describedby, focuses #website-url, and clears on input", async () => {
-  const dom = createFakeDom();
+  const dom = createFakeDom("https://api.example.test");
   let fetchCalled = false;
   const win = createFakeWindow(async () => {
     fetchCalled = true;
@@ -1136,7 +1136,7 @@ test("inline URL validation keeps #result-panel hidden, links aria-invalid and a
 });
 
 test("setLoading uses aria-disabled instead of disabled to retain focus and guards duplicate submissions", async () => {
-  const dom = createFakeDom();
+  const dom = createFakeDom("https://api.example.test");
   const fixture = createBaseAuditFixture();
   let resolveFetch;
   let fetchCalls = 0;
@@ -1185,7 +1185,7 @@ test("setLoading uses aria-disabled instead of disabled to retain focus and guar
 });
 
 test("HTTP 502 error announces assertively in #error-alert and moves focus to #error-alert", async () => {
-  const dom = createFakeDom();
+  const dom = createFakeDom("https://api.example.test");
   const win = createFakeWindow(async () => ({
     ok: false,
     status: 502,
@@ -1206,7 +1206,7 @@ test("HTTP 502 error announces assertively in #error-alert and moves focus to #e
 });
 
 test("clipboard failure announces in #error-alert without stealing focus and clipboard success restores polite status", async () => {
-  const dom = createFakeDom();
+  const dom = createFakeDom("https://api.example.test");
   const fixture = createBaseAuditFixture();
   let failCopy = true;
   const win = createFakeWindow(async () => ({

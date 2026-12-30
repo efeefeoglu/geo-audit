@@ -1644,6 +1644,8 @@ function initApp(doc = document, win = window, reportRenderer = renderReport) {
   const resultUrl = doc.querySelector("#result-url");
   const checkGrid = doc.querySelector("#check-grid");
   const technicalDetails = doc.querySelector("#technical-details");
+  const apiMeta = doc.querySelector('meta[name="geo-audit-api-url"]');
+  const apiBaseUrl = (apiMeta ? apiMeta.content : "").replace(/\/$/, "");
 
   const coordinator = createLiveRegionCoordinator({
     urlInput,
@@ -1777,14 +1779,14 @@ function initApp(doc = document, win = window, reportRenderer = renderReport) {
 
     let response;
     try {
-      response = await win.fetch("/api/audit", {
+      response = await win.fetch(`${apiBaseUrl}/api/audit`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: normalizedUrl }),
       });
     } catch {
       showResponse(
-        { detail: "Could not connect to the audit API. Make sure the backend is running." },
+        { detail: `Could not connect to the API at ${apiBaseUrl}. Make sure the backend is running.` },
         true,
       );
       setLoading(false);

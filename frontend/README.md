@@ -1,47 +1,29 @@
 # Geo Audit frontend
 
-The `geo-audit` Worker serves the static frontend. It sends `POST /api/audit`
-and `POST /api/mcp` to the FastAPI container attached to the same Worker.
-Both endpoints use the public hostname that serves the page.
+A dependency-free frontend for the Geo Audit API.
 
 ## Local development
 
-From the repository root, with Docker running:
+Start the backend on port 8000, then serve this directory on port 3000:
 
 ```bash
-npm ci
-npx wrangler dev
+cd frontend
+python -m http.server 3000
 ```
 
-Open <http://localhost:8787>. Wrangler builds the FastAPI container using
-`backend/Dockerfile`.
+Open <http://localhost:3000>. The API base URL is configured by the
+`geo-audit-api-url` meta tag in `index.html`. It defaults to `/`, so requests
+are sent to the same origin that serves the frontend. To use a backend on a
+different origin during local development, change the tag to that backend's
+URL (for example, `http://localhost:8000`).
 
-## Cloudflare deployment
+## Vercel deployment
 
-Use an account with [Cloudflare Containers][containers] enabled and Docker
-running on the machine that deploys. From the repository root:
+Deploy the repository root as the Vercel project root. The root-level
+`vercel.json` maps `/` and the frontend's root-relative asset requests to the
+static files in this directory, and maps `/api/*` to the FastAPI serverless
+entry point in `api/index.py`. Without the frontend rewrites, Vercel looks for
+an `index.html` at the repository root and the homepage returns 404.
 
-```bash
-npm ci
-npx wrangler deploy
-```
-
-The Worker builds and attaches the FastAPI image on port 8000. The existing
-`GEO_AUDIT_MCP_API_KEY` Secrets Store binding is passed to FastAPI at container
-startup. After rotating the key, restart the container so it receives the new
-value. Keep the public hostname assigned to `geo-audit` under **Settings →
-Domains & Routes**.
-
-Verify that the Worker reaches FastAPI without starting an audit:
-
-```bash
-curl -i -H 'Content-Type: application/json' -d '{}' https://geoaudit.efeefeoglu.com/api/audit
-```
-
-Expect HTTP 422 with a JSON validation error about the missing URL. Send an
-MCP `initialize` request with the configured bearer key and expect HTTP 200
-with a JSON-RPC result. HTTP 401 indicates the request reached FastAPI but the
-key was rejected. If either route returns 502 or 503, check the container
-provisioning status and Worker logs.
-
-[containers]: https://developers.cloudflare.com/containers/get-started/
+The frontend calls `/api/audit` on the deployment's root domain rather than a
+localhost address.
