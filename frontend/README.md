@@ -17,6 +17,38 @@ are sent to the same origin that serves the frontend. To use a backend on a
 different origin during local development, change the tag to that backend's
 URL (for example, `http://localhost:8000`).
 
+## Cloudflare deployment
+
+Keep the API meta tag set to `/`. Cloudflare forwards POST requests for
+`/api/audit` and `/api/mcp` to a separate FastAPI service. Cloudflare does
+not apply the rewrites in `vercel.json`.
+
+1. Run the backend on a container host using `backend/` as the build context
+   and its Dockerfile. Expose port 8000 through HTTPS. An existing FastAPI
+   deployment also works.
+2. Set the Cloudflare runtime variable `API_ORIGIN` to the backend's HTTPS
+   origin, such as `https://api.example.com`. Omit paths and use a hostname
+   distinct from the frontend. Configure preview and production separately.
+3. Choose the appropriate deployment method.
+   - **Pages** — Use the repository root, no build command and `frontend`
+     as the output directory. Redeploy via Git so Pages includes the
+     root-level `functions/` directory.
+   - **Workers** — Use the correct project name in `cloudflare/wrangler.jsonc`.
+     Run `npx wrangler deploy -c cloudflare/wrangler.jsonc` from the repo root.
+     Set the origin with `npx wrangler secret put API_ORIGIN -c cloudflare/wrangler.jsonc`
+     so it persists across deployments.
+
+Check routing without starting an audit by sending an empty JSON object
+to both origins, substituting each hostname below.
+
+```bash
+curl -i -H 'Content-Type: application/json' -d '{}' https://site.example.com/api/audit
+```
+
+Expect HTTP 422 with a JSON error about the missing URL. An HTML 404 on
+the frontend indicates the proxy did not handle the request. A JSON 503
+from the proxy indicates missing or invalid configuration.
+
 ## Vercel deployment
 
 Deploy the repository root as the Vercel project root. The root-level
