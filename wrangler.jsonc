@@ -10,6 +10,13 @@
       "invocation_logs": true
     }
   },
+  "secrets_store_secrets": [
+    {
+      "binding": "GEO_AUDIT_MCP_API_KEY",
+      "store_id": "69530a838e964070a9372b2e8bd0d21f",
+      "secret_name": "GEO_AUDIT_MCP_API_KEY"
+    }
+  ],
   "assets": {
     "directory": "./frontend",
     "binding": "ASSETS",
