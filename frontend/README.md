@@ -1,42 +1,47 @@
 # Geo Audit frontend
 
-The frontend sends audit requests to `/api/audit` on the same hostname that
-serves the page.
+The `geo-audit` Worker serves the static frontend. It sends `POST /api/audit`
+and `POST /api/mcp` to the FastAPI container attached to the same Worker.
+Both endpoints use the public hostname that serves the page.
 
 ## Local development
 
-Start FastAPI on port 8000 using the [backend setup](../backend/README.md).
-From the repository root, run Wrangler with FastAPI as the local origin.
+From the repository root, with Docker running:
 
 ```bash
-npx wrangler dev --local-upstream 127.0.0.1:8000 --upstream-protocol http
+npm ci
+npx wrangler dev
 ```
 
-Open <http://localhost:8787>.
+Open <http://localhost:8787>. Wrangler builds the FastAPI container using
+`backend/Dockerfile`.
 
 ## Cloudflare deployment
 
-1. Run FastAPI on a container host using the `backend/` build context and
-   Dockerfile. Configure the application's proxied Cloudflare DNS record to
-   reach the FastAPI service over HTTPS.
-2. Deploy the Worker as a [Workers Route][workers-route] on that hostname.
-   Run the command below from the repository root and substitute your hostname.
-
-   ```bash
-   npx wrangler deploy --route 'audit.example.com/*'
-   ```
-
-The Worker serves the static frontend and forwards `POST /api/audit` and
-`POST /api/mcp` to FastAPI through the DNS origin for the same hostname.
-Existing Pages deployments need to move to the Workers Route to use this
-configuration.
-
-Check routing with an empty audit request.
+Use an account with [Cloudflare Containers][containers] enabled and Docker
+running on the machine that deploys. From the repository root:
 
 ```bash
-curl -i -H 'Content-Type: application/json' -d '{}' https://audit.example.com/api/audit
+npm ci
+npx wrangler deploy
 ```
 
-FastAPI should return HTTP 422 with a JSON error about the missing URL.
+The Worker builds and attaches the FastAPI image on port 8000. The existing
+`GEO_AUDIT_MCP_API_KEY` Secrets Store binding is passed to FastAPI at container
+startup. After rotating the key, restart the container so it receives the new
+value. Keep the public hostname assigned to `geo-audit` under **Settings →
+Domains & Routes**.
 
-[workers-route]: https://developers.cloudflare.com/workers/configuration/routing/routes/
+Verify that the Worker reaches FastAPI without starting an audit:
+
+```bash
+curl -i -H 'Content-Type: application/json' -d '{}' https://geoaudit.efeefeoglu.com/api/audit
+```
+
+Expect HTTP 422 with a JSON validation error about the missing URL. Send an
+MCP `initialize` request with the configured bearer key and expect HTTP 200
+with a JSON-RPC result. HTTP 401 indicates the request reached FastAPI but the
+key was rejected. If either route returns 502 or 503, check the container
+provisioning status and Worker logs.
+
+[containers]: https://developers.cloudflare.com/containers/get-started/
