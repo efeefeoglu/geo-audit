@@ -115,7 +115,11 @@ function createFakeDom(apiUrl = "/") {
   const filterPillPassed = createFakeElement("button");
   filterPillPassed.setAttribute("data-filter", "passed");
   filterPillPassed.setAttribute("aria-pressed", "false");
-  const filterPills = [filterPillAll, filterPillAttention, filterPillPassed];
+  const filterPillUntested = createFakeElement("button");
+  filterPillUntested.setAttribute("data-filter", "untested");
+  filterPillUntested.setAttribute("aria-pressed", "false");
+  filterPillUntested.hidden = true;
+  const filterPills = [filterPillAll, filterPillAttention, filterPillPassed, filterPillUntested];
 
   const checkGrid = createFakeElement("div");
   let parsedSections = [];
@@ -175,6 +179,9 @@ function createFakeDom(apiUrl = "/") {
   filterStatus.setAttribute("role", "status");
   filterStatus.setAttribute("aria-live", "polite");
 
+  const untestedStat = createFakeElement("div");
+  untestedStat.hidden = true;
+
   const elements = {
     "#audit-form": createFakeElement("form"),
     "#website-url": urlInput,
@@ -193,6 +200,8 @@ function createFakeDom(apiUrl = "/") {
     "#filter-count-all": createFakeElement("span"),
     "#filter-count-attention": createFakeElement("span"),
     "#filter-count-passed": createFakeElement("span"),
+    "#filter-count-untested": createFakeElement("span"),
+    "#filter-pill-untested": filterPillUntested,
     "#result-url": createFakeElement("p"),
     "#check-grid": checkGrid,
     "#technical-details": createFakeElement("details"),
@@ -200,6 +209,8 @@ function createFakeDom(apiUrl = "/") {
     "#score-ring": createFakeElement("div"),
     "#passed-count": createFakeElement("strong"),
     "#attention-count": createFakeElement("strong"),
+    "#untested-stat": untestedStat,
+    "#untested-count": createFakeElement("strong"),
     "#score-title": createFakeElement("h3"),
     "#score-description": createFakeElement("p"),
     'meta[name="geo-audit-api-url"]': apiMeta,
@@ -502,6 +513,10 @@ test("renderReport renders all 10 category cards and calculates 80/100 score (8 
   assert.equal(dom.elements["#filter-count-all"].textContent, "10");
   assert.equal(dom.elements["#filter-count-attention"].textContent, "2");
   assert.equal(dom.elements["#filter-count-passed"].textContent, "8");
+  assert.equal(dom.elements["#filter-count-untested"].textContent, "0");
+  assert.equal(dom.elements["#untested-count"].textContent, 0);
+  assert.equal(dom.elements["#untested-stat"].hidden, true);
+  assert.equal(dom.elements["#filter-pill-untested"].hidden, true);
 });
 
 test("renderReport evaluates 9 categories when JavaScript rendering is unavailable", () => {
@@ -521,8 +536,79 @@ test("renderReport evaluates 9 categories when JavaScript rendering is unavailab
   // 7 passed out of 9 evaluated -> Math.round(7/9 * 100) = 78
   assert.equal(dom.elements["#passed-count"].textContent, 7);
   assert.equal(dom.elements["#attention-count"].textContent, 2);
+  assert.equal(dom.elements["#untested-count"].textContent, 1);
+  assert.equal(dom.elements["#untested-stat"].hidden, false);
   assert.equal(dom.elements["#score-value"].textContent, 78);
+  assert.equal(dom.elements["#filter-count-all"].textContent, "10");
+  assert.equal(dom.elements["#filter-count-attention"].textContent, "2");
+  assert.equal(dom.elements["#filter-count-passed"].textContent, "7");
+  assert.equal(dom.elements["#filter-count-untested"].textContent, "1");
+  assert.equal(dom.elements["#filter-pill-untested"].hidden, false);
   assert.ok(dom.elements["#check-grid"].innerHTML.includes("Not tested"));
+
+  // Filtering by untested shows only the JavaScript card and its pillar
+  applyFilter("untested", dom);
+  assert.equal(dom.elements["#filter-pill-untested"].getAttribute("aria-pressed"), "true");
+  assert.equal(dom.filterPills[0].getAttribute("aria-pressed"), "false");
+  const untestedVisible = dom.getParsedCards().filter((c) => !c.hidden).map((c) => c.getAttribute("data-category"));
+  assert.deepEqual(untestedVisible, ["javascript"]);
+  assert.equal(dom.getParsedSections()[0].hidden, false);
+  assert.equal(dom.getParsedSections()[1].hidden, true);
+  assert.equal(dom.getParsedSections()[2].hidden, true);
+  assert.equal(dom.elements["#filter-status"].textContent, "Showing 1 untested check.");
+
+  // Filtering by attention excludes the untested JavaScript card
+  applyFilter("attention", dom);
+  const attentionVisible = dom.getParsedCards().filter((c) => !c.hidden).map((c) => c.getAttribute("data-category"));
+  assert.deepEqual(attentionVisible, ["llms", "schema"]);
+  assert.equal(dom.elements["#filter-status"].textContent, "Showing 2 checks needing attention.");
+
+  // Re-running a full audit resets filter to All and hides untested stat and pill
+  const fullFixture = createBaseAuditFixture();
+  renderReport(fullFixture, dom);
+  assert.equal(dom.filterPills[0].getAttribute("aria-pressed"), "true");
+  assert.equal(dom.elements["#filter-pill-untested"].getAttribute("aria-pressed"), "false");
+  assert.equal(dom.elements["#untested-count"].textContent, 0);
+  assert.equal(dom.elements["#untested-stat"].hidden, true);
+  assert.equal(dom.elements["#filter-count-untested"].textContent, "0");
+  assert.equal(dom.elements["#filter-pill-untested"].hidden, true);
+});
+
+test("renderReport keeps 0 need attention aligned with Needs attention (0) when all evaluated checks pass and JS is untested", () => {
+  const dom = createFakeDom();
+  const fixture = createBaseAuditFixture();
+  fixture.llms.passed = true;
+  fixture.llms.files[0].valid_markdown = true;
+  fixture.llms.files[0].issues = [];
+  fixture.schema.passed = true;
+  fixture.schema.entity_checks = [{ entity_type: "Organization", complete: true, missing_properties: [] }];
+  fixture.schema.issues = [];
+  fixture.javascript = {
+    raw_word_count: 470,
+    rendered_word_count: null,
+    raw_to_rendered_ratio: null,
+    js_reliant: null,
+    rendering_available: false,
+    error: "Playwright browser unavailable",
+  };
+
+  renderReport(fixture, dom);
+
+  assert.equal(dom.elements["#score-value"].textContent, 100);
+  assert.equal(dom.elements["#passed-count"].textContent, 9);
+  assert.equal(dom.elements["#attention-count"].textContent, 0);
+  assert.equal(dom.elements["#untested-count"].textContent, 1);
+  assert.equal(dom.elements["#untested-stat"].hidden, false);
+  assert.equal(dom.elements["#filter-count-all"].textContent, "10");
+  assert.equal(dom.elements["#filter-count-attention"].textContent, "0");
+  assert.equal(dom.elements["#filter-count-passed"].textContent, "9");
+  assert.equal(dom.elements["#filter-count-untested"].textContent, "1");
+  assert.equal(dom.elements["#filter-pill-untested"].hidden, false);
+
+  applyFilter("attention", dom);
+  assert.equal(dom.getParsedCards().filter((c) => !c.hidden).length, 0);
+  assert.equal(dom.getEmptyState().hidden, false);
+  assert.equal(dom.elements["#filter-status"].textContent, "No checks match this filter.");
 });
 
 test("buildRobotsCard surfaces blocking page directives when crawlers are allowed", () => {
@@ -1209,6 +1295,8 @@ test("frontend/index.html declares inline URL error, assertive error alert, focu
   assert.match(html, /<p id="status-message"[^>]*role="status"[^>]*aria-live="polite"/);
   assert.match(html, /<p id="error-alert"[^>]*role="alert"[^>]*aria-live="assertive"[^>]*tabindex="-1"[^>]*hidden/);
   assert.match(html, /<p id="filter-status"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(html, /<div id="untested-stat"[^>]*hidden><strong id="untested-count">0<\/strong><span>not tested<\/span><\/div>/);
+  assert.match(html, /<button[\s\S]*?id="filter-pill-untested"[\s\S]*?data-filter="untested"[\s\S]*?aria-pressed="false"[\s\S]*?hidden[\s\S]*?id="filter-count-untested"/);
 });
 
 test("inline URL validation keeps #result-panel hidden, links aria-invalid and aria-describedby, focuses #website-url, and clears on input", async () => {

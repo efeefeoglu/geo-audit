@@ -303,7 +303,7 @@ h2 { margin: 0; font-size: 1.25rem; }
 .score-label { margin: 0 0 5px; color: #39734b; font-size: 0.74rem; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; }
 .score-copy h3 { margin: 0; font-size: 1.4rem; }
 .score-copy > p:last-child { max-width: 510px; margin: 7px 0 0; color: var(--text-secondary); line-height: 1.5; }
-.score-stats { display: flex; gap: 22px; padding-left: 24px; border-left: 1px solid #d7dfd4; }
+.score-stats { display: flex; flex-wrap: wrap; gap: 14px 22px; padding-left: 24px; border-left: 1px solid #d7dfd4; }
 .score-stats div { min-width: 80px; }
 .score-stats strong { display: block; font-size: 1.55rem; }
 .score-stats span { display: block; color: var(--text-muted); font-size: 0.78rem; line-height: 1.25; }

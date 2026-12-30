@@ -80,6 +80,7 @@
             <div class="score-stats">
               <div><strong id="passed-count">0</strong><span>checks passed</span></div>
               <div><strong id="attention-count">0</strong><span>need attention</span></div>
+              <div id="untested-stat" hidden><strong id="untested-count">0</strong><span>not tested</span></div>
             </div>
           </section>
 
@@ -93,6 +94,16 @@
               </button>
               <button type="button" class="filter-pill" data-filter="passed" aria-pressed="false">
                 Passed (<span id="filter-count-passed">0</span>)
+              </button>
+              <button
+                type="button"
+                id="filter-pill-untested"
+                class="filter-pill"
+                data-filter="untested"
+                aria-pressed="false"
+                hidden
+              >
+                Not tested (<span id="filter-count-untested">0</span>)
               </button>
             </div>
             <p id="filter-status" class="filter-status" role="status" aria-live="polite"></p>
