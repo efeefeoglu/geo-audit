@@ -70,6 +70,9 @@ function createFakeElement(tagName = "div") {
     getAttribute(name) {
       return attributes.has(name) ? attributes.get(name) : null;
     },
+    removeAttribute(name) {
+      attributes.delete(name);
+    },
     addEventListener(event, handler) {
       listeners.set(event, handler);
     },
@@ -84,6 +87,13 @@ function createFakeElement(tagName = "div") {
       return true;
     },
     scrollIntoView() {},
+    focused: false,
+    focus() {
+      this.focused = true;
+      if (typeof this._onFocus === "function") {
+        this._onFocus(this);
+      }
+    },
   };
 }
 
@@ -147,22 +157,36 @@ function createFakeDom(apiUrl = "/") {
   });
 
   const responseOutput = createFakeElement("pre");
-  responseOutput.focused = false;
-  responseOutput.focus = () => {
-    responseOutput.focused = true;
-  };
+  const urlInput = createFakeElement("input");
+  urlInput.setAttribute("aria-describedby", "website-url-hint");
+  const urlError = createFakeElement("p");
+  urlError.hidden = true;
+  const resultTitle = createFakeElement("h2");
+  resultTitle.setAttribute("tabindex", "-1");
+  const errorAlert = createFakeElement("p");
+  errorAlert.setAttribute("role", "alert");
+  errorAlert.setAttribute("aria-live", "assertive");
+  errorAlert.setAttribute("tabindex", "-1");
+  errorAlert.hidden = true;
+  const filterStatus = createFakeElement("p");
+  filterStatus.setAttribute("role", "status");
+  filterStatus.setAttribute("aria-live", "polite");
 
   const elements = {
     "#audit-form": createFakeElement("form"),
-    "#website-url": createFakeElement("input"),
+    "#website-url": urlInput,
+    "#website-url-error": urlError,
     "#submit-button": submitButton,
     "#result-panel": createFakeElement("section"),
+    "#result-title": resultTitle,
     "#response-output": responseOutput,
     "#status-message": createFakeElement("p"),
+    "#error-alert": errorAlert,
     "#copy-button": createFakeElement("button"),
     "#report-content": createFakeElement("div"),
     "#score-card": createFakeElement("section"),
     "#filter-bar": createFakeElement("div"),
+    "#filter-status": filterStatus,
     "#filter-count-all": createFakeElement("span"),
     "#filter-count-attention": createFakeElement("span"),
     "#filter-count-passed": createFakeElement("span"),
@@ -178,11 +202,8 @@ function createFakeDom(apiUrl = "/") {
     'meta[name="geo-audit-api-url"]': apiMeta,
   };
 
-  elements["#result-panel"].hidden = true;
-  elements["#report-content"].hidden = true;
-  elements["#copy-button"].hidden = true;
-
-  return {
+  const dom = {
+    activeElement: null,
     elements,
     filterPills,
     getParsedSections: () => parsedSections,
@@ -199,6 +220,18 @@ function createFakeDom(apiUrl = "/") {
       return [];
     },
   };
+
+  for (const el of Object.values(elements)) {
+    el._onFocus = (focusedEl) => {
+      dom.activeElement = focusedEl;
+    };
+  }
+
+  elements["#result-panel"].hidden = true;
+  elements["#report-content"].hidden = true;
+  elements["#copy-button"].hidden = true;
+
+  return dom;
 }
 
 function createFakeWindow(fetchImpl) {
@@ -719,9 +752,11 @@ test("render error boundary catches renderReport exceptions, preserves raw JSON 
     await app.handleSubmit({ preventDefault() {} });
 
     assert.equal(loggedErrors.length, 1);
-    assert.equal(dom.elements["#status-message"].className, "status-message error");
-    assert.equal(dom.elements["#status-message"].textContent, RENDER_ERROR_MESSAGE);
-    assert.doesNotMatch(dom.elements["#status-message"].textContent, /Could not connect to the API/i);
+    assert.equal(dom.elements["#error-alert"].hidden, false);
+    assert.equal(dom.elements["#error-alert"].textContent, RENDER_ERROR_MESSAGE);
+    assert.doesNotMatch(dom.elements["#error-alert"].textContent, /Could not connect to the API/i);
+    assert.equal(dom.elements["#status-message"].textContent, "");
+    assert.equal(dom.activeElement, dom.elements["#error-alert"]);
 
     // Raw JSON panel and Copy JSON button remain visible and functional
     assert.equal(dom.elements["#report-content"].hidden, false);
@@ -751,8 +786,10 @@ test("network fetch failure still displays API connection error", async () => {
   dom.elements["#website-url"].value = "https://example.com";
   await app.handleSubmit({ preventDefault() {} });
 
-  assert.equal(dom.elements["#status-message"].className, "status-message error");
-  assert.match(dom.elements["#status-message"].textContent, /Could not connect to the API/i);
+  assert.equal(dom.elements["#error-alert"].hidden, false);
+  assert.match(dom.elements["#error-alert"].textContent, /Could not connect to the API/i);
+  assert.equal(dom.elements["#status-message"].textContent, "");
+  assert.equal(dom.activeElement, dom.elements["#error-alert"]);
   assert.equal(dom.elements["#copy-button"].hidden, true);
 });
 
@@ -1057,5 +1094,177 @@ test("buildContentStructureCard renders chunkability score and error/warning sev
   assert.match(passingWithWarningCard.summary, /passed with 1 warning/i);
   assert.ok(passingWithWarningCard.items.some((i) => i.text === "Score 87/100" && i.tone === "pass"));
   assert.ok(passingWithWarningCard.items.some((i) => i.text === "1 warning" && i.tone === "warn"));
+});
+
+test("frontend/index.html declares inline URL error, assertive error alert, focusable result title, and polite filter status", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  assert.match(html, /<form id="audit-form"[^>]*novalidate/);
+  assert.match(html, /<p id="website-url-error"[^>]*role="alert"[^>]*hidden/);
+  assert.match(html, /<h2 id="result-title"[^>]*tabindex="-1"/);
+  assert.match(html, /<p id="status-message"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(html, /<p id="error-alert"[^>]*role="alert"[^>]*aria-live="assertive"[^>]*tabindex="-1"[^>]*hidden/);
+  assert.match(html, /<p id="filter-status"[^>]*role="status"[^>]*aria-live="polite"/);
+});
+
+test("inline URL validation keeps #result-panel hidden, links aria-invalid and aria-describedby, focuses #website-url, and clears on input", async () => {
+  const dom = createFakeDom("https://api.example.test");
+  let fetchCalled = false;
+  const win = createFakeWindow(async () => {
+    fetchCalled = true;
+    return { ok: true, status: 200, async json() { return createBaseAuditFixture(); } };
+  });
+
+  const app = initApp(dom, win, renderReport);
+  dom.elements["#website-url"].value = "ftp://example.com";
+  await app.handleSubmit({ preventDefault() {} });
+
+  assert.equal(fetchCalled, false);
+  assert.equal(dom.elements["#result-panel"].hidden, true);
+  assert.equal(dom.elements["#website-url"].getAttribute("aria-invalid"), "true");
+  assert.equal(dom.elements["#website-url"].getAttribute("aria-describedby"), "website-url-error website-url-hint");
+  assert.equal(dom.elements["#website-url-error"].hidden, false);
+  assert.match(dom.elements["#website-url-error"].textContent, /Only http:\/\/ and https:\/\/ URLs are supported/i);
+  assert.equal(dom.activeElement, dom.elements["#website-url"]);
+
+  // Editing #website-url clears aria-invalid, restores aria-describedby, and hides #website-url-error
+  dom.elements["#website-url"].value = "https://example.com";
+  dom.elements["#website-url"].getListener("input")();
+  assert.equal(dom.elements["#website-url"].getAttribute("aria-invalid"), null);
+  assert.equal(dom.elements["#website-url"].getAttribute("aria-describedby"), "website-url-hint");
+  assert.equal(dom.elements["#website-url-error"].hidden, true);
+  assert.equal(dom.elements["#website-url-error"].textContent, "");
+});
+
+test("setLoading uses aria-disabled instead of disabled to retain focus and guards duplicate submissions", async () => {
+  const dom = createFakeDom("https://api.example.test");
+  const fixture = createBaseAuditFixture();
+  let resolveFetch;
+  let fetchCalls = 0;
+  const win = createFakeWindow(
+    () =>
+      new Promise((resolve) => {
+        fetchCalls += 1;
+        resolveFetch = resolve;
+      }),
+  );
+
+  const app = initApp(dom, win, renderReport);
+  dom.elements["#website-url"].value = "https://example.com";
+  dom.elements["#submit-button"].focus();
+
+  const firstSubmit = app.handleSubmit({ preventDefault() {} });
+
+  // While loading: button is NOT natively disabled, uses aria-disabled="true", keeps focus
+  assert.equal(dom.elements["#submit-button"].disabled, false);
+  assert.equal(dom.elements["#submit-button"].getAttribute("aria-disabled"), "true");
+  assert.equal(dom.elements["#submit-button"].getAttribute("aria-busy"), "true");
+  assert.equal(dom.activeElement, dom.elements["#submit-button"]);
+  assert.equal(dom.elements["#status-message"].className, "status-message loading");
+  assert.equal(dom.elements["#error-alert"].hidden, true);
+
+  // Second submit while loading is ignored
+  await app.handleSubmit({ preventDefault() {} });
+  assert.equal(fetchCalls, 1);
+
+  resolveFetch({
+    ok: true,
+    status: 200,
+    async json() {
+      return fixture;
+    },
+  });
+  await firstSubmit;
+
+  // After completion: aria-disabled cleared, polite status updated, focus moved to #result-title
+  assert.equal(dom.elements["#submit-button"].disabled, false);
+  assert.equal(dom.elements["#submit-button"].getAttribute("aria-disabled"), null);
+  assert.equal(dom.elements["#submit-button"].getAttribute("aria-busy"), "false");
+  assert.equal(dom.elements["#status-message"].className, "status-message success");
+  assert.equal(dom.elements["#error-alert"].hidden, true);
+  assert.equal(dom.activeElement, dom.elements["#result-title"]);
+});
+
+test("HTTP 502 error announces assertively in #error-alert and moves focus to #error-alert", async () => {
+  const dom = createFakeDom("https://api.example.test");
+  const win = createFakeWindow(async () => ({
+    ok: false,
+    status: 502,
+    async json() {
+      return { detail: "Upstream gateway timeout." };
+    },
+  }));
+
+  const app = initApp(dom, win, renderReport);
+  dom.elements["#website-url"].value = "https://example.com";
+  await app.handleSubmit({ preventDefault() {} });
+
+  assert.equal(dom.elements["#result-panel"].hidden, false);
+  assert.equal(dom.elements["#error-alert"].hidden, false);
+  assert.equal(dom.elements["#error-alert"].textContent, "Upstream gateway timeout.");
+  assert.equal(dom.elements["#status-message"].textContent, "");
+  assert.equal(dom.activeElement, dom.elements["#error-alert"]);
+});
+
+test("clipboard failure announces in #error-alert without stealing focus and clipboard success restores polite status", async () => {
+  const dom = createFakeDom("https://api.example.test");
+  const fixture = createBaseAuditFixture();
+  let failCopy = true;
+  const win = createFakeWindow(async () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return fixture;
+    },
+  }));
+  win.navigator.clipboard.writeText = async (text) => {
+    if (failCopy) throw new Error("Clipboard denied");
+    win.copied.push(text);
+  };
+
+  const app = initApp(dom, win, renderReport);
+  dom.elements["#website-url"].value = "https://example.com";
+  await app.handleSubmit({ preventDefault() {} });
+
+  dom.elements["#copy-button"].focus();
+  await dom.elements["#copy-button"].getListener("click")();
+  assert.equal(dom.elements["#error-alert"].hidden, false);
+  assert.equal(dom.elements["#error-alert"].textContent, "Could not copy audit JSON to clipboard.");
+  assert.equal(dom.activeElement, dom.elements["#copy-button"]);
+
+  failCopy = false;
+  await dom.elements["#copy-button"].getListener("click")();
+  assert.equal(dom.elements["#error-alert"].hidden, true);
+  assert.equal(dom.elements["#status-message"].className, "status-message success");
+  assert.equal(dom.elements["#status-message"].textContent, "Audit JSON copied to clipboard.");
+});
+
+test("applyFilter updates #filter-status polite live region with visible counts and empty state", () => {
+  const dom = createFakeDom();
+  const fixture = createBaseAuditFixture();
+  renderReport(fixture, dom);
+
+  assert.equal(dom.elements["#filter-status"].textContent, "Showing all 7 checks.");
+
+  applyFilter("attention", dom);
+  assert.equal(dom.elements["#filter-status"].textContent, "Showing 2 checks needing attention.");
+
+  applyFilter("passed", dom);
+  assert.equal(dom.elements["#filter-status"].textContent, "Showing 5 passed checks.");
+
+  // All checks passing -> Needs attention filter yields empty state announcement
+  const allPassing = createBaseAuditFixture();
+  allPassing.llms.passed = true;
+  allPassing.llms.files[0].valid_markdown = true;
+  allPassing.schema.passed = true;
+  allPassing.schema.invalid_script_count = 0;
+  allPassing.schema.script_count = 1;
+  allPassing.schema.valid_context_count = 1;
+  allPassing.schema.entity_checks = [{ entity_type: "Organization", complete: true, missing_properties: [] }];
+  allPassing.schema.issues = [];
+  renderReport(allPassing, dom);
+
+  applyFilter("attention", dom);
+  assert.equal(dom.getEmptyState().hidden, false);
+  assert.equal(dom.elements["#filter-status"].textContent, "No checks match this filter.");
 });
 
