@@ -8,6 +8,9 @@ const {
   AUDIT_PILLARS,
   AUDIT_CATEGORY_REGISTRY,
   escapeHtml,
+  buildCrawlAccessCard,
+  buildAiPolicyCard,
+  buildMarkdownDeliveryCard,
   buildRobotsCard,
   buildLlmsCard,
   buildJavaScriptCard,
@@ -257,6 +260,23 @@ function createBaseAuditFixture() {
   return {
     requested_url: "https://example.com",
     final_url: "https://example.com/",
+    crawl_access: {
+      initial_url: "https://example.com",
+      final_url: "https://example.com/",
+      final_status_code: 200,
+      content_type: "text/html",
+      is_html: true,
+      redirect_count: 0,
+      redirect_hops: [],
+      redirect_loop: false,
+      max_hops_exceeded: false,
+      waf_detected: false,
+      waf_barriers: [],
+      access_gate_detected: false,
+      access_gate_type: null,
+      passed: true,
+      error: null,
+    },
     robots: {
       url: "https://example.com/robots.txt",
       found: true,
@@ -373,30 +393,102 @@ function createBaseAuditFixture() {
       passed: true,
       error: null,
     },
+    ai_policy: {
+      content_signals: [],
+      malformed_content_signals: [],
+      content_usage: [],
+      malformed_content_usage: [],
+      ai_txt: null,
+      tdm_signals: [],
+      tdm_reservation: "not_declared",
+      tdm_reservation_source: null,
+      tdm_policy_url: null,
+      tdmrep_file: {
+        url: "https://example.com/.well-known/tdmrep.json",
+        found: false,
+        valid: false,
+        rule_count: 0,
+        matched_location: null,
+        matched_reservation: null,
+        matched_policy_url: null,
+        error: "HTTP 404",
+      },
+      effective_policies: [],
+      policy_verifications: [],
+      deep_verification_performed: false,
+      conflicts: [],
+      has_policy_declarations: false,
+      passed: true,
+      issues: [],
+    },
+    markdown_delivery: {
+      probed_url: "https://example.com/",
+      status_code: 200,
+      content_type: "text/markdown",
+      serves_markdown: true,
+      valid_markdown: true,
+      vary_accept: true,
+      html_vary_accept: true,
+      markdown_tokens: 420,
+      byte_length: 1850,
+      truncated: false,
+      alternate_links: [],
+      parity: {
+        source: "negotiated",
+        source_url: "https://example.com/",
+        html_word_count: 450,
+        markdown_word_count: 430,
+        word_count_ratio: 0.96,
+        html_heading_count: 4,
+        markdown_heading_count: 4,
+        matched_heading_count: 4,
+        heading_overlap_ratio: 1.0,
+        missing_headings: [],
+        is_empty: false,
+        is_html_disguised: false,
+        severely_truncated: false,
+        passed: true,
+        issues: [],
+      },
+      alternate_verifications: [],
+      deep_verification_performed: false,
+      delivery_mode: "negotiated",
+      negotiated_passed: true,
+      alternate_passed: false,
+      passed: true,
+      issues: [],
+      error: null,
+    },
   };
 }
 
-test("renderReport renders all 7 category cards and calculates 71/100 score (5 passed, 2 need attention)", () => {
+test("renderReport renders all 10 category cards and calculates 80/100 score (8 passed, 2 need attention)", () => {
   const dom = createFakeDom();
   const fixture = createBaseAuditFixture();
 
   renderReport(fixture, dom);
 
-  assert.equal(dom.elements["#score-value"].textContent, 71);
-  assert.equal(dom.elements["#passed-count"].textContent, 5);
+  assert.equal(dom.elements["#score-value"].textContent, 80);
+  assert.equal(dom.elements["#passed-count"].textContent, 8);
   assert.equal(dom.elements["#attention-count"].textContent, 2);
-  assert.equal(dom.elements["#score-ring"].getAttribute("aria-valuenow"), "71");
-  assert.equal(dom.elements["#score-ring"].getAttribute("aria-valuetext"), "71 out of 100");
-  assert.equal(dom.elements["#score-ring"].style.getPropertyValue("--score"), "71%");
+  assert.equal(dom.elements["#score-ring"].getAttribute("aria-valuenow"), "80");
+  assert.equal(dom.elements["#score-ring"].getAttribute("aria-valuetext"), "80 out of 100");
+  assert.equal(dom.elements["#score-ring"].style.getPropertyValue("--score"), "80%");
 
   const gridHtml = dom.elements["#check-grid"].innerHTML;
-  assert.ok(gridHtml.includes("Access &amp; discovery"), "Expected Access & discovery pillar heading");
+  assert.ok(gridHtml.includes("Crawl &amp; access"), "Expected Crawl & access pillar heading");
+  assert.ok(gridHtml.includes("AI policy &amp; delivery"), "Expected AI policy & delivery pillar heading");
   assert.ok(gridHtml.includes("Content &amp; trust"), "Expected Content & trust pillar heading");
+  assert.ok(gridHtml.includes("4 of 4 passed"), "Expected Crawl & access pass tally");
+  assert.ok(gridHtml.includes("2 of 3 passed"), "Expected 2 of 3 pass tally");
 
   const expectedTitles = [
+    "Crawl &amp; WAF access",
     "AI crawler access",
     "Sitemap &amp; feeds",
     "JavaScript reliance",
+    "AI policy &amp; TDM",
+    "Markdown delivery",
     "LLM guidance",
     "Structured data",
     "Content structure",
@@ -405,14 +497,14 @@ test("renderReport renders all 7 category cards and calculates 71/100 score (5 p
   for (const title of expectedTitles) {
     assert.ok(gridHtml.includes(`<h4>${title}</h4>`), `Expected card title ${title} in check-grid`);
   }
-  assert.equal((gridHtml.match(/<article class="check-card/g) || []).length, 7);
-  assert.equal((gridHtml.match(/<details class="card-diagnostics">/g) || []).length, 7);
-  assert.equal(dom.elements["#filter-count-all"].textContent, "7");
+  assert.equal((gridHtml.match(/<article class="check-card/g) || []).length, 10);
+  assert.equal((gridHtml.match(/<details class="card-diagnostics">/g) || []).length, 10);
+  assert.equal(dom.elements["#filter-count-all"].textContent, "10");
   assert.equal(dom.elements["#filter-count-attention"].textContent, "2");
-  assert.equal(dom.elements["#filter-count-passed"].textContent, "5");
+  assert.equal(dom.elements["#filter-count-passed"].textContent, "8");
 });
 
-test("renderReport evaluates 6 categories when JavaScript rendering is unavailable", () => {
+test("renderReport evaluates 9 categories when JavaScript rendering is unavailable", () => {
   const dom = createFakeDom();
   const fixture = createBaseAuditFixture();
   fixture.javascript = {
@@ -426,10 +518,10 @@ test("renderReport evaluates 6 categories when JavaScript rendering is unavailab
 
   renderReport(fixture, dom);
 
-  // 4 passed out of 6 evaluated -> Math.round(4/6 * 100) = 67
-  assert.equal(dom.elements["#passed-count"].textContent, 4);
+  // 7 passed out of 9 evaluated -> Math.round(7/9 * 100) = 78
+  assert.equal(dom.elements["#passed-count"].textContent, 7);
   assert.equal(dom.elements["#attention-count"].textContent, 2);
-  assert.equal(dom.elements["#score-value"].textContent, 67);
+  assert.equal(dom.elements["#score-value"].textContent, 78);
   assert.ok(dom.elements["#check-grid"].innerHTML.includes("Not tested"));
 });
 
@@ -793,12 +885,15 @@ test("network fetch failure still displays API connection error", async () => {
   assert.equal(dom.elements["#copy-button"].hidden, true);
 });
 
-test("frontend/index.html hero .lede mentions all seven audit categories including sitemap and feed discovery", () => {
+test("frontend/index.html hero .lede mentions all ten audit categories including crawl access, AI policy, and Markdown delivery", () => {
   const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
   const ledeMatch = html.match(/<p class="lede">([\s\S]*?)<\/p>/);
   assert.ok(ledeMatch, "Expected .lede paragraph in frontend/index.html");
   const ledeText = ledeMatch[1].replace(/\s+/g, " ").trim().toLowerCase();
   for (const term of [
+    "crawl access",
+    "ai policy",
+    "markdown delivery",
     "robots",
     "llm guidance",
     "javascript",
@@ -812,13 +907,14 @@ test("frontend/index.html hero .lede mentions all seven audit categories includi
   }
 });
 
-test("AUDIT_CATEGORY_REGISTRY matches all 7 AuditResponse report sections in backend/app/models.py", () => {
+test("AUDIT_CATEGORY_REGISTRY matches all 10 scored AuditResponse report sections in backend/app/models.py", () => {
   const modelsPath = path.join(__dirname, "..", "backend", "app", "models.py");
   const modelsSource = fs.readFileSync(modelsPath, "utf8");
   const auditResponseMatch = modelsSource.match(/class AuditResponse\(BaseModel\):([\s\S]*?)(?:\nclass |\n*$)/);
   assert.ok(auditResponseMatch, "Expected AuditResponse class in backend/app/models.py");
 
-  const nonCategoryReportFields = new Set(["crawl_access"]);
+  // agent_discovery is an optional protocol discovery report not part of the 10 scored checks
+  const nonCategoryReportFields = new Set(["agent_discovery"]);
   const sectionFields = [];
   for (const line of auditResponseMatch[1].split("\n")) {
     const fieldMatch = line.match(/^\s+([a-z_]+):\s+\w+Report(?:\s*=\s*Field\(alias="([^"]+)"\))?/);
@@ -830,7 +926,7 @@ test("AUDIT_CATEGORY_REGISTRY matches all 7 AuditResponse report sections in bac
     }
   }
 
-  assert.equal(sectionFields.length, 7, "Expected 7 scored category report fields in backend AuditResponse");
+  assert.equal(sectionFields.length, 10, "Expected 10 scored category report fields in backend AuditResponse");
   const registeredKeys = AUDIT_CATEGORY_REGISTRY.map((entry) => entry.key);
   assert.deepEqual([...registeredKeys].sort(), [...sectionFields].sort());
 
@@ -842,20 +938,27 @@ test("AUDIT_CATEGORY_REGISTRY matches all 7 AuditResponse report sections in bac
   }
 });
 
-test("cards are grouped into Access & discovery (3) and Content & trust (4) pillar sections", () => {
+test("cards are grouped into three balanced pillars: Crawl & access (4, 2x2), AI policy & delivery (3, 3x1), and Content & trust (3, 3x1)", () => {
   const dom = createFakeDom();
   const fixture = createBaseAuditFixture();
   renderReport(fixture, dom);
 
   const sections = dom.getParsedSections();
-  assert.equal(sections.length, 2);
-  assert.equal(sections[0].getAttribute("data-pillar"), "access");
-  assert.equal(sections[1].getAttribute("data-pillar"), "content");
+  assert.equal(sections.length, 3);
+  assert.equal(sections[0].getAttribute("data-pillar"), "crawl");
+  assert.equal(sections[1].getAttribute("data-pillar"), "policy");
+  assert.equal(sections[2].getAttribute("data-pillar"), "content");
 
-  const accessCategories = sections[0].querySelectorAll(".check-card").map((c) => c.getAttribute("data-category"));
-  const contentCategories = sections[1].querySelectorAll(".check-card").map((c) => c.getAttribute("data-category"));
-  assert.deepEqual(accessCategories, ["robots", "discovery", "javascript"]);
-  assert.deepEqual(contentCategories, ["llms", "schema", "content_structure", "provenance"]);
+  const gridHtml = dom.elements["#check-grid"].innerHTML;
+  assert.ok(gridHtml.includes('class="pillar-grid pillar-grid--2"'), "Expected 2-column grid for Crawl & access");
+  assert.equal((gridHtml.match(/class="pillar-grid pillar-grid--3"/g) || []).length, 2, "Expected two 3-column grids");
+
+  const crawlCategories = sections[0].querySelectorAll(".check-card").map((c) => c.getAttribute("data-category"));
+  const policyCategories = sections[1].querySelectorAll(".check-card").map((c) => c.getAttribute("data-category"));
+  const contentCategories = sections[2].querySelectorAll(".check-card").map((c) => c.getAttribute("data-category"));
+  assert.deepEqual(crawlCategories, ["crawl_access", "robots", "discovery", "javascript"]);
+  assert.deepEqual(policyCategories, ["ai_policy", "markdown_delivery", "llms"]);
+  assert.deepEqual(contentCategories, ["schema", "content_structure", "provenance"]);
 });
 
 test("filter bar transitions update aria-pressed, hide non-matching cards and empty pillars, and reset to All on new audit", () => {
@@ -863,14 +966,14 @@ test("filter bar transitions update aria-pressed, hide non-matching cards and em
   const fixture = createBaseAuditFixture();
   renderReport(fixture, dom);
 
-  // Initial state: All active, all 7 cards visible, both pillars visible
+  // Initial state: All active, all 10 cards visible, all 3 pillars visible
   assert.equal(dom.filterPills[0].getAttribute("aria-pressed"), "true");
   assert.equal(dom.filterPills[1].getAttribute("aria-pressed"), "false");
   assert.equal(dom.filterPills[2].getAttribute("aria-pressed"), "false");
-  assert.equal(dom.getParsedCards().filter((c) => !c.hidden).length, 7);
-  assert.equal(dom.getParsedSections().filter((s) => !s.hidden).length, 2);
+  assert.equal(dom.getParsedCards().filter((c) => !c.hidden).length, 10);
+  assert.equal(dom.getParsedSections().filter((s) => !s.hidden).length, 3);
 
-  // Filter by Needs attention -> only llms and schema visible, Access & discovery pillar hidden
+  // Filter by Needs attention -> only llms and schema visible, Crawl & access pillar hidden
   applyFilter("attention", dom);
   assert.equal(dom.filterPills[0].getAttribute("aria-pressed"), "false");
   assert.equal(dom.filterPills[1].getAttribute("aria-pressed"), "true");
@@ -879,24 +982,26 @@ test("filter bar transitions update aria-pressed, hide non-matching cards and em
   assert.deepEqual(attentionVisible, ["llms", "schema"]);
   assert.equal(dom.getParsedSections()[0].hidden, true);
   assert.equal(dom.getParsedSections()[1].hidden, false);
+  assert.equal(dom.getParsedSections()[2].hidden, false);
   assert.equal(dom.getEmptyState().hidden, true);
 
-  // Filter by Passed -> 5 passing cards visible, both pillars visible
+  // Filter by Passed -> 8 passing cards visible, all 3 pillars visible
   applyFilter("passed", dom);
   assert.equal(dom.filterPills[2].getAttribute("aria-pressed"), "true");
-  assert.equal(dom.getParsedCards().filter((c) => !c.hidden).length, 5);
+  assert.equal(dom.getParsedCards().filter((c) => !c.hidden).length, 8);
   assert.equal(dom.getParsedSections()[0].hidden, false);
   assert.equal(dom.getParsedSections()[1].hidden, false);
+  assert.equal(dom.getParsedSections()[2].hidden, false);
 
   // New audit resets filter to All
   renderReport(fixture, dom);
   assert.equal(dom.filterPills[0].getAttribute("aria-pressed"), "true");
   assert.equal(dom.filterPills[1].getAttribute("aria-pressed"), "false");
   assert.equal(dom.filterPills[2].getAttribute("aria-pressed"), "false");
-  assert.equal(dom.getParsedCards().filter((c) => !c.hidden).length, 7);
+  assert.equal(dom.getParsedCards().filter((c) => !c.hidden).length, 10);
 });
 
-test("per-card error isolation renders an inline fallback error card with raw JSON link while other 6 cards render normally", async () => {
+test("per-card error isolation renders an inline fallback error card with raw JSON link while other 9 cards render normally", async () => {
   const dom = createFakeDom("https://api.example.test");
   const fixture = createBaseAuditFixture();
   const brokenRegistry = AUDIT_CATEGORY_REGISTRY.map((entry) =>
@@ -934,7 +1039,7 @@ test("per-card error isolation renders an inline fallback error card with raw JS
     assert.equal(dom.elements["#check-grid"].hidden, false);
 
     const gridHtml = dom.elements["#check-grid"].innerHTML;
-    assert.equal((gridHtml.match(/<article class="check-card/g) || []).length, 7);
+    assert.equal((gridHtml.match(/<article class="check-card/g) || []).length, 10);
     assert.ok(gridHtml.includes("check-card--error"), "Expected fallback error card class");
     assert.ok(gridHtml.includes("Render error"), "Expected Render error badge");
     assert.ok(gridHtml.includes("Simulated schema adapter crash"), "Expected error message in diagnostics");
@@ -968,12 +1073,12 @@ test("single malformed null sub-report degrades only that card instead of failin
     renderReport(fixture, dom);
     assert.equal(loggedErrors.length, 1);
     const gridHtml = dom.elements["#check-grid"].innerHTML;
-    assert.equal((gridHtml.match(/<article class="check-card/g) || []).length, 7);
+    assert.equal((gridHtml.match(/<article class="check-card/g) || []).length, 10);
     assert.equal((gridHtml.match(/check-card--error/g) || []).length, 1);
-    // 4 passed out of 7 (provenance failed to render) -> 57/100
-    assert.equal(dom.elements["#passed-count"].textContent, 4);
+    // 7 passed out of 10 (provenance failed to render) -> 70/100
+    assert.equal(dom.elements["#passed-count"].textContent, 7);
     assert.equal(dom.elements["#attention-count"].textContent, 3);
-    assert.equal(dom.elements["#score-value"].textContent, 57);
+    assert.equal(dom.elements["#score-value"].textContent, 70);
   } finally {
     console.error = origConsoleError;
   }
@@ -1243,13 +1348,13 @@ test("applyFilter updates #filter-status polite live region with visible counts 
   const fixture = createBaseAuditFixture();
   renderReport(fixture, dom);
 
-  assert.equal(dom.elements["#filter-status"].textContent, "Showing all 7 checks.");
+  assert.equal(dom.elements["#filter-status"].textContent, "Showing all 10 checks.");
 
   applyFilter("attention", dom);
   assert.equal(dom.elements["#filter-status"].textContent, "Showing 2 checks needing attention.");
 
   applyFilter("passed", dom);
-  assert.equal(dom.elements["#filter-status"].textContent, "Showing 5 passed checks.");
+  assert.equal(dom.elements["#filter-status"].textContent, "Showing 8 passed checks.");
 
   // All checks passing -> Needs attention filter yields empty state announcement
   const allPassing = createBaseAuditFixture();
@@ -1266,5 +1371,235 @@ test("applyFilter updates #filter-status polite live region with visible counts 
   applyFilter("attention", dom);
   assert.equal(dom.getEmptyState().hidden, false);
   assert.equal(dom.elements["#filter-status"].textContent, "No checks match this filter.");
+});
+
+test("buildCrawlAccessCard surfaces HTTP status, WAF barriers, redirects, loop flags, and handles missing subfields", () => {
+  const wafBlocked = buildCrawlAccessCard({
+    final_status_code: 403,
+    redirect_count: 0,
+    redirect_hops: [],
+    redirect_loop: false,
+    max_hops_exceeded: false,
+    waf_detected: true,
+    waf_barriers: [
+      {
+        provider: "Cloudflare",
+        signal_type: "header",
+        signal: "cf-mitigated: challenge",
+        status_code: 403,
+        detail: "Bot challenge triggered",
+      },
+    ],
+    passed: false,
+    error: null,
+  });
+  assert.equal(wafBlocked.state, "fail");
+  assert.equal(wafBlocked.label, "Failed");
+  assert.equal(wafBlocked.summary, "Cloudflare WAF returned HTTP 403");
+  assert.ok(wafBlocked.items.some((i) => i.text === "HTTP 403" && i.tone === "fail"));
+  assert.ok(wafBlocked.items.some((i) => i.text === "Cloudflare WAF" && i.tone === "fail"));
+  assert.ok(wafBlocked.items.some((i) => i.text === "0 redirects" && i.tone === "neutral"));
+  assert.ok(wafBlocked.diagnostics.some((d) => d.label === "WAF barriers" && d.value === "Cloudflare" && d.tone === "fail"));
+  assert.ok(wafBlocked.diagnostics.some((d) => d.text && d.text.includes("Bot challenge triggered")));
+
+  const loopBlocked = buildCrawlAccessCard({
+    final_status_code: 302,
+    redirect_count: 4,
+    redirect_hops: [{ url: "https://example.com/a", status_code: 302, location: "https://example.com/b" }],
+    redirect_loop: true,
+    max_hops_exceeded: false,
+    waf_detected: false,
+    waf_barriers: null,
+    passed: false,
+    error: "Redirect loop detected: https://example.com/a",
+  });
+  assert.equal(loopBlocked.state, "fail");
+  assert.match(loopBlocked.summary, /redirect loop/i);
+  assert.match(loopBlocked.detail, /Redirect loop detected/);
+  assert.ok(loopBlocked.items.some((i) => i.text === "Redirect loop" && i.tone === "fail"));
+  assert.ok(loopBlocked.diagnostics.some((d) => d.label === "Error" && d.value.includes("Redirect loop")));
+
+  const minimalPass = buildCrawlAccessCard({ passed: true, final_status_code: 200 });
+  assert.equal(minimalPass.state, "pass");
+  assert.equal(minimalPass.label, "Passed");
+  assert.ok(minimalPass.items.some((i) => i.text === "HTTP 200" && i.tone === "pass"));
+});
+
+test("buildAiPolicyCard surfaces TDM reservation, conflicts, Content-Signal, tdmrep.json, effective policies, and verification issues", () => {
+  const conflictCard = buildAiPolicyCard({
+    content_signals: [
+      { source: "http_header", user_agent: null, signals: { "ai-train": "no", search: "yes" }, raw: "ai-train=no, search=yes" },
+    ],
+    malformed_content_signals: [],
+    tdm_reservation: "reserved",
+    tdm_reservation_source: "http_header",
+    tdm_policy_url: "https://example.com/tdm-policy.json",
+    tdmrep_file: {
+      url: "https://example.com/.well-known/tdmrep.json",
+      found: true,
+      valid: true,
+      rule_count: 2,
+      error: null,
+    },
+    effective_policies: [
+      {
+        agent: "GPTBot",
+        category: "search",
+        crawl: "allowed",
+        search: "allowed",
+        ai_train: "blocked",
+        ai_input: "allowed",
+        sources: ["robots.txt", "tdm"],
+        conflicts: ["robots.txt allows GPTBot but TDM reserves text mining"],
+      },
+    ],
+    policy_verifications: [
+      {
+        url: "https://example.com/tdm-policy.json",
+        reachable: false,
+        passed: false,
+        issues: ["Policy URL returned HTTP 404"],
+        error: "HTTP 404",
+      },
+    ],
+    conflicts: [
+      { layers: ["robots.txt", "tdm"], message: "TDM reservation conflicts with robots.txt training allowance." },
+    ],
+    has_policy_declarations: true,
+    passed: false,
+    issues: ["TDM reservation conflicts with robots.txt training allowance."],
+  });
+
+  assert.equal(conflictCard.state, "fail");
+  assert.equal(conflictCard.label, "Failed");
+  assert.equal(conflictCard.summary, "Conflicting TDM and robots directives");
+  assert.ok(conflictCard.items.some((i) => i.text === "1 policy conflict" && i.tone === "fail"));
+  assert.ok(conflictCard.items.some((i) => i.text === "TDM reserved" && i.tone === "warn"));
+  assert.ok(conflictCard.items.some((i) => i.text === "tdmrep.json valid" && i.tone === "pass"));
+  assert.ok(conflictCard.diagnostics.some((d) => d.label === "TDM reservation" && d.value === "Reserved (http_header)"));
+  assert.ok(conflictCard.diagnostics.some((d) => d.label === "Content-Signal (http_header)" && d.value.includes("ai-train=no")));
+  assert.ok(conflictCard.diagnostics.some((d) => d.label === "Agent · GPTBot" && d.tone === "fail"));
+  assert.ok(conflictCard.diagnostics.some((d) => d.label && d.label.includes("Policy URL") && d.value === "HTTP 404" && d.tone === "fail"));
+
+  // Handles null optional subfields gracefully
+  const minimalPass = buildAiPolicyCard({ passed: true, tdmrep_file: null, conflicts: null, effective_policies: null });
+  assert.equal(minimalPass.state, "pass");
+  assert.equal(minimalPass.label, "Passed");
+});
+
+test("buildMarkdownDeliveryCard surfaces negotiation, Vary: Accept, tokens, alternates, parity, and handles parity: null", () => {
+  const htmlFallback = buildMarkdownDeliveryCard({
+    probed_url: "https://example.com/docs",
+    status_code: 200,
+    content_type: "text/html",
+    serves_markdown: false,
+    valid_markdown: false,
+    vary_accept: false,
+    html_vary_accept: false,
+    markdown_tokens: null,
+    alternate_links: [],
+    parity: null,
+    passed: false,
+    issues: ["Server returned HTML fallback instead of Markdown for Accept: text/markdown"],
+    error: null,
+  });
+
+  assert.equal(htmlFallback.state, "fail");
+  assert.equal(htmlFallback.label, "Failed");
+  assert.equal(htmlFallback.summary, "HTML returned for Markdown accept header");
+  assert.ok(htmlFallback.items.some((i) => i.text === "No Markdown" && i.tone === "fail"));
+  assert.ok(htmlFallback.items.some((i) => i.text === "Missing Vary: Accept" && i.tone === "fail"));
+  assert.ok(htmlFallback.diagnostics.some((d) => d.label === "Vary: Accept" && d.value === "Missing" && d.tone === "fail"));
+
+  const passingMarkdown = buildMarkdownDeliveryCard({
+    probed_url: "https://example.com/docs",
+    status_code: 200,
+    content_type: "text/markdown",
+    serves_markdown: true,
+    valid_markdown: true,
+    vary_accept: true,
+    html_vary_accept: true,
+    markdown_tokens: 512,
+    alternate_links: [{ url: "https://example.com/docs.md", type: "text/markdown", source: "html_link" }],
+    parity: {
+      html_word_count: 400,
+      markdown_word_count: 380,
+      word_count_ratio: 0.95,
+      html_heading_count: 5,
+      markdown_heading_count: 5,
+      matched_heading_count: 5,
+      heading_overlap_ratio: 1.0,
+      passed: true,
+      issues: [],
+    },
+    passed: true,
+    issues: [],
+    error: null,
+  });
+
+  assert.equal(passingMarkdown.state, "pass");
+  assert.equal(passingMarkdown.label, "Passed");
+  assert.ok(passingMarkdown.items.some((i) => i.text === "Valid Markdown" && i.tone === "pass"));
+  assert.ok(passingMarkdown.items.some((i) => i.text === "Vary: Accept" && i.tone === "pass"));
+  assert.ok(passingMarkdown.items.some((i) => i.text === "512 tokens" && i.tone === "neutral"));
+  assert.ok(passingMarkdown.items.some((i) => i.text === "1 alternate link" && i.tone === "pass"));
+  assert.ok(passingMarkdown.items.some((i) => i.text === "95% word parity" && i.tone === "pass"));
+  assert.ok(passingMarkdown.diagnostics.some((d) => d.label === "Word parity" && d.value.includes("380/400 words (95%)")));
+  assert.ok(passingMarkdown.diagnostics.some((d) => d.label === "Heading overlap" && d.value.includes("5/5 (100%)")));
+});
+
+test("renderReport on 10-category payload with 4 failures (crawl_access, ai_policy, markdown_delivery, provenance) scores 60/100 with inline pillar tallies", () => {
+  const dom = createFakeDom();
+  const fixture = createBaseAuditFixture();
+  // Make llms and schema pass, and fail crawl_access, ai_policy, markdown_delivery, and provenance
+  fixture.llms.passed = true;
+  fixture.llms.files[0].valid_markdown = true;
+  fixture.llms.files[0].issues = [];
+  fixture.schema.passed = true;
+  fixture.schema.entity_checks = [{ entity_type: "Organization", complete: true, missing_properties: [] }];
+  fixture.schema.issues = [];
+
+  fixture.crawl_access.passed = false;
+  fixture.crawl_access.final_status_code = 403;
+  fixture.crawl_access.waf_detected = true;
+  fixture.crawl_access.waf_barriers = [
+    { provider: "Cloudflare", signal_type: "header", signal: "cf-mitigated", status_code: 403 },
+  ];
+  fixture.ai_policy.passed = false;
+  fixture.ai_policy.tdm_reservation = "reserved";
+  fixture.ai_policy.conflicts = [{ layers: ["robots.txt", "tdm"], message: "Conflicting TDM and robots directives." }];
+  fixture.markdown_delivery.passed = false;
+  fixture.markdown_delivery.serves_markdown = false;
+  fixture.markdown_delivery.valid_markdown = false;
+  fixture.markdown_delivery.vary_accept = false;
+  fixture.markdown_delivery.parity = null;
+  fixture.provenance.passed = false;
+  fixture.provenance.authors = [];
+  fixture.provenance.publishers = [];
+  fixture.provenance.modified_date = null;
+  fixture.provenance.published_date = null;
+
+  renderReport(fixture, dom);
+
+  assert.equal(dom.elements["#score-value"].textContent, 60);
+  assert.equal(dom.elements["#passed-count"].textContent, 6);
+  assert.equal(dom.elements["#attention-count"].textContent, 4);
+  assert.equal(dom.elements["#filter-count-all"].textContent, "10");
+  assert.equal(dom.elements["#filter-count-attention"].textContent, "4");
+  assert.equal(dom.elements["#filter-count-passed"].textContent, "6");
+
+  const gridHtml = dom.elements["#check-grid"].innerHTML;
+  assert.equal((gridHtml.match(/<article class="check-card/g) || []).length, 10);
+  assert.ok(gridHtml.includes('<span class="pillar-tally">3 of 4 passed</span>'));
+  assert.ok(gridHtml.includes('<span class="pillar-tally">1 of 3 passed</span>'));
+  assert.ok(gridHtml.includes('<span class="pillar-tally">2 of 3 passed</span>'));
+
+  applyFilter("attention", dom);
+  const attentionCategories = dom
+    .getParsedCards()
+    .filter((c) => !c.hidden)
+    .map((c) => c.getAttribute("data-category"));
+  assert.deepEqual(attentionCategories, ["crawl_access", "ai_policy", "markdown_delivery", "provenance"]);
+  assert.equal(dom.getParsedSections().filter((s) => !s.hidden).length, 3);
 });
 

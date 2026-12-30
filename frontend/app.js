@@ -1255,15 +1255,622 @@ function buildDiscoveryCard(discovery) {
   };
 }
 
+function buildCrawlAccessCard(crawlAccess) {
+  const passed = Boolean(crawlAccess.passed);
+  const statusCode =
+    crawlAccess.final_status_code !== null && crawlAccess.final_status_code !== undefined
+      ? Number(crawlAccess.final_status_code)
+      : null;
+  const redirectCount = Number(crawlAccess.redirect_count) || 0;
+  const redirectHops = Array.isArray(crawlAccess.redirect_hops) ? crawlAccess.redirect_hops : [];
+  const redirectLoop = Boolean(crawlAccess.redirect_loop);
+  const maxHopsExceeded = Boolean(crawlAccess.max_hops_exceeded);
+  const wafDetected = Boolean(crawlAccess.waf_detected);
+  const wafBarriers = Array.isArray(crawlAccess.waf_barriers) ? crawlAccess.waf_barriers : [];
+  const providers = [...new Set(wafBarriers.map((b) => b && b.provider).filter(Boolean))];
+  const accessGateDetected = Boolean(crawlAccess.access_gate_detected);
+  const accessGateType = crawlAccess.access_gate_type || null;
+  const error = crawlAccess.error || null;
+
+  const formatWafLabel = (provider) => (/waf/i.test(provider) ? provider : `${provider} WAF`);
+
+  const items = [];
+  if (statusCode !== null && !Number.isNaN(statusCode)) {
+    const statusTone =
+      statusCode >= 200 && statusCode < 300
+        ? "pass"
+        : statusCode >= 400
+          ? "fail"
+          : "warn";
+    items.push({ text: `HTTP ${statusCode}`, tone: statusTone });
+  }
+  if (wafDetected) {
+    if (providers.length > 0) {
+      for (const provider of providers.slice(0, 2)) {
+        items.push({ text: formatWafLabel(provider), tone: "fail" });
+      }
+    } else {
+      items.push({ text: "WAF barrier", tone: "fail" });
+    }
+  }
+  if (redirectLoop) {
+    items.push({ text: "Redirect loop", tone: "fail" });
+  } else if (maxHopsExceeded) {
+    items.push({ text: "Max redirects exceeded", tone: "fail" });
+  } else {
+    items.push({
+      text: pluralize(redirectCount, "redirect"),
+      tone: redirectCount <= 3 ? "neutral" : "warn",
+    });
+  }
+  if (accessGateDetected) {
+    items.push({
+      text: accessGateType === "payment_required" ? "Payment required" : "Auth required",
+      tone: "fail",
+    });
+  }
+
+  const diagnostics = [
+    {
+      label: "HTTP status",
+      value: statusCode !== null && !Number.isNaN(statusCode) ? `HTTP ${statusCode}` : "Unknown",
+      tone:
+        statusCode !== null && statusCode >= 200 && statusCode < 300
+          ? "pass"
+          : statusCode !== null && statusCode >= 400
+            ? "fail"
+            : "warn",
+    },
+    {
+      label: "Redirects",
+      value: redirectLoop
+        ? `${pluralize(redirectCount, "hop")} · Loop detected`
+        : maxHopsExceeded
+          ? `${pluralize(redirectCount, "hop")} · Hop limit exceeded`
+          : pluralize(redirectCount, "hop"),
+      tone: redirectLoop || maxHopsExceeded ? "fail" : "neutral",
+    },
+  ];
+
+  for (let i = 0; i < Math.min(redirectHops.length, 5); i += 1) {
+    const hop = redirectHops[i];
+    if (!hop || typeof hop !== "object") continue;
+    const hopTarget = hop.location || hop.url || "";
+    diagnostics.push({
+      label: `Hop ${i + 1}${hop.status_code ? ` (HTTP ${hop.status_code})` : ""}`,
+      value: hopTarget ? getPathLabel(hopTarget) : "Redirect",
+      tone: "neutral",
+    });
+  }
+
+  diagnostics.push({
+    label: "WAF barriers",
+    value: wafDetected ? (providers.length > 0 ? providers.join(", ") : "Detected") : "None detected",
+    tone: wafDetected ? "fail" : "pass",
+  });
+
+  for (const barrier of wafBarriers) {
+    if (!barrier || typeof barrier !== "object") continue;
+    const parts = [barrier.provider, barrier.signal_type, barrier.signal, barrier.detail].filter(Boolean);
+    if (parts.length > 0) {
+      diagnostics.push({ text: parts.join(" · "), tone: "fail" });
+    }
+  }
+
+  if (accessGateDetected) {
+    diagnostics.push({
+      label: "Access gate",
+      value:
+        accessGateType === "payment_required"
+          ? "HTTP 402 Payment Required"
+          : "HTTP 401 Authentication Required",
+      tone: "fail",
+    });
+  }
+
+  if (error) {
+    diagnostics.push({ label: "Error", value: error, tone: "fail" });
+  }
+
+  if (passed) {
+    const statusLabel = statusCode !== null && !Number.isNaN(statusCode) ? `HTTP ${statusCode}` : "HTTP 200";
+    const detail =
+      redirectCount > 0
+        ? `Resolved with ${statusLabel} after ${pluralize(redirectCount, "redirect")} with no WAF barriers.`
+        : `Resolved with ${statusLabel} and no WAF or redirect barriers.`;
+    return {
+      icon: "⇄",
+      title: "Crawl & WAF access",
+      state: "pass",
+      label: "Passed",
+      summary: "Page is directly reachable by crawlers",
+      detail,
+      items,
+      diagnostics,
+    };
+  }
+
+  let summary;
+  let detail;
+  if (wafDetected) {
+    const vendorLabel = providers.length > 0 ? formatWafLabel(providers[0]) : "WAF barrier";
+    summary =
+      statusCode !== null && !Number.isNaN(statusCode)
+        ? `${vendorLabel} returned HTTP ${statusCode}`
+        : `${vendorLabel} blocked crawler access`;
+    detail =
+      error ||
+      `Detected ${pluralize(wafBarriers.length || 1, "WAF barrier signal")} (${providers.length > 0 ? providers.join(", ") : "unknown provider"}) blocking automated crawl access.`;
+  } else if (redirectLoop) {
+    summary = "Redirect loop blocked crawl access";
+    detail = error || `Stopped after ${pluralize(redirectCount, "redirect")} due to a redirect loop.`;
+  } else if (maxHopsExceeded) {
+    summary = "Too many redirects blocked crawl access";
+    detail = error || `Exceeded the maximum redirect hop limit after ${pluralize(redirectCount, "hop")}.`;
+  } else if (accessGateDetected) {
+    summary =
+      accessGateType === "payment_required"
+        ? "Payment gate returned HTTP 402"
+        : "Authentication gate returned HTTP 401";
+    detail = error || "An access gate prevented automated crawlers from fetching the page.";
+  } else if (error) {
+    summary = "Crawl access check failed";
+    detail = error;
+  } else {
+    summary =
+      statusCode !== null && !Number.isNaN(statusCode)
+        ? `Page returned HTTP ${statusCode}`
+        : "Crawl access is restricted";
+    detail = `Automated crawl access failed${statusCode !== null && !Number.isNaN(statusCode) ? ` with HTTP ${statusCode}` : ""}.`;
+  }
+
+  return {
+    icon: "⇄",
+    title: "Crawl & WAF access",
+    state: "fail",
+    label: "Failed",
+    summary,
+    detail,
+    items,
+    diagnostics,
+  };
+}
+
+function buildAiPolicyCard(aiPolicy) {
+  const passed = Boolean(aiPolicy.passed);
+  const contentSignals = Array.isArray(aiPolicy.content_signals) ? aiPolicy.content_signals : [];
+  const malformedSignals = Array.isArray(aiPolicy.malformed_content_signals)
+    ? aiPolicy.malformed_content_signals
+    : [];
+  const contentUsage = Array.isArray(aiPolicy.content_usage) ? aiPolicy.content_usage : [];
+  const malformedUsage = Array.isArray(aiPolicy.malformed_content_usage)
+    ? aiPolicy.malformed_content_usage
+    : [];
+  const tdmReservation = aiPolicy.tdm_reservation || "not_declared";
+  const tdmSource = aiPolicy.tdm_reservation_source || null;
+  const tdmPolicyUrl = aiPolicy.tdm_policy_url || null;
+  const tdmrep =
+    aiPolicy.tdmrep_file && typeof aiPolicy.tdmrep_file === "object" ? aiPolicy.tdmrep_file : null;
+  const effectivePolicies = Array.isArray(aiPolicy.effective_policies)
+    ? aiPolicy.effective_policies
+    : [];
+  const verifications = Array.isArray(aiPolicy.policy_verifications)
+    ? aiPolicy.policy_verifications
+    : [];
+  const conflicts = Array.isArray(aiPolicy.conflicts) ? aiPolicy.conflicts : [];
+  const issues = Array.isArray(aiPolicy.issues) ? aiPolicy.issues : [];
+  const failedVerifications = verifications.filter((v) => v && !v.passed);
+  const malformedCount = malformedSignals.length + malformedUsage.length;
+
+  const items = [];
+  if (conflicts.length > 0) {
+    items.push({ text: pluralize(conflicts.length, "policy conflict"), tone: "fail" });
+  }
+  if (malformedCount > 0) {
+    items.push({ text: pluralize(malformedCount, "malformed directive"), tone: "fail" });
+  }
+  if (tdmReservation === "reserved") {
+    items.push({ text: "TDM reserved", tone: "warn" });
+  } else if (tdmReservation === "not_reserved") {
+    items.push({ text: "TDM not reserved", tone: "pass" });
+  } else {
+    items.push({ text: "TDM not declared", tone: "neutral" });
+  }
+  if (tdmrep && tdmrep.found && tdmrep.valid) {
+    items.push({ text: "tdmrep.json valid", tone: "pass" });
+  } else if (tdmrep && tdmrep.found && !tdmrep.valid) {
+    items.push({ text: "tdmrep.json invalid", tone: "fail" });
+  }
+  if (contentSignals.length > 0 && items.length < 4) {
+    items.push({ text: pluralize(contentSignals.length, "Content-Signal"), tone: "neutral" });
+  }
+  if (failedVerifications.length > 0) {
+    items.push({
+      text: pluralize(failedVerifications.length, "verification issue"),
+      tone: "fail",
+    });
+  }
+
+  const tdmLabel =
+    tdmReservation === "reserved"
+      ? `Reserved${tdmSource ? ` (${tdmSource})` : ""}`
+      : tdmReservation === "not_reserved"
+        ? `Not reserved${tdmSource ? ` (${tdmSource})` : ""}`
+        : "Not declared";
+
+  const diagnostics = [
+    {
+      label: "TDM reservation",
+      value: tdmLabel,
+      tone:
+        tdmReservation === "reserved"
+          ? "warn"
+          : tdmReservation === "not_reserved"
+            ? "pass"
+            : "neutral",
+    },
+  ];
+
+  if (tdmPolicyUrl) {
+    diagnostics.push({ label: "TDM policy URL", value: tdmPolicyUrl, tone: "neutral" });
+  }
+
+  if (tdmrep) {
+    if (tdmrep.found && tdmrep.valid) {
+      const ruleCount = Number(tdmrep.rule_count) || 0;
+      diagnostics.push({
+        label: "tdmrep.json",
+        value: `Valid (${pluralize(ruleCount, "rule")})`,
+        tone: "pass",
+      });
+    } else if (tdmrep.found) {
+      diagnostics.push({
+        label: "tdmrep.json",
+        value: tdmrep.error ? `Invalid (${tdmrep.error})` : "Invalid",
+        tone: "fail",
+      });
+    } else {
+      const hasFetchErr = tdmrep.error && tdmrep.error !== "HTTP 404";
+      diagnostics.push({
+        label: "tdmrep.json",
+        value: hasFetchErr ? `Error (${tdmrep.error})` : "Not found",
+        tone: hasFetchErr ? "warn" : "neutral",
+      });
+    }
+  }
+
+  if (contentSignals.length > 0) {
+    for (const directive of contentSignals) {
+      if (!directive || typeof directive !== "object") continue;
+      const entries = Object.entries(directive.signals || {})
+        .map(([key, value]) => `${key}=${value}`)
+        .join(", ");
+      diagnostics.push({
+        label: `Content-Signal (${directive.source || "policy"})`,
+        value: entries || directive.raw || "Declared",
+        tone: "neutral",
+      });
+    }
+  } else {
+    diagnostics.push({ label: "Content-Signal", value: "None declared", tone: "neutral" });
+  }
+
+  if (contentUsage.length > 0) {
+    for (const directive of contentUsage) {
+      if (!directive || typeof directive !== "object") continue;
+      const prefs = Object.entries(directive.preferences || {})
+        .map(([key, value]) => `${key}=${value}`)
+        .join(", ");
+      diagnostics.push({
+        label: `Content-Usage (${directive.source || "policy"})`,
+        value: prefs || directive.raw || "Declared",
+        tone: "neutral",
+      });
+    }
+  }
+
+  const conflictMessages = new Set();
+  for (const conflict of conflicts) {
+    if (!conflict || typeof conflict !== "object") continue;
+    const msg = conflict.message || "Policy conflict detected.";
+    conflictMessages.add(msg);
+    diagnostics.push({ text: msg, tone: "fail" });
+  }
+
+  for (const policy of effectivePolicies) {
+    if (!policy || typeof policy !== "object") continue;
+    const hasConflict = Array.isArray(policy.conflicts) && policy.conflicts.length > 0;
+    const value = `crawl: ${policy.crawl || "unknown"} · search: ${policy.search || "unknown"} · train: ${policy.ai_train || "unknown"}`;
+    diagnostics.push({
+      label: `Agent · ${policy.agent}`,
+      value,
+      tone: hasConflict ? "fail" : policy.search === "blocked" ? "warn" : "neutral",
+    });
+  }
+
+  for (const verification of verifications) {
+    if (!verification || typeof verification !== "object") continue;
+    const verificationIssues = Array.isArray(verification.issues) ? verification.issues : [];
+    diagnostics.push({
+      label: `Policy URL (${getPathLabel(verification.url)})`,
+      value: verification.passed
+        ? "Verified"
+        : verification.error || verificationIssues[0] || "Verification failed",
+      tone: verification.passed ? "pass" : "fail",
+    });
+  }
+
+  for (const issue of issues) {
+    if (!conflictMessages.has(issue)) {
+      diagnostics.push({ text: issue, tone: passed ? "warn" : "fail" });
+    }
+  }
+
+  if (passed) {
+    const hasDeclarations = Boolean(aiPolicy.has_policy_declarations);
+    return {
+      icon: "§",
+      title: "AI policy & TDM",
+      state: "pass",
+      label: "Passed",
+      summary: hasDeclarations
+        ? "AI policy declarations are consistent"
+        : "No conflicting AI policy declarations",
+      detail: hasDeclarations
+        ? "TDM, Content-Signal, and crawler policy directives align without conflicts."
+        : "No TDM or Content-Signal policy directives were declared, and no conflicts were found.",
+      items,
+      diagnostics,
+    };
+  }
+
+  let summary;
+  let detail;
+  if (conflicts.length > 0) {
+    summary =
+      conflicts.length === 1
+        ? "Conflicting TDM and robots directives"
+        : `${pluralize(conflicts.length, "policy conflict")} detected`;
+    detail =
+      conflicts[0]?.message ||
+      issues[0] ||
+      "Conflicting directives were found across AI policy layers.";
+  } else if (tdmrep && tdmrep.found && !tdmrep.valid) {
+    summary = "Invalid tdmrep.json policy file";
+    detail =
+      tdmrep.error ||
+      issues[0] ||
+      "Found /.well-known/tdmrep.json, but it could not be validated.";
+  } else if (malformedCount > 0) {
+    summary = "Malformed AI policy directives";
+    detail = issues[0] || "One or more Content-Signal or Content-Usage directives are malformed.";
+  } else if (failedVerifications.length > 0) {
+    const firstFailed = failedVerifications[0];
+    const firstFailedIssues = Array.isArray(firstFailed.issues) ? firstFailed.issues : [];
+    summary = "TDM policy verification failed";
+    detail =
+      firstFailed.error ||
+      firstFailedIssues[0] ||
+      issues[0] ||
+      "Referenced TDM policy URL could not be verified.";
+  } else {
+    summary = "AI policy issues detected";
+    detail = issues[0] || "Review AI policy diagnostics for details.";
+  }
+
+  return {
+    icon: "§",
+    title: "AI policy & TDM",
+    state: "fail",
+    label: "Failed",
+    summary,
+    detail,
+    items,
+    diagnostics,
+  };
+}
+
+function buildMarkdownDeliveryCard(markdown) {
+  const passed = Boolean(markdown.passed);
+  const servesMarkdown = Boolean(markdown.serves_markdown);
+  const validMarkdown = Boolean(markdown.valid_markdown);
+  const varyAccept = Boolean(markdown.vary_accept);
+  const htmlVaryAccept = markdown.html_vary_accept;
+  const hasTokens = typeof markdown.markdown_tokens === "number";
+  const tokens = hasTokens ? markdown.markdown_tokens : null;
+  const alternates = Array.isArray(markdown.alternate_links) ? markdown.alternate_links : [];
+  const parity =
+    markdown.parity && typeof markdown.parity === "object" ? markdown.parity : null;
+  const issues = Array.isArray(markdown.issues) ? markdown.issues : [];
+  const error = markdown.error || null;
+  const hasVarySupport = varyAccept && htmlVaryAccept !== false;
+
+  const items = [];
+  if (servesMarkdown && validMarkdown) {
+    items.push({ text: "Valid Markdown", tone: "pass" });
+  } else if (servesMarkdown) {
+    items.push({ text: "Invalid Markdown", tone: "fail" });
+  } else {
+    items.push({ text: "No Markdown", tone: "fail" });
+  }
+
+  items.push({
+    text: hasVarySupport ? "Vary: Accept" : "Missing Vary: Accept",
+    tone: hasVarySupport ? "pass" : "fail",
+  });
+
+  if (hasTokens) {
+    items.push({ text: pluralize(tokens, "token"), tone: "neutral" });
+  }
+  if (alternates.length > 0) {
+    items.push({ text: pluralize(alternates.length, "alternate link"), tone: "pass" });
+  }
+  if (
+    parity &&
+    parity.word_count_ratio !== null &&
+    parity.word_count_ratio !== undefined
+  ) {
+    const parityPct = Math.round(Number(parity.word_count_ratio) * 100);
+    items.push({
+      text: `${parityPct}% word parity`,
+      tone: parity.passed ? "pass" : "warn",
+    });
+  }
+
+  const diagnostics = [
+    {
+      label: "Content negotiation",
+      value: servesMarkdown
+        ? markdown.content_type || "text/markdown"
+        : markdown.content_type
+          ? `Returned ${markdown.content_type}`
+          : "Not supported",
+      tone: servesMarkdown ? "pass" : "fail",
+    },
+    {
+      label: "Valid Markdown",
+      value: validMarkdown ? "Yes" : "No",
+      tone: validMarkdown ? "pass" : "fail",
+    },
+    {
+      label: "Vary: Accept",
+      value: varyAccept
+        ? htmlVaryAccept === false
+          ? "Missing on HTML response"
+          : "Present"
+        : "Missing",
+      tone: hasVarySupport ? "pass" : "fail",
+    },
+  ];
+
+  if (hasTokens) {
+    diagnostics.push({
+      label: "Markdown tokens",
+      value: pluralize(tokens, "token"),
+      tone: "neutral",
+    });
+  }
+
+  diagnostics.push({
+    label: "Alternate links",
+    value:
+      alternates.length > 0
+        ? alternates.map((link) => getPathLabel(link.url)).join(", ")
+        : "None detected",
+    tone: alternates.length > 0 ? "pass" : "neutral",
+  });
+
+  if (parity) {
+    const wordRatioPct =
+      parity.word_count_ratio !== null && parity.word_count_ratio !== undefined
+        ? `${Math.round(Number(parity.word_count_ratio) * 100)}%`
+        : "N/A";
+    diagnostics.push({
+      label: "Word parity",
+      value: `${parity.markdown_word_count ?? 0}/${parity.html_word_count ?? 0} words (${wordRatioPct})`,
+      tone: parity.passed ? "pass" : "warn",
+    });
+    if (parity.heading_overlap_ratio !== null && parity.heading_overlap_ratio !== undefined) {
+      const headingPct = Math.round(Number(parity.heading_overlap_ratio) * 100);
+      diagnostics.push({
+        label: "Heading overlap",
+        value: `${parity.matched_heading_count ?? 0}/${parity.html_heading_count ?? 0} (${headingPct}%)`,
+        tone: parity.passed ? "pass" : "warn",
+      });
+    }
+  }
+
+  if (error) {
+    diagnostics.push({ label: "Error", value: error, tone: "fail" });
+  }
+
+  for (const issue of issues) {
+    diagnostics.push({ text: issue, tone: passed ? "warn" : "fail" });
+  }
+
+  if (passed) {
+    const detail = hasTokens
+      ? `Responded with valid Markdown (${pluralize(tokens, "token")}) and Vary: Accept caching headers.`
+      : "Responded with valid Markdown and Vary: Accept caching headers.";
+    return {
+      icon: "◫",
+      title: "Markdown delivery",
+      state: "pass",
+      label: "Passed",
+      summary: "Valid Markdown delivered via content negotiation",
+      detail,
+      items,
+      diagnostics,
+    };
+  }
+
+  let summary;
+  let detail;
+  if (error) {
+    summary = "Could not verify Markdown delivery";
+    detail = `Probing Accept: text/markdown failed (${error}).`;
+  } else if (!servesMarkdown) {
+    summary =
+      markdown.status_code === 406
+        ? "HTTP 406 returned for Markdown accept header"
+        : "HTML returned for Markdown accept header";
+    detail =
+      issues[0] ||
+      "The server did not return text/markdown when requested with Accept: text/markdown.";
+  } else if (!validMarkdown) {
+    summary = "Markdown response failed validation";
+    detail = issues[0] || "The text/markdown response did not contain valid Markdown content.";
+  } else if (!hasVarySupport) {
+    summary = "Missing Vary: Accept header for Markdown";
+    detail =
+      issues[0] ||
+      "Add Vary: Accept on HTML and Markdown responses to prevent cache poisoning.";
+  } else if (parity && !parity.passed) {
+    const parityIssues = Array.isArray(parity.issues) ? parity.issues : [];
+    summary = "Markdown content parity check failed";
+    detail =
+      issues[0] ||
+      parityIssues[0] ||
+      "Markdown output is missing content compared to the HTML page.";
+  } else {
+    summary = "Markdown delivery needs attention";
+    detail = issues[0] || "Review Markdown delivery diagnostics for details.";
+  }
+
+  return {
+    icon: "◫",
+    title: "Markdown delivery",
+    state: "fail",
+    label: "Failed",
+    summary,
+    detail,
+    items,
+    diagnostics,
+  };
+}
+
 const AUDIT_PILLARS = Object.freeze([
-  { id: "access", title: "Access & discovery", columns: 3 },
-  { id: "content", title: "Content & trust", columns: 2 },
+  { id: "crawl", title: "Crawl & access", columns: 2 },
+  { id: "policy", title: "AI policy & delivery", columns: 3 },
+  { id: "content", title: "Content & trust", columns: 3 },
 ]);
 
 const AUDIT_CATEGORY_REGISTRY = Object.freeze([
   {
+    key: "crawl_access",
+    pillar: "crawl",
+    icon: "⇄",
+    title: "Crawl & WAF access",
+    evaluate(data) {
+      return Boolean(data.crawl_access.passed);
+    },
+    build(section) {
+      return buildCrawlAccessCard(section);
+    },
+  },
+  {
     key: "robots",
-    pillar: "access",
+    pillar: "crawl",
     icon: "◎",
     title: "AI crawler access",
     evaluate(data) {
@@ -1275,7 +1882,7 @@ const AUDIT_CATEGORY_REGISTRY = Object.freeze([
   },
   {
     key: "discovery",
-    pillar: "access",
+    pillar: "crawl",
     icon: "❖",
     title: "Sitemap & feeds",
     evaluate(data) {
@@ -1287,7 +1894,7 @@ const AUDIT_CATEGORY_REGISTRY = Object.freeze([
   },
   {
     key: "javascript",
-    pillar: "access",
+    pillar: "crawl",
     icon: "⌁",
     title: "JavaScript reliance",
     evaluate(data) {
@@ -1303,8 +1910,32 @@ const AUDIT_CATEGORY_REGISTRY = Object.freeze([
     },
   },
   {
+    key: "ai_policy",
+    pillar: "policy",
+    icon: "§",
+    title: "AI policy & TDM",
+    evaluate(data) {
+      return Boolean(data.ai_policy.passed);
+    },
+    build(section) {
+      return buildAiPolicyCard(section);
+    },
+  },
+  {
+    key: "markdown_delivery",
+    pillar: "policy",
+    icon: "◫",
+    title: "Markdown delivery",
+    evaluate(data) {
+      return Boolean(data.markdown_delivery.passed);
+    },
+    build(section) {
+      return buildMarkdownDeliveryCard(section);
+    },
+  },
+  {
     key: "llms",
-    pillar: "content",
+    pillar: "policy",
     icon: "≡",
     title: "LLM guidance",
     evaluate(data) {
@@ -1607,14 +2238,16 @@ function renderReport(data, doc = document, registry = AUDIT_CATEGORY_REGISTRY) 
   if (filterCountPassed) filterCountPassed.textContent = String(passedCardsCount);
 
   const sectionsHtml = AUDIT_PILLARS.map((pillar) => {
-    const pillarCards = outcomes
-      .filter((outcome) => outcome.entry.pillar === pillar.id)
-      .map((outcome) => renderCard(outcome.card))
-      .join("");
-    if (!pillarCards) return "";
+    const pillarOutcomes = outcomes.filter((outcome) => outcome.entry.pillar === pillar.id);
+    if (pillarOutcomes.length === 0) return "";
+    const pillarCards = pillarOutcomes.map((outcome) => renderCard(outcome.card)).join("");
+    const pillarPassed = pillarOutcomes.filter((outcome) => outcome.card.filterStatus === "passed").length;
     const headingId = `pillar-${pillar.id}`;
     return `<section class="pillar-section" data-pillar="${escapeHtml(pillar.id)}" aria-labelledby="${escapeHtml(headingId)}">
-      <h3 id="${escapeHtml(headingId)}" class="pillar-heading">${escapeHtml(pillar.title)}</h3>
+      <div class="pillar-header">
+        <h3 id="${escapeHtml(headingId)}" class="pillar-heading">${escapeHtml(pillar.title)}</h3>
+        <span class="pillar-tally">${pillarPassed} of ${pillarOutcomes.length} passed</span>
+      </div>
       <div class="pillar-grid pillar-grid--${pillar.columns}">${pillarCards}</div>
     </section>`;
   }).join("");
@@ -1889,6 +2522,9 @@ if (typeof module !== "undefined" && module.exports) {
     getPathLabel,
     renderDiagnosticsDrawer,
     renderCard,
+    buildCrawlAccessCard,
+    buildAiPolicyCard,
+    buildMarkdownDeliveryCard,
     buildRobotsCard,
     buildLlmsCard,
     buildJavaScriptCard,

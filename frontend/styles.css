@@ -371,12 +371,26 @@ h2 { margin: 0; font-size: 1.25rem; }
   gap: 12px;
 }
 
+.pillar-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 .pillar-heading {
   margin: 0;
   color: #17211b;
   font-size: 1.05rem;
   font-weight: 750;
   letter-spacing: -0.01em;
+}
+
+.pillar-tally {
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .pillar-grid {
