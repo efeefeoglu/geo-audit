@@ -1385,6 +1385,114 @@ function assertAuditPayload(data, registry = AUDIT_CATEGORY_REGISTRY) {
   }
 }
 
+function formatFilterStatus(filter, visibleCount) {
+  if (visibleCount === 0) {
+    return "No checks match this filter.";
+  }
+  if (filter === "attention") {
+    return `Showing ${pluralize(visibleCount, "check")} needing attention.`;
+  }
+  if (filter === "passed") {
+    return `Showing ${pluralize(visibleCount, "passed check")}.`;
+  }
+  return `Showing all ${pluralize(visibleCount, "check")}.`;
+}
+
+function createLiveRegionCoordinator({
+  urlInput = null,
+  urlError = null,
+  statusMessage = null,
+  errorAlert = null,
+  resultTitle = null,
+  filterStatus = null,
+} = {}) {
+  function focusElement(element) {
+    if (element && typeof element.focus === "function") {
+      element.focus();
+    }
+  }
+
+  function showFieldError(message) {
+    if (urlInput && typeof urlInput.setAttribute === "function") {
+      urlInput.setAttribute("aria-invalid", "true");
+      urlInput.setAttribute("aria-describedby", "website-url-error website-url-hint");
+    }
+    if (urlError) {
+      urlError.textContent = message;
+      urlError.hidden = false;
+    }
+    focusElement(urlInput);
+  }
+
+  function clearFieldError() {
+    if (urlInput) {
+      if (typeof urlInput.removeAttribute === "function") {
+        urlInput.removeAttribute("aria-invalid");
+      } else if (typeof urlInput.setAttribute === "function") {
+        urlInput.setAttribute("aria-invalid", "false");
+      }
+      if (typeof urlInput.setAttribute === "function") {
+        urlInput.setAttribute("aria-describedby", "website-url-hint");
+      }
+    }
+    if (urlError) {
+      urlError.textContent = "";
+      urlError.hidden = true;
+    }
+  }
+
+  function announceStatus(message, variant = "") {
+    if (errorAlert) {
+      errorAlert.textContent = "";
+      errorAlert.hidden = true;
+    }
+    if (statusMessage) {
+      statusMessage.className = variant ? `status-message ${variant}` : "status-message";
+      statusMessage.textContent = message;
+    }
+  }
+
+  function announceError(message, { focus = false } = {}) {
+    if (statusMessage) {
+      statusMessage.className = "status-message";
+      statusMessage.textContent = "";
+    }
+    if (errorAlert) {
+      errorAlert.textContent = message;
+      errorAlert.hidden = false;
+      if (focus) {
+        focusElement(errorAlert);
+      }
+    } else if (statusMessage) {
+      statusMessage.className = "status-message error";
+      statusMessage.textContent = message;
+      if (focus) {
+        focusElement(statusMessage);
+      }
+    }
+  }
+
+  function focusReportHeading() {
+    focusElement(resultTitle);
+  }
+
+  function announceFilterStatus(message) {
+    if (filterStatus) {
+      filterStatus.textContent = message;
+    }
+  }
+
+  return {
+    focusElement,
+    showFieldError,
+    clearFieldError,
+    announceStatus,
+    announceError,
+    focusReportHeading,
+    announceFilterStatus,
+  };
+}
+
 function applyFilter(filter, doc = document) {
   const normalizedFilter = ["all", "attention", "passed"].includes(filter) ? filter : "all";
 
@@ -1421,6 +1529,11 @@ function applyFilter(filter, doc = document) {
     const emptyState = doc.querySelector("#filter-empty-state");
     if (emptyState) {
       emptyState.hidden = visibleCount > 0;
+    }
+
+    const filterStatus = doc.querySelector("#filter-status");
+    if (filterStatus) {
+      filterStatus.textContent = formatFilterStatus(normalizedFilter, visibleCount);
     }
   }
 
@@ -1515,23 +1628,37 @@ function renderReport(data, doc = document, registry = AUDIT_CATEGORY_REGISTRY) 
 function initApp(doc = document, win = window, reportRenderer = renderReport) {
   const form = doc.querySelector("#audit-form");
   const urlInput = doc.querySelector("#website-url");
+  const urlError = doc.querySelector("#website-url-error");
   const submitButton = doc.querySelector("#submit-button");
   const submitLabel = submitButton.querySelector(".button-label");
   const resultPanel = doc.querySelector("#result-panel");
+  const resultTitle = doc.querySelector("#result-title");
   const responseOutput = doc.querySelector("#response-output");
   const statusMessage = doc.querySelector("#status-message");
+  const errorAlert = doc.querySelector("#error-alert");
   const copyButton = doc.querySelector("#copy-button");
   const reportContent = doc.querySelector("#report-content");
   const scoreCard = doc.querySelector("#score-card");
   const filterBar = doc.querySelector("#filter-bar");
+  const filterStatus = doc.querySelector("#filter-status");
   const resultUrl = doc.querySelector("#result-url");
   const checkGrid = doc.querySelector("#check-grid");
   const technicalDetails = doc.querySelector("#technical-details");
   const apiMeta = doc.querySelector('meta[name="geo-audit-api-url"]');
   const apiBaseUrl = (apiMeta ? apiMeta.content : "").replace(/\/$/, "");
 
+  const coordinator = createLiveRegionCoordinator({
+    urlInput,
+    urlError,
+    statusMessage,
+    errorAlert,
+    resultTitle,
+    filterStatus,
+  });
+
   let displayedResponse = "";
   let copyResetTimeoutId = null;
+  let isSubmitting = false;
 
   function clearCopyResetTimeout() {
     if (copyResetTimeoutId !== null) {
@@ -1549,11 +1676,19 @@ function initApp(doc = document, win = window, reportRenderer = renderReport) {
   }
 
   function setLoading(isLoading) {
-    submitButton.disabled = isLoading;
-    submitButton.classList.toggle("loading", isLoading);
-    submitButton.setAttribute("aria-busy", String(isLoading));
-    submitLabel.classList.toggle("sr-only", isLoading);
-    submitLabel.textContent = isLoading ? "Auditing…" : "Run audit";
+    isSubmitting = Boolean(isLoading);
+    submitButton.disabled = false;
+    if (isSubmitting) {
+      submitButton.setAttribute("aria-disabled", "true");
+    } else if (typeof submitButton.removeAttribute === "function") {
+      submitButton.removeAttribute("aria-disabled");
+    } else {
+      submitButton.setAttribute("aria-disabled", "false");
+    }
+    submitButton.classList.toggle("loading", isSubmitting);
+    submitButton.setAttribute("aria-busy", String(isSubmitting));
+    submitLabel.classList.toggle("sr-only", isSubmitting);
+    submitLabel.textContent = isSubmitting ? "Auditing…" : "Run audit";
   }
 
   function showResponse(data, isError = false) {
@@ -1574,11 +1709,10 @@ function initApp(doc = document, win = window, reportRenderer = renderReport) {
       copyButton.disabled = true;
       reportContent.hidden = true;
       resultUrl.textContent = "";
-      statusMessage.className = "status-message error";
-      statusMessage.textContent = formatApiError(data);
       if (typeof resultPanel.scrollIntoView === "function") {
         resultPanel.scrollIntoView({ behavior: "smooth", block: "start" });
       }
+      coordinator.announceError(formatApiError(data), { focus: true });
       return;
     }
 
@@ -1588,41 +1722,52 @@ function initApp(doc = document, win = window, reportRenderer = renderReport) {
     resultUrl.textContent =
       data && typeof data === "object" ? (data.final_url || data.requested_url || "") : "";
 
+    let renderedSuccessfully = false;
     try {
       reportRenderer(data, doc);
       if (scoreCard) scoreCard.hidden = false;
       if (filterBar) filterBar.hidden = false;
+      if (filterStatus) filterStatus.hidden = false;
       checkGrid.hidden = false;
-      statusMessage.className = "status-message success";
-      statusMessage.textContent = "Audit complete — here’s how your site performed.";
+      coordinator.announceStatus("Audit complete — here’s how your site performed.", "success");
+      renderedSuccessfully = true;
     } catch (renderError) {
       console.error("Failed to render audit report:", renderError);
       if (scoreCard) scoreCard.hidden = true;
       if (filterBar) filterBar.hidden = true;
+      if (filterStatus) filterStatus.hidden = true;
       checkGrid.hidden = true;
       checkGrid.innerHTML = "";
       if (technicalDetails) technicalDetails.open = true;
-      statusMessage.className = "status-message error";
-      statusMessage.textContent = RENDER_ERROR_MESSAGE;
+      coordinator.announceError(RENDER_ERROR_MESSAGE, { focus: false });
     }
 
     if (typeof resultPanel.scrollIntoView === "function") {
       resultPanel.scrollIntoView({ behavior: "smooth", block: "start" });
     }
+
+    if (renderedSuccessfully) {
+      coordinator.focusReportHeading();
+    } else {
+      coordinator.focusElement(errorAlert || statusMessage);
+    }
   }
 
   async function handleSubmit(event) {
     event.preventDefault();
-    if (typeof form.reportValidity === "function" && !form.reportValidity()) return;
+    if (isSubmitting || submitButton.getAttribute?.("aria-disabled") === "true") {
+      return;
+    }
 
     let normalizedUrl;
     try {
       normalizedUrl = normalizeAuditUrl(urlInput.value);
     } catch (error) {
-      showResponse({ detail: error.message }, true);
+      coordinator.showFieldError(error.message);
       return;
     }
 
+    coordinator.clearFieldError();
     setLoading(true);
     clearCopyResetTimeout();
     copyButton.textContent = "Copy JSON";
@@ -1630,8 +1775,7 @@ function initApp(doc = document, win = window, reportRenderer = renderReport) {
     resultPanel.hidden = false;
     reportContent.classList.add("is-stale");
     reportContent.setAttribute("aria-busy", "true");
-    statusMessage.className = "status-message loading";
-    statusMessage.textContent = `Auditing ${normalizedUrl}...`;
+    coordinator.announceStatus(`Auditing ${normalizedUrl}...`, "loading");
 
     let response;
     try {
@@ -1664,6 +1808,17 @@ function initApp(doc = document, win = window, reportRenderer = renderReport) {
   }
 
   form.addEventListener("submit", handleSubmit);
+
+  if (urlInput && typeof urlInput.addEventListener === "function") {
+    urlInput.addEventListener("input", () => {
+      const hasError =
+        urlInput.getAttribute?.("aria-invalid") === "true" ||
+        (urlError && (!urlError.hidden || Boolean(urlError.textContent)));
+      if (hasError) {
+        coordinator.clearFieldError();
+      }
+    });
+  }
 
   if (filterBar && typeof filterBar.addEventListener === "function") {
     filterBar.addEventListener("click", (event) => {
@@ -1705,18 +1860,16 @@ function initApp(doc = document, win = window, reportRenderer = renderReport) {
       }
       await win.navigator.clipboard.writeText(displayedResponse);
       copyButton.textContent = "Copied";
-      statusMessage.className = "status-message success";
-      statusMessage.textContent = "Audit JSON copied to clipboard.";
+      coordinator.announceStatus("Audit JSON copied to clipboard.", "success");
     } catch {
       copyButton.textContent = "Copy failed";
-      statusMessage.className = "status-message error";
-      statusMessage.textContent = "Could not copy audit JSON to clipboard.";
+      coordinator.announceError("Could not copy audit JSON to clipboard.", { focus: false });
     } finally {
       scheduleCopyButtonReset();
     }
   });
 
-  return { showResponse, handleSubmit, setLoading };
+  return { showResponse, handleSubmit, setLoading, coordinator };
 }
 
 if (typeof document !== "undefined" && document.querySelector("#audit-form")) {
@@ -1744,6 +1897,8 @@ if (typeof module !== "undefined" && module.exports) {
     buildProvenanceCard,
     buildDiscoveryCard,
     buildErrorFallbackCard,
+    formatFilterStatus,
+    createLiveRegionCoordinator,
     applyFilter,
     renderReport,
     initApp,

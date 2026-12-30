@@ -23,7 +23,7 @@
           discovery.
         </p>
 
-        <form id="audit-form" class="audit-form">
+        <form id="audit-form" class="audit-form" novalidate>
           <label for="website-url">Website URL</label>
           <div class="input-row">
             <input
@@ -41,6 +41,7 @@
               <span class="spinner" aria-hidden="true"></span>
             </button>
           </div>
+          <p id="website-url-error" class="field-error" role="alert" aria-live="assertive" hidden></p>
           <p id="website-url-hint" class="hint">Enter a domain or full URL. HTTPS is used by default.</p>
         </form>
       </section>
@@ -49,12 +50,13 @@
         <div class="result-heading">
           <div>
             <p class="eyebrow">Audit result</p>
-            <h2 id="result-title">Your AI visibility report</h2>
+            <h2 id="result-title" tabindex="-1">Your AI visibility report</h2>
             <p id="result-url" class="result-url"></p>
           </div>
           <button id="copy-button" class="copy-button" type="button" hidden>Copy JSON</button>
         </div>
         <p id="status-message" class="status-message" role="status" aria-live="polite"></p>
+        <p id="error-alert" class="error-alert" role="alert" aria-live="assertive" tabindex="-1" hidden></p>
 
         <div id="report-content" class="report-content" hidden>
           <section id="score-card" class="score-card" aria-label="Audit overview">
@@ -81,16 +83,19 @@
             </div>
           </section>
 
-          <div id="filter-bar" class="filter-bar" role="group" aria-label="Filter audit checks">
-            <button type="button" class="filter-pill" data-filter="all" aria-pressed="true">
-              All (<span id="filter-count-all">0</span>)
-            </button>
-            <button type="button" class="filter-pill" data-filter="attention" aria-pressed="false">
-              Needs attention (<span id="filter-count-attention">0</span>)
-            </button>
-            <button type="button" class="filter-pill" data-filter="passed" aria-pressed="false">
-              Passed (<span id="filter-count-passed">0</span>)
-            </button>
+          <div class="filter-controls">
+            <div id="filter-bar" class="filter-bar" role="group" aria-label="Filter audit checks">
+              <button type="button" class="filter-pill" data-filter="all" aria-pressed="true">
+                All (<span id="filter-count-all">0</span>)
+              </button>
+              <button type="button" class="filter-pill" data-filter="attention" aria-pressed="false">
+                Needs attention (<span id="filter-count-attention">0</span>)
+              </button>
+              <button type="button" class="filter-pill" data-filter="passed" aria-pressed="false">
+                Passed (<span id="filter-count-passed">0</span>)
+              </button>
+            </div>
+            <p id="filter-status" class="filter-status" role="status" aria-live="polite"></p>
           </div>
 
           <div id="check-grid" class="check-grid"></div>
