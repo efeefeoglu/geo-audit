@@ -5,6 +5,7 @@ import json
 import re
 import time
 import xml.etree.ElementTree as ET
+from xml.parsers.expat import errors as expat_errors
 import zlib
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -18,7 +19,7 @@ from bs4 import BeautifulSoup
 from .config import Settings, settings
 from .http_links import parse_link_headers
 from .models import DiscoveryReport, FeedLink, MarkdownAlternateLink, ValidationFinding
-from .provenance import normalize_url_for_comparison, rel_tokens
+from .provenance import _BCP47_RE, normalize_url_for_comparison, rel_tokens
 from .security import validate_public_url
 
 UrlValidator = Callable[[str], Awaitable[None]]
@@ -45,6 +46,16 @@ _UNSAFE_XML_BYTES_PATTERN = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNOREC
 _GZIP_MAGIC = b"\x1f\x8b"
 _STREAM_CHUNK_SIZE = 32_768
 _UNSAFE_OVERLAP_BYTES = 32
+XHTML_NAMESPACE = "http://www.w3.org/1999/xhtml"
+NEWS_SITEMAP_NAMESPACE = "http://www.google.com/schemas/sitemap-news/0.9"
+_TRUNCATION_EXPAT_CODES = frozenset(
+    {
+        expat_errors.codes[expat_errors.XML_ERROR_NO_ELEMENTS],
+        expat_errors.codes[expat_errors.XML_ERROR_UNCLOSED_TOKEN],
+        expat_errors.codes[expat_errors.XML_ERROR_PARTIAL_CHAR],
+        expat_errors.codes[expat_errors.XML_ERROR_UNCLOSED_CDATA_SECTION],
+    }
+)
 
 
 class SitemapSizeLimitError(Exception):
@@ -72,6 +83,17 @@ class SitemapScanResult:
     latest_future_lastmod: str | None = None
     matched_target: bool = False
     child_sitemaps: list[str] = field(default_factory=list)
+    truncated: bool = False
+    invalid_loc_count: int = 0
+    sample_invalid_loc: str | None = None
+    cross_host_loc_count: int = 0
+    sample_cross_host_loc: str | None = None
+    hreflang_link_count: int = 0
+    malformed_hreflang_count: int = 0
+    sample_malformed_hreflang: str | None = None
+    news_entry_count: int = 0
+    malformed_news_count: int = 0
+    sample_malformed_news: str | None = None
     error: str | None = None
     error_code: str | None = None
 
@@ -85,6 +107,77 @@ def _normalize_media_type(content_type: str | None) -> str | None:
 
 def _local_tag(tag: str) -> str:
     return tag.rsplit("}", 1)[-1].lower()
+
+
+def _split_tag(tag: str) -> tuple[str, str]:
+    if tag.startswith("{") and "}" in tag:
+        ns, local = tag[1:].split("}", 1)
+        return ns, local.lower()
+    return "", tag.lower()
+
+
+def _is_valid_http_url(value: str) -> bool:
+    cleaned = value.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return False
+    parts = urlsplit(cleaned)
+    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+        return False
+    try:
+        _ = parts.port
+    except ValueError:
+        return False
+    return True
+
+
+def _validate_sitemap_loc(
+    loc: str,
+    sitemap_url: str | None,
+) -> Literal["valid", "invalid", "cross_host"]:
+    if not _is_valid_http_url(loc):
+        return "invalid"
+    if sitemap_url:
+        sitemap_host = (urlsplit(sitemap_url).hostname or "").lower().rstrip(".")
+        loc_host = (urlsplit(loc.strip()).hostname or "").lower().rstrip(".")
+        if sitemap_host and loc_host != sitemap_host:
+            return "cross_host"
+    return "valid"
+
+
+def _is_valid_hreflang_tag(value: str) -> bool:
+    cleaned = value.strip()
+    if not cleaned:
+        return False
+    if cleaned.lower() == "x-default":
+        return True
+    return bool(_BCP47_RE.fullmatch(cleaned))
+
+
+def _validate_news_element(news_elem: ET.Element) -> bool:
+    pub_name = ""
+    pub_lang = ""
+    pub_date = ""
+    title = ""
+    for child in news_elem:
+        _, child_tag = _split_tag(child.tag)
+        if child_tag == "publication":
+            for pub_child in child:
+                _, pub_tag = _split_tag(pub_child.tag)
+                if pub_tag == "name":
+                    pub_name = (pub_child.text or "").strip()
+                elif pub_tag == "language":
+                    pub_lang = (pub_child.text or "").strip()
+        elif child_tag == "publication_date":
+            pub_date = (child.text or "").strip()
+        elif child_tag == "title":
+            title = (child.text or "").strip()
+    if not pub_name or not pub_lang or not title or not pub_date:
+        return False
+    if not _BCP47_RE.fullmatch(pub_lang):
+        return False
+    if _parse_lastmod(pub_date) is None:
+        return False
+    return True
 
 
 def _parse_lastmod(value: str) -> datetime | None:
@@ -106,17 +199,21 @@ def _parse_lastmod(value: str) -> datetime | None:
 
 
 class _BoundedXMLStream(io.RawIOBase):
-    """Streaming reader that enforces decompressed-byte caps and rejects XML DTD/ENTITY."""
+    """Streaming reader that enforces scan-budget truncation, protocol byte ceilings, and rejects XML DTD/ENTITY."""
 
     def __init__(
         self,
         raw_stream: BinaryIO,
         *,
         max_decompressed_bytes: int,
+        max_protocol_bytes: int | None = None,
         is_gzip: bool = False,
     ) -> None:
         self._raw_stream = raw_stream
-        self._max_decompressed_bytes = max_decompressed_bytes
+        self._max_protocol_bytes = (
+            max_protocol_bytes if max_protocol_bytes is not None else max_decompressed_bytes
+        )
+        self._max_decompressed_bytes = min(max_decompressed_bytes, self._max_protocol_bytes)
         self._is_gzip: bool | None = True if is_gzip else None
         self._decompressor: zlib.Decompress | None = (
             zlib.decompressobj(16 + zlib.MAX_WBITS) if is_gzip else None
@@ -125,18 +222,92 @@ class _BoundedXMLStream(io.RawIOBase):
         self._total_output_bytes = 0
         self._tail = b""
         self._eof = False
+        self.truncated = False
+        self.eof_returned = False
 
     def readable(self) -> bool:
         return True
 
+    def _drain_and_check_protocol_limit(self) -> None:
+        """Count remaining decompressed bytes without buffering to enforce the protocol ceiling."""
+        while True:
+            if self._decompressor is not None and self._decompressor.unconsumed_tail:
+                remaining_allowance = (self._max_protocol_bytes - self._total_output_bytes) + 1
+                try:
+                    out = self._decompressor.decompress(
+                        self._decompressor.unconsumed_tail,
+                        max(1, min(_STREAM_CHUNK_SIZE, remaining_allowance)),
+                    )
+                except zlib.error as exc:
+                    raise SitemapDecompressionError(f"Invalid gzip stream: {exc}") from exc
+                self._total_output_bytes += len(out)
+                if self._total_output_bytes > self._max_protocol_bytes:
+                    raise SitemapSizeLimitError(
+                        f"Sitemap exceeded maximum decompressed size of {self._max_protocol_bytes} bytes"
+                    )
+                continue
+
+            raw_chunk = self._raw_stream.read(_STREAM_CHUNK_SIZE)
+            if not raw_chunk:
+                if self._decompressor is not None:
+                    remaining_allowance = (self._max_protocol_bytes - self._total_output_bytes) + 1
+                    try:
+                        flushed = self._decompressor.flush(max(1, remaining_allowance))
+                    except zlib.error as exc:
+                        raise SitemapDecompressionError(f"Invalid gzip stream: {exc}") from exc
+                    if flushed:
+                        self._total_output_bytes += len(flushed)
+                        if self._total_output_bytes > self._max_protocol_bytes:
+                            raise SitemapSizeLimitError(
+                                f"Sitemap exceeded maximum decompressed size of {self._max_protocol_bytes} bytes"
+                            )
+                break
+
+            if self._decompressor is not None:
+                remaining_allowance = (self._max_protocol_bytes - self._total_output_bytes) + 1
+                try:
+                    out = self._decompressor.decompress(
+                        raw_chunk,
+                        max(1, min(_STREAM_CHUNK_SIZE, remaining_allowance)),
+                    )
+                except zlib.error as exc:
+                    raise SitemapDecompressionError(f"Invalid gzip stream: {exc}") from exc
+                self._total_output_bytes += len(out)
+            else:
+                self._total_output_bytes += len(raw_chunk)
+
+            if self._total_output_bytes > self._max_protocol_bytes:
+                raise SitemapSizeLimitError(
+                    f"Sitemap exceeded maximum decompressed size of {self._max_protocol_bytes} bytes"
+                )
+
     def _emit_checked(self, data: bytes) -> None:
         if not data:
             return
+        if self._total_output_bytes + len(data) > self._max_decompressed_bytes:
+            if self._max_decompressed_bytes >= self._max_protocol_bytes:
+                self._total_output_bytes += len(data)
+                raise SitemapSizeLimitError(
+                    f"Sitemap exceeded maximum decompressed size of {self._max_protocol_bytes} bytes"
+                )
+            remaining = max(0, self._max_decompressed_bytes - self._total_output_bytes)
+            head = data[:remaining]
+            if head:
+                window = self._tail + head
+                if _UNSAFE_XML_BYTES_PATTERN.search(window):
+                    raise SitemapUnsafeXMLError("XML DTD and entity declarations are not allowed")
+                self._tail = window[-_UNSAFE_OVERLAP_BYTES:]
+                self._pending.extend(head)
+            self._total_output_bytes += len(data)
+            if self._total_output_bytes > self._max_protocol_bytes:
+                raise SitemapSizeLimitError(
+                    f"Sitemap exceeded maximum decompressed size of {self._max_protocol_bytes} bytes"
+                )
+            self.truncated = True
+            self._eof = True
+            self._drain_and_check_protocol_limit()
+            return
         self._total_output_bytes += len(data)
-        if self._total_output_bytes > self._max_decompressed_bytes:
-            raise SitemapSizeLimitError(
-                f"Sitemap exceeded maximum decompressed size of {self._max_decompressed_bytes} bytes"
-            )
         window = self._tail + data
         if _UNSAFE_XML_BYTES_PATTERN.search(window):
             raise SitemapUnsafeXMLError("XML DTD and entity declarations are not allowed")
@@ -203,6 +374,8 @@ class _BoundedXMLStream(io.RawIOBase):
         self._fill_pending(size)
         data = bytes(self._pending[:size])
         del self._pending[:size]
+        if not data and self._eof:
+            self.eof_returned = True
         return data
 
     def readinto(self, buffer: bytearray | memoryview) -> int:
@@ -216,19 +389,32 @@ def scan_sitemap_stream(
     raw_stream: BinaryIO,
     *,
     max_decompressed_bytes: int | None = None,
+    max_protocol_bytes: int | None = None,
+    max_entries: int | None = None,
+    sitemap_url: str | None = None,
     target_normalized_url: str | None = None,
     is_gzip: bool = False,
+    pre_truncated: bool = False,
     now: datetime | None = None,
 ) -> SitemapScanResult:
     """Stream-parse a plain or gzipped sitemap XML stream with bounded memory via ET.iterparse."""
-    limit = (
+    scan_limit = (
         max_decompressed_bytes
         if max_decompressed_bytes is not None
         else settings.max_sitemap_decompressed_bytes
     )
+    if max_protocol_bytes is not None:
+        protocol_limit = max_protocol_bytes
+    elif max_decompressed_bytes is not None:
+        protocol_limit = max_decompressed_bytes
+    else:
+        protocol_limit = settings.max_sitemap_protocol_bytes
+    entry_limit = max_entries if max_entries is not None else settings.max_sitemap_entries
+
     reader = _BoundedXMLStream(
         raw_stream,
-        max_decompressed_bytes=limit,
+        max_decompressed_bytes=scan_limit,
+        max_protocol_bytes=protocol_limit,
         is_gzip=is_gzip,
     )
 
@@ -238,6 +424,7 @@ def scan_sitemap_stream(
     root_elem: ET.Element | None = None
     sitemap_type: Literal["urlset", "sitemapindex"] | None = None
     entry_tag: str | None = None
+    entry_count = 0
     url_count = 0
     latest_dt: datetime | None = None
     latest_raw: str | None = None
@@ -247,6 +434,42 @@ def scan_sitemap_stream(
     latest_future_lastmod: str | None = None
     matched_target = False
     child_sitemaps: list[str] = []
+    invalid_loc_count = 0
+    sample_invalid_loc: str | None = None
+    cross_host_loc_count = 0
+    sample_cross_host_loc: str | None = None
+    hreflang_link_count = 0
+    malformed_hreflang_count = 0
+    sample_malformed_hreflang: str | None = None
+    news_entry_count = 0
+    malformed_news_count = 0
+    sample_malformed_news: str | None = None
+
+    def _build_valid_result(*, truncated: bool) -> SitemapScanResult:
+        return SitemapScanResult(
+            valid=True,
+            sitemap_type=sitemap_type,
+            url_count=url_count,
+            latest_lastmod=latest_raw,
+            latest_dt=latest_dt,
+            lastmod_count=lastmod_count,
+            invalid_lastmod_count=invalid_lastmod_count,
+            future_lastmod_count=future_lastmod_count,
+            latest_future_lastmod=latest_future_lastmod,
+            matched_target=matched_target,
+            child_sitemaps=child_sitemaps,
+            truncated=truncated,
+            invalid_loc_count=invalid_loc_count,
+            sample_invalid_loc=sample_invalid_loc,
+            cross_host_loc_count=cross_host_loc_count,
+            sample_cross_host_loc=sample_cross_host_loc,
+            hreflang_link_count=hreflang_link_count,
+            malformed_hreflang_count=malformed_hreflang_count,
+            sample_malformed_hreflang=sample_malformed_hreflang,
+            news_entry_count=news_entry_count,
+            malformed_news_count=malformed_news_count,
+            sample_malformed_news=sample_malformed_news,
+        )
 
     try:
         for event, elem in ET.iterparse(reader, events=("start", "end")):
@@ -268,16 +491,64 @@ def scan_sitemap_stream(
                 continue
 
             if event == "end" and entry_tag is not None and tag_name == entry_tag:
-                has_loc = False
+                entry_count += 1
+                if entry_count > entry_limit:
+                    return SitemapScanResult(
+                        valid=False,
+                        sitemap_type=sitemap_type,
+                        url_count=url_count,
+                        latest_lastmod=latest_raw,
+                        latest_dt=latest_dt,
+                        lastmod_count=lastmod_count,
+                        invalid_lastmod_count=invalid_lastmod_count,
+                        future_lastmod_count=future_lastmod_count,
+                        latest_future_lastmod=latest_future_lastmod,
+                        matched_target=matched_target,
+                        child_sitemaps=child_sitemaps,
+                        invalid_loc_count=invalid_loc_count,
+                        sample_invalid_loc=sample_invalid_loc,
+                        cross_host_loc_count=cross_host_loc_count,
+                        sample_cross_host_loc=sample_cross_host_loc,
+                        hreflang_link_count=hreflang_link_count,
+                        malformed_hreflang_count=malformed_hreflang_count,
+                        sample_malformed_hreflang=sample_malformed_hreflang,
+                        news_entry_count=news_entry_count,
+                        malformed_news_count=malformed_news_count,
+                        sample_malformed_news=sample_malformed_news,
+                        error=f"Sitemap <{sitemap_type}> exceeded the Sitemaps.org limit of {entry_limit} entries",
+                        error_code="sitemap_entry_limit_exceeded",
+                    )
+
+                seen_loc = False
+                has_valid_loc = False
+                entry_loc_text: str | None = None
                 entry_has_valid_lastmod = False
                 for field_elem in elem:
-                    field_tag = _local_tag(field_elem.tag)
-                    text = (field_elem.text or "").strip()
-                    if not text:
-                        continue
-                    if field_tag == "loc" and not has_loc:
+                    field_ns, field_tag = _split_tag(field_elem.tag)
+                    if field_tag == "loc" and not seen_loc:
+                        seen_loc = True
+                        text = (field_elem.text or "").strip()
+                        if not text:
+                            invalid_loc_count += 1
+                            if sample_invalid_loc is None:
+                                sample_invalid_loc = "<empty>"
+                            continue
+                        entry_loc_text = text
+                        loc_status = _validate_sitemap_loc(text, sitemap_url)
+                        if loc_status == "invalid":
+                            invalid_loc_count += 1
+                            if sample_invalid_loc is None:
+                                sample_invalid_loc = text
+                            continue
+                        if loc_status == "cross_host":
+                            cross_host_loc_count += 1
+                            if sample_cross_host_loc is None:
+                                sample_cross_host_loc = text
+                            if sitemap_type == "sitemapindex":
+                                child_sitemaps.append(text)
+                            continue
                         url_count += 1
-                        has_loc = True
+                        has_valid_loc = True
                         if sitemap_type == "urlset":
                             if (
                                 target_normalized_url is not None
@@ -288,6 +559,9 @@ def scan_sitemap_stream(
                         elif sitemap_type == "sitemapindex":
                             child_sitemaps.append(text)
                     elif field_tag == "lastmod":
+                        text = (field_elem.text or "").strip()
+                        if not text:
+                            continue
                         parsed_dt = _parse_lastmod(text)
                         if parsed_dt is None:
                             invalid_lastmod_count += 1
@@ -300,8 +574,30 @@ def scan_sitemap_stream(
                             if latest_dt is None or parsed_dt > latest_dt:
                                 latest_dt = parsed_dt
                                 latest_raw = text
+                    elif sitemap_type == "urlset" and field_ns == XHTML_NAMESPACE and field_tag == "link":
+                        rel = rel_tokens(field_elem.attrib.get("rel"))
+                        hreflang = (field_elem.attrib.get("hreflang") or "").strip()
+                        href = (field_elem.attrib.get("href") or "").strip()
+                        if "alternate" in rel or hreflang:
+                            if (
+                                "alternate" in rel
+                                and _is_valid_hreflang_tag(hreflang)
+                                and _is_valid_http_url(href)
+                            ):
+                                hreflang_link_count += 1
+                            else:
+                                malformed_hreflang_count += 1
+                                if sample_malformed_hreflang is None:
+                                    sample_malformed_hreflang = href or hreflang or entry_loc_text or "<xhtml:link>"
+                    elif sitemap_type == "urlset" and field_ns == NEWS_SITEMAP_NAMESPACE and field_tag == "news":
+                        if _validate_news_element(field_elem):
+                            news_entry_count += 1
+                        else:
+                            malformed_news_count += 1
+                            if sample_malformed_news is None:
+                                sample_malformed_news = entry_loc_text or "<news:news>"
 
-                if has_loc and entry_has_valid_lastmod:
+                if has_valid_loc and entry_has_valid_lastmod:
                     lastmod_count += 1
 
                 elem.clear()
@@ -320,12 +616,21 @@ def scan_sitemap_stream(
             error_code="sitemap_unsafe_xml",
         )
     except SitemapDecompressionError as exc:
+        if (reader.truncated or (pre_truncated and reader._eof)) and root_elem is not None and sitemap_type is not None:
+            return _build_valid_result(truncated=True)
         return SitemapScanResult(
             valid=False,
             error=str(exc),
             error_code="sitemap_parse_error",
         )
     except ET.ParseError as exc:
+        is_truncation_eof = (
+            (reader.truncated or (pre_truncated and reader._eof))
+            and reader.eof_returned
+            and exc.code in _TRUNCATION_EXPAT_CODES
+        )
+        if is_truncation_eof and root_elem is not None and sitemap_type is not None:
+            return _build_valid_result(truncated=True)
         if reader._total_output_bytes == 0:
             return SitemapScanResult(
                 valid=False,
@@ -345,19 +650,7 @@ def scan_sitemap_stream(
             error_code="sitemap_parse_error",
         )
 
-    return SitemapScanResult(
-        valid=True,
-        sitemap_type=sitemap_type,
-        url_count=url_count,
-        latest_lastmod=latest_raw,
-        latest_dt=latest_dt,
-        lastmod_count=lastmod_count,
-        invalid_lastmod_count=invalid_lastmod_count,
-        future_lastmod_count=future_lastmod_count,
-        latest_future_lastmod=latest_future_lastmod,
-        matched_target=matched_target,
-        child_sitemaps=child_sitemaps,
-    )
+    return _build_valid_result(truncated=reader.truncated or pre_truncated)
 
 
 def parse_sitemap_xml(xml_text: str) -> tuple[bool, str | None, int, str | None, str | None]:
@@ -809,7 +1102,39 @@ async def _fetch_and_scan_sitemap(
     target_normalized_url: str,
     max_decompressed_bytes: int,
     validate_url: UrlValidator,
+    max_protocol_bytes: int | None = None,
+    max_entries: int | None = None,
 ) -> tuple[str, bool, SitemapScanResult]:
+    protocol_limit = (
+        max_protocol_bytes
+        if max_protocol_bytes is not None
+        else max(max_decompressed_bytes, settings.max_sitemap_protocol_bytes)
+    )
+    scan_limit = min(max_decompressed_bytes, protocol_limit)
+    pre_truncated = False
+
+    def _is_gzip_payload(prefix: bytes, url: str, ctype: str | None, cenc: str, decoded: bool) -> bool:
+        return prefix.startswith(_GZIP_MAGIC) or (
+            not decoded
+            and (
+                urlsplit(url).path.lower().endswith(".gz")
+                or ctype in GZIP_MEDIA_TYPES
+                or cenc in {"gzip", "x-gzip"}
+            )
+        )
+
+    def _count_gzip_bytes(decompressor: object, chunk: bytes, current_total: int) -> int:
+        data = chunk
+        total = current_total
+        while data:
+            remaining = (protocol_limit - total) + 1
+            out = decompressor.decompress(data, max(1, min(_STREAM_CHUNK_SIZE, remaining)))  # type: ignore[attr-defined]
+            total += len(out)
+            if total > protocol_limit:
+                return total
+            data = decompressor.unconsumed_tail  # type: ignore[attr-defined]
+        return total
+
     try:
         current_url = sitemap_url
         await validate_url(current_url)
@@ -836,42 +1161,185 @@ async def _fetch_and_scan_sitemap(
                 if final_sitemap_url != current_url:
                     await validate_url(final_sitemap_url)
 
-                content_encoding = (response.headers.get("content-encoding") or "").strip().lower()
-                content_type = _normalize_media_type(response.headers.get("content-type"))
-                already_decoded_by_httpx = False
-                if response.is_stream_consumed:
-                    raw_bytes = response.content
-                    if len(raw_bytes) > max_decompressed_bytes:
+                raw_cl = (response.headers.get("content-length") or "").strip()
+                if raw_cl:
+                    try:
+                        content_length = int(raw_cl)
+                    except ValueError:
+                        content_length = None
+                    if content_length is not None and content_length > protocol_limit:
                         return (
                             final_sitemap_url,
                             True,
                             SitemapScanResult(
                                 valid=False,
-                                error=f"Sitemap exceeded maximum size of {max_decompressed_bytes} bytes",
+                                error=(
+                                    f"Sitemap Content-Length ({content_length} bytes) exceeds "
+                                    f"maximum protocol size of {protocol_limit} bytes"
+                                ),
                                 error_code="sitemap_decompressed_size_exceeded",
                             ),
                         )
+
+                content_encoding = (response.headers.get("content-encoding") or "").strip().lower()
+                content_type = _normalize_media_type(response.headers.get("content-type"))
+                already_decoded_by_httpx = False
+                if response.is_stream_consumed:
+                    raw_bytes = response.content
                     already_decoded_by_httpx = content_encoding in {"gzip", "x-gzip"} and not raw_bytes.startswith(_GZIP_MAGIC)
+                    is_gzip_guess = _is_gzip_payload(
+                        raw_bytes[:2], final_sitemap_url, content_type, content_encoding, already_decoded_by_httpx
+                    )
+                    if not is_gzip_guess and len(raw_bytes) > protocol_limit:
+                        return (
+                            final_sitemap_url,
+                            True,
+                            SitemapScanResult(
+                                valid=False,
+                                error=f"Sitemap exceeded maximum decompressed size of {protocol_limit} bytes",
+                                error_code="sitemap_decompressed_size_exceeded",
+                            ),
+                        )
                 else:
                     use_raw = content_encoding in ("", "gzip", "x-gzip")
                     raw_chunks: list[bytes] = []
+                    buffered_len = 0
                     total_raw = 0
+                    drain_decompressor: zlib.Decompress | None = None
+                    drained_decompressed = 0
                     iterator = response.aiter_raw() if use_raw else response.aiter_bytes()
                     async for chunk in iterator:
                         if not chunk:
                             continue
                         total_raw += len(chunk)
-                        if total_raw > max_decompressed_bytes:
+                        if not pre_truncated:
+                            if buffered_len + len(chunk) <= scan_limit:
+                                raw_chunks.append(chunk)
+                                buffered_len += len(chunk)
+                            else:
+                                remaining_buf = scan_limit - buffered_len
+                                if remaining_buf > 0:
+                                    raw_chunks.append(chunk[:remaining_buf])
+                                    buffered_len += remaining_buf
+                                pre_truncated = True
+                                prefix_bytes = raw_chunks[0][:2] if raw_chunks else chunk[:2]
+                                if _is_gzip_payload(
+                                    prefix_bytes,
+                                    final_sitemap_url,
+                                    content_type,
+                                    content_encoding,
+                                    False,
+                                ):
+                                    drain_decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                                    try:
+                                        for prev in raw_chunks:
+                                            drained_decompressed = _count_gzip_bytes(
+                                                drain_decompressor, prev, drained_decompressed
+                                            )
+                                            if drained_decompressed > protocol_limit:
+                                                return (
+                                                    final_sitemap_url,
+                                                    True,
+                                                    SitemapScanResult(
+                                                        valid=False,
+                                                        error=f"Sitemap exceeded maximum decompressed size of {protocol_limit} bytes",
+                                                        error_code="sitemap_decompressed_size_exceeded",
+                                                    ),
+                                                )
+                                        overflow = chunk[remaining_buf:]
+                                        if overflow:
+                                            drained_decompressed = _count_gzip_bytes(
+                                                drain_decompressor, overflow, drained_decompressed
+                                            )
+                                    except zlib.error as exc:
+                                        return (
+                                            final_sitemap_url,
+                                            True,
+                                            SitemapScanResult(
+                                                valid=False,
+                                                error=f"Invalid gzip stream: {exc}",
+                                                error_code="sitemap_parse_error",
+                                            ),
+                                        )
+                                    if drained_decompressed > protocol_limit:
+                                        return (
+                                            final_sitemap_url,
+                                            True,
+                                            SitemapScanResult(
+                                                valid=False,
+                                                error=f"Sitemap exceeded maximum decompressed size of {protocol_limit} bytes",
+                                                error_code="sitemap_decompressed_size_exceeded",
+                                            ),
+                                        )
+                                elif total_raw > protocol_limit:
+                                    return (
+                                        final_sitemap_url,
+                                        True,
+                                        SitemapScanResult(
+                                            valid=False,
+                                            error=f"Sitemap exceeded maximum decompressed size of {protocol_limit} bytes",
+                                            error_code="sitemap_decompressed_size_exceeded",
+                                        ),
+                                    )
+                        else:
+                            if drain_decompressor is not None:
+                                try:
+                                    drained_decompressed = _count_gzip_bytes(
+                                        drain_decompressor, chunk, drained_decompressed
+                                    )
+                                except zlib.error as exc:
+                                    return (
+                                        final_sitemap_url,
+                                        True,
+                                        SitemapScanResult(
+                                            valid=False,
+                                            error=f"Invalid gzip stream: {exc}",
+                                            error_code="sitemap_parse_error",
+                                        ),
+                                    )
+                                if drained_decompressed > protocol_limit:
+                                    return (
+                                        final_sitemap_url,
+                                        True,
+                                        SitemapScanResult(
+                                            valid=False,
+                                            error=f"Sitemap exceeded maximum decompressed size of {protocol_limit} bytes",
+                                            error_code="sitemap_decompressed_size_exceeded",
+                                        ),
+                                    )
+                            elif total_raw > protocol_limit:
+                                return (
+                                    final_sitemap_url,
+                                    True,
+                                    SitemapScanResult(
+                                        valid=False,
+                                        error=f"Sitemap exceeded maximum decompressed size of {protocol_limit} bytes",
+                                        error_code="sitemap_decompressed_size_exceeded",
+                                    ),
+                                )
+                    if drain_decompressor is not None:
+                        try:
+                            flushed = drain_decompressor.flush(max(1, (protocol_limit - drained_decompressed) + 1))
+                        except zlib.error as exc:
                             return (
                                 final_sitemap_url,
                                 True,
                                 SitemapScanResult(
                                     valid=False,
-                                    error=f"Sitemap exceeded maximum size of {max_decompressed_bytes} bytes",
+                                    error=f"Invalid gzip stream: {exc}",
+                                    error_code="sitemap_parse_error",
+                                ),
+                            )
+                        if drained_decompressed + len(flushed) > protocol_limit:
+                            return (
+                                final_sitemap_url,
+                                True,
+                                SitemapScanResult(
+                                    valid=False,
+                                    error=f"Sitemap exceeded maximum decompressed size of {protocol_limit} bytes",
                                     error_code="sitemap_decompressed_size_exceeded",
                                 ),
                             )
-                        raw_chunks.append(chunk)
                     raw_bytes = b"".join(raw_chunks)
                 break
     except ValueError as exc:
@@ -895,19 +1363,18 @@ async def _fetch_and_scan_sitemap(
             SitemapScanResult(valid=False, error=str(exc), error_code="sitemap_http_error"),
         )
 
-    is_gzip = raw_bytes.startswith(_GZIP_MAGIC) or (
-        not already_decoded_by_httpx
-        and (
-            urlsplit(final_sitemap_url).path.lower().endswith(".gz")
-            or content_type in GZIP_MEDIA_TYPES
-            or content_encoding in {"gzip", "x-gzip"}
-        )
+    is_gzip = _is_gzip_payload(
+        raw_bytes[:2], final_sitemap_url, content_type, content_encoding, already_decoded_by_httpx
     )
     scan_result = scan_sitemap_stream(
         io.BytesIO(raw_bytes),
-        max_decompressed_bytes=max_decompressed_bytes,
+        max_decompressed_bytes=scan_limit,
+        max_protocol_bytes=protocol_limit,
+        max_entries=max_entries,
+        sitemap_url=final_sitemap_url,
         target_normalized_url=target_normalized_url,
         is_gzip=is_gzip,
+        pre_truncated=pre_truncated,
     )
     return final_sitemap_url, True, scan_result
 
@@ -959,7 +1426,22 @@ async def check_discovery(
     if declared_sitemaps:
         deduped_sitemaps: list[str] = []
         for entry in declared_sitemaps:
-            resolved = urljoin(root, entry)
+            raw_entry = entry.strip()
+            if not _is_valid_http_url(raw_entry):
+                rel_msg = (
+                    f"robots.txt Sitemap directive '{raw_entry}' is relative; "
+                    "Sitemaps.org requires an absolute HTTP(S) URL."
+                )
+                issues.append(rel_msg)
+                findings.append(
+                    ValidationFinding(
+                        code="robots_sitemap_relative",
+                        severity="warning",
+                        message=rel_msg,
+                        target=raw_entry,
+                    )
+                )
+            resolved = urljoin(root, raw_entry)
             if resolved not in deduped_sitemaps:
                 deduped_sitemaps.append(resolved)
         sitemap_source: Literal["robots", "default"] = "robots"
@@ -981,6 +1463,17 @@ async def check_discovery(
     total_invalid_lastmod = 0
     total_future_lastmod = 0
     sample_future_lastmod: str | None = None
+    total_invalid_loc = 0
+    sample_invalid_loc: str | None = None
+    total_cross_host_loc = 0
+    sample_cross_host_loc: str | None = None
+    total_hreflang_links = 0
+    total_malformed_hreflang = 0
+    sample_malformed_hreflang: str | None = None
+    total_news_entries = 0
+    total_malformed_news = 0
+    sample_malformed_news: str | None = None
+    any_sitemap_truncated = False
     latest_dt: datetime | None = None
     latest_lastmod: str | None = None
     first_error: str | None = None
@@ -1007,9 +1500,13 @@ async def check_discovery(
         )
         incomplete_search = True
 
-    def _merge_lastmod(scan: SitemapScanResult) -> None:
+    def _merge_scan_metrics(target: str, scan: SitemapScanResult) -> None:
         nonlocal latest_dt, latest_lastmod, urlset_lastmod_count, index_lastmod_count
         nonlocal total_invalid_lastmod, total_future_lastmod, sample_future_lastmod
+        nonlocal total_invalid_loc, sample_invalid_loc, total_cross_host_loc, sample_cross_host_loc
+        nonlocal total_hreflang_links, total_malformed_hreflang, sample_malformed_hreflang
+        nonlocal total_news_entries, total_malformed_news, sample_malformed_news
+        nonlocal any_sitemap_truncated, incomplete_search
         if scan.latest_dt is not None and (latest_dt is None or scan.latest_dt > latest_dt):
             latest_dt = scan.latest_dt
             latest_lastmod = scan.latest_lastmod
@@ -1023,6 +1520,36 @@ async def check_discovery(
         total_future_lastmod += scan.future_lastmod_count
         if sample_future_lastmod is None and scan.latest_future_lastmod is not None:
             sample_future_lastmod = scan.latest_future_lastmod
+        total_invalid_loc += scan.invalid_loc_count
+        if sample_invalid_loc is None and scan.sample_invalid_loc is not None:
+            sample_invalid_loc = scan.sample_invalid_loc
+        total_cross_host_loc += scan.cross_host_loc_count
+        if sample_cross_host_loc is None and scan.sample_cross_host_loc is not None:
+            sample_cross_host_loc = scan.sample_cross_host_loc
+        total_hreflang_links += scan.hreflang_link_count
+        total_malformed_hreflang += scan.malformed_hreflang_count
+        if sample_malformed_hreflang is None and scan.sample_malformed_hreflang is not None:
+            sample_malformed_hreflang = scan.sample_malformed_hreflang
+        total_news_entries += scan.news_entry_count
+        total_malformed_news += scan.malformed_news_count
+        if sample_malformed_news is None and scan.sample_malformed_news is not None:
+            sample_malformed_news = scan.sample_malformed_news
+        if scan.truncated:
+            any_sitemap_truncated = True
+            incomplete_search = True
+            trunc_msg = (
+                f"Sitemap '{target}' exceeded the {cfg.max_sitemap_decompressed_bytes} byte scan budget "
+                "and was partially scanned."
+            )
+            issues.append(trunc_msg)
+            findings.append(
+                ValidationFinding(
+                    code="sitemap_scan_budget_exceeded",
+                    severity="warning",
+                    message=trunc_msg,
+                    target=target,
+                )
+            )
 
     if depth == "standard":
         capped = len(deduped_sitemaps) > cfg.max_sitemaps_to_check
@@ -1049,6 +1576,8 @@ async def check_discovery(
                 candidate,
                 target_normalized_url=normalized_final_url,
                 max_decompressed_bytes=cfg.max_sitemap_decompressed_bytes,
+                max_protocol_bytes=cfg.max_sitemap_protocol_bytes,
+                max_entries=cfg.max_sitemap_entries,
                 validate_url=validate_url,
             )
             visited_sitemaps.add(resolved_url)
@@ -1063,7 +1592,7 @@ async def check_discovery(
                     primary_sitemap_url = resolved_url
                     primary_sitemap_type = scan.sitemap_type
                 sitemap_valid = True
-                _merge_lastmod(scan)
+                _merge_scan_metrics(resolved_url, scan)
 
                 if scan.sitemap_type == "urlset":
                     inspected_any_urlset = True
@@ -1109,6 +1638,8 @@ async def check_discovery(
                     child_url,
                     target_normalized_url=normalized_final_url,
                     max_decompressed_bytes=cfg.max_sitemap_decompressed_bytes,
+                    max_protocol_bytes=cfg.max_sitemap_protocol_bytes,
+                    max_entries=cfg.max_sitemap_entries,
                     validate_url=validate_url,
                 )
                 visited_sitemaps.add(resolved_child_url)
@@ -1117,7 +1648,7 @@ async def check_discovery(
                     _record_sitemap_error(child_url, scan, is_child=True)
                     continue
                 if scan.valid:
-                    _merge_lastmod(scan)
+                    _merge_scan_metrics(resolved_child_url, scan)
                     if scan.sitemap_type == "urlset":
                         inspected_any_urlset = True
                         urlset_url_count += scan.url_count
@@ -1172,6 +1703,8 @@ async def check_discovery(
                     candidate,
                     target_normalized_url=normalized_final_url,
                     max_decompressed_bytes=cfg.max_sitemap_decompressed_bytes,
+                    max_protocol_bytes=cfg.max_sitemap_protocol_bytes,
+                    max_entries=cfg.max_sitemap_entries,
                     validate_url=validate_url,
                 )
                 resolved_url, found, scan = (
@@ -1195,7 +1728,7 @@ async def check_discovery(
                     primary_sitemap_url = resolved_url
                     primary_sitemap_type = scan.sitemap_type
                 sitemap_valid = True
-                _merge_lastmod(scan)
+                _merge_scan_metrics(resolved_url, scan)
 
                 if scan.sitemap_type == "urlset":
                     inspected_any_urlset = True
@@ -1307,7 +1840,64 @@ async def check_discovery(
                 )
             )
 
-    passed = sitemap_valid and total_url_count > 0
+    if total_invalid_loc > 0:
+        sample_suffix = f" (e.g., {sample_invalid_loc})" if sample_invalid_loc else ""
+        invalid_loc_msg = (
+            f"Sitemap contains {total_invalid_loc} invalid <loc> URL(s) lacking absolute HTTP(S) syntax{sample_suffix}."
+        )
+        issues.append(invalid_loc_msg)
+        findings.append(
+            ValidationFinding(
+                code="sitemap_loc_invalid",
+                severity="warning",
+                message=invalid_loc_msg,
+                target=sample_invalid_loc or primary_sitemap_url,
+            )
+        )
+    if total_cross_host_loc > 0:
+        sample_suffix = f" (e.g., {sample_cross_host_loc})" if sample_cross_host_loc else ""
+        cross_host_msg = (
+            f"Sitemap contains {total_cross_host_loc} cross-host <loc> URL(s) outside the sitemap host scope{sample_suffix}."
+        )
+        issues.append(cross_host_msg)
+        findings.append(
+            ValidationFinding(
+                code="sitemap_loc_cross_host",
+                severity="warning",
+                message=cross_host_msg,
+                target=sample_cross_host_loc or primary_sitemap_url,
+            )
+        )
+    if total_malformed_hreflang > 0:
+        sample_suffix = f" (e.g., {sample_malformed_hreflang})" if sample_malformed_hreflang else ""
+        hreflang_msg = (
+            f"Sitemap contains {total_malformed_hreflang} malformed <xhtml:link> hreflang alternate(s){sample_suffix}."
+        )
+        issues.append(hreflang_msg)
+        findings.append(
+            ValidationFinding(
+                code="sitemap_hreflang_malformed",
+                severity="warning",
+                message=hreflang_msg,
+                target=sample_malformed_hreflang or primary_sitemap_url,
+            )
+        )
+    if total_malformed_news > 0:
+        sample_suffix = f" (e.g., {sample_malformed_news})" if sample_malformed_news else ""
+        news_msg = (
+            f"Sitemap contains {total_malformed_news} malformed <news:news> extension entry(ies){sample_suffix}."
+        )
+        issues.append(news_msg)
+        findings.append(
+            ValidationFinding(
+                code="sitemap_news_malformed",
+                severity="warning",
+                message=news_msg,
+                target=sample_malformed_news or primary_sitemap_url,
+            )
+        )
+
+    passed = sitemap_valid and total_url_count > 0 and final_url_in_sitemap is not False
     return DiscoveryReport(
         sitemap_url=primary_sitemap_url,
         sitemap_source=sitemap_source,
@@ -1320,6 +1910,9 @@ async def check_discovery(
         future_lastmod_count=total_future_lastmod,
         sitemaps_checked=sitemaps_checked,
         final_url_in_sitemap=final_url_in_sitemap,
+        sitemap_truncated=any_sitemap_truncated,
+        hreflang_link_count=total_hreflang_links,
+        news_entry_count=total_news_entries,
         feeds=feeds,
         reachable_feed_count=reachable_feed_count,
         markdown_alternates=markdown_alternates,
