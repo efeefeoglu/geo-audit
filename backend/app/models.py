@@ -278,6 +278,11 @@ class JavaScriptReport(BaseModel):
     metadata_parity: bool | None = None
     schema_parity: bool | None = None
     structure_parity: bool | None = None
+    hydration_frameworks: list[str] = Field(default_factory=list)
+    hydration_markers: list[str] = Field(default_factory=list)
+    hydration_detected: bool = False
+    empty_spa_shell_detected: bool = False
+    spa_shell_ids: list[str] = Field(default_factory=list)
     findings: list[ValidationFinding] = Field(default_factory=list)
 
 

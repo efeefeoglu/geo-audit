@@ -4587,6 +4587,126 @@ def test_run_audit_standard_mode_zero_same_as_requests_and_deep_mode_probes_same
     )
 
 
+def test_check_javascript_with_snapshot_reports_static_spa_and_hydration_on_playwright_error(monkeypatch):
+    raw_html = """
+    <html>
+      <head><title>Next App</title></head>
+      <body>
+        <div id="__next"></div>
+        <script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{}}}</script>
+        <script>self.__next_f.push([1,"chunk"])</script>
+      </body>
+    </html>
+    """
+
+    async def fail_playwright(url: str) -> str:
+        raise PlaywrightError("Browser executable missing")
+
+    monkeypatch.setattr(auditor, "render_html", fail_playwright)
+
+    report, rendered_html, rendered_snapshot = asyncio.run(
+        auditor._check_javascript_with_snapshot("https://example.com/app", raw_html)
+    )
+
+    assert rendered_html is None
+    assert rendered_snapshot is None
+    assert report.rendering_available is False
+    assert report.js_reliant is None
+    assert report.hydration_detected is True
+    assert report.hydration_frameworks == ["nextjs"]
+    assert report.hydration_markers == ["__NEXT_DATA__", "self.__next_f"]
+    assert report.empty_spa_shell_detected is True
+    assert report.spa_shell_ids == ["__next"]
+    finding_map = {f.code: f for f in report.findings}
+    assert "static_empty_spa_shell" in finding_map
+    assert finding_map["static_empty_spa_shell"].severity == "warning"
+    assert "static_hydration_payload_detected" in finding_map
+    assert finding_map["static_hydration_payload_detected"].severity == "warning"
+
+
+def test_check_javascript_with_snapshot_treats_hydrated_ssr_as_info_on_runtime_error(monkeypatch):
+    ssr_words = " ".join(f"word{i}" for i in range(40))
+    raw_html = f"""
+    <html>
+      <head><title>Nuxt SSR Page</title></head>
+      <body>
+        <div id="__nuxt">
+          <main><h1>Server Rendered Docs</h1><p>{ssr_words}</p></main>
+        </div>
+        <script>window.__NUXT__ = {{ serverRendered: true }};</script>
+      </body>
+    </html>
+    """
+
+    async def fail_runtime(url: str) -> str:
+        raise RuntimeError("The browser timed out while rendering the page")
+
+    monkeypatch.setattr(auditor, "render_html", fail_runtime)
+
+    report, rendered_html, rendered_snapshot = asyncio.run(
+        auditor._check_javascript_with_snapshot("https://example.com/ssr", raw_html)
+    )
+
+    assert rendered_html is None
+    assert rendered_snapshot is None
+    assert report.rendering_available is False
+    assert report.js_reliant is None
+    assert report.hydration_detected is True
+    assert report.hydration_frameworks == ["nuxt"]
+    assert report.hydration_markers == ["__NUXT__"]
+    assert report.empty_spa_shell_detected is False
+    assert report.spa_shell_ids == []
+    assert len(report.findings) == 1
+    assert report.findings[0].code == "static_hydration_payload_detected"
+    assert report.findings[0].severity == "info"
+
+
+def test_run_audit_surfaces_static_hydration_and_spa_shell_in_serverless_fallback(monkeypatch):
+    raw_html = """
+    <html>
+      <head><title>SPA Shell</title></head>
+      <body>
+        <div id="root"></div>
+        <script>window.__remixContext = {"state":{}};</script>
+      </body>
+    </html>
+    """
+
+    async def allow_all(url: str) -> None:
+        return None
+
+    async def fail_render(url: str) -> str:
+        raise PlaywrightError("Browser binary missing")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://example.com/spa":
+            return httpx.Response(200, text=raw_html, headers={"Content-Type": "text/html"})
+        return httpx.Response(404, text="Not Found")
+
+    original_async_client = httpx.AsyncClient
+
+    def mock_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_all)
+    monkeypatch.setattr(auditor, "render_html", fail_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", mock_async_client)
+
+    report = asyncio.run(run_audit("https://example.com/spa"))
+
+    assert report.javascript.rendering_available is False
+    assert report.javascript.js_reliant is None
+    assert report.javascript.hydration_detected is True
+    assert report.javascript.hydration_frameworks == ["remix"]
+    assert report.javascript.hydration_markers == ["__remixContext"]
+    assert report.javascript.empty_spa_shell_detected is True
+    assert report.javascript.spa_shell_ids == ["root"]
+    codes = {f.code for f in report.javascript.findings}
+    assert codes == {"static_empty_spa_shell", "static_hydration_payload_detected"}
+
+
+
 
 
 

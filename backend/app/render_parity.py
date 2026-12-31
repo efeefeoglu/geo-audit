@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Literal
 from urllib.parse import urlsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 from .ai_policy import parse_tdm_from_html
-from .config import Settings
+from .config import Settings, settings
 from .content_structure import analyze_content_structure
-from .dom_snapshot import DOMSnapshot, build_dom_snapshot
+from .dom_snapshot import (
+    DOMSnapshot,
+    NON_CONTENT_TAGS,
+    build_dom_snapshot,
+    is_excluded_node,
+)
 from .metadata_extractor import extract_page_metadata
 from .models import (
     ContentStructureReport,
@@ -58,6 +64,109 @@ def _normalize_url_or_none(url: str | None) -> str | None:
     if not isinstance(url, str) or not url.strip():
         return None
     return normalize_url_for_comparison(url)
+
+
+def _normalize_host(url: str) -> str | None:
+    if not url:
+        return None
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return None
+    return parsed.hostname.lower().rstrip(".")
+
+
+def _delta_severity(delta: int, error_threshold: int) -> Literal["error", "warning"]:
+    if error_threshold > 0 and delta >= error_threshold:
+        return "error"
+    return "warning"
+
+
+def _is_decorative_role(tag: Tag) -> bool:
+    raw_role = tag.get("role")
+    if isinstance(raw_role, str):
+        tokens = {token.lower() for token in raw_role.split()}
+    elif isinstance(raw_role, list):
+        tokens = {str(token).strip().lower() for token in raw_role}
+    else:
+        tokens = set()
+    return bool(tokens & {"presentation", "none"})
+
+
+def _extract_normalized_link_urls(
+    links: Iterable[Tag],
+    base_url: str,
+    *,
+    internal_only: bool = False,
+) -> set[str]:
+    effective_base = base_url if base_url else "https://parity.local"
+    base_host = _normalize_host(effective_base)
+    urls: set[str] = set()
+    for link in links:
+        raw_href = link.get("href")
+        if not isinstance(raw_href, str):
+            continue
+        href = raw_href.strip()
+        if not href or href.startswith("#"):
+            continue
+        resolved = normalize_http_url(href, base_url=effective_base)
+        if not resolved:
+            continue
+        if internal_only:
+            target_host = _normalize_host(resolved)
+            if target_host is None or base_host is None or target_host != base_host:
+                continue
+        urls.add(normalize_url_for_comparison(resolved))
+    return urls
+
+
+def _extract_nav_links(snapshot: DOMSnapshot, base_url: str) -> set[str]:
+    nav_anchors: list[Tag] = []
+    for nav in snapshot.body_scope.find_all("nav"):
+        if is_excluded_node(nav, excluded_tags=NON_CONTENT_TAGS):
+            continue
+        for anchor in nav.find_all("a"):
+            if not is_excluded_node(anchor, excluded_tags=NON_CONTENT_TAGS):
+                nav_anchors.append(anchor)
+    return _extract_normalized_link_urls(nav_anchors, base_url, internal_only=False)
+
+
+def _extract_internal_links(snapshot: DOMSnapshot, base_url: str) -> set[str]:
+    return _extract_normalized_link_urls(
+        snapshot.iter_primary_elements("a"),
+        base_url,
+        internal_only=True,
+    )
+
+
+def _count_primary_table_rows(snapshot: DOMSnapshot) -> int:
+    primary_excluded = snapshot.primary_excluded_tags
+    total = 0
+    for table in snapshot.iter_primary_elements("table"):
+        if _is_decorative_role(table):
+            continue
+        for row in table.find_all("tr"):
+            if is_excluded_node(row, excluded_tags=primary_excluded):
+                continue
+            if row.find_parent("table") is table:
+                total += 1
+    return total
+
+
+def _count_primary_list_items(snapshot: DOMSnapshot) -> int:
+    primary_excluded = snapshot.primary_excluded_tags
+    list_tags = ("ul", "ol", "dl")
+    total = 0
+    for list_el in snapshot.iter_primary_elements(list_tags):
+        item_tags = ("dt", "dd") if list_el.name == "dl" else ("li",)
+        for item in list_el.find_all(item_tags):
+            if is_excluded_node(item, excluded_tags=primary_excluded):
+                continue
+            if item.find_parent(list_tags) is list_el:
+                total += 1
+    return total
 
 
 def _normalize_meta_value(value: str) -> str:
@@ -149,6 +258,8 @@ def _compare_directives(
     raw_meta_directives: Sequence[PageDirective] | None = None,
     raw_tdm_meta: TDMSignal | None = None,
     has_raw_tdm_meta: bool = False,
+    raw_snapshot: DOMSnapshot | None = None,
+    rendered_snapshot: DOMSnapshot | None = None,
 ) -> list[ValidationFinding]:
     findings: list[ValidationFinding] = []
 
@@ -229,6 +340,67 @@ def _compare_directives(
                 target="tdm-policy",
             )
         )
+
+    if raw_snapshot is not None and rendered_snapshot is not None:
+        raw_ns_elements = raw_snapshot.data_nosnippet_element_count
+        rendered_ns_elements = rendered_snapshot.data_nosnippet_element_count
+        raw_ns_words = raw_snapshot.data_nosnippet_primary_word_count
+        rendered_ns_words = rendered_snapshot.data_nosnippet_primary_word_count
+
+        if rendered_ns_words > raw_ns_words:
+            delta_words = rendered_ns_words - raw_ns_words
+            findings.append(
+                ValidationFinding(
+                    code="data_nosnippet_added",
+                    severity="error",
+                    message=(
+                        f"Client-side JavaScript added data-nosnippet exclusions covering {delta_words} "
+                        f"additional primary word(s) (raw: {raw_ns_words} words across {raw_ns_elements} "
+                        f"element(s), rendered: {rendered_ns_words} words across {rendered_ns_elements} element(s))."
+                    ),
+                    target="data-nosnippet",
+                )
+            )
+        elif rendered_ns_words < raw_ns_words:
+            delta_words = raw_ns_words - rendered_ns_words
+            findings.append(
+                ValidationFinding(
+                    code="data_nosnippet_removed",
+                    severity="error",
+                    message=(
+                        f"Client-side JavaScript removed data-nosnippet exclusions covering {delta_words} "
+                        f"primary word(s) (raw: {raw_ns_words} words across {raw_ns_elements} "
+                        f"element(s), rendered: {rendered_ns_words} words across {rendered_ns_elements} element(s))."
+                    ),
+                    target="data-nosnippet",
+                )
+            )
+        elif rendered_ns_elements > raw_ns_elements:
+            delta_elements = rendered_ns_elements - raw_ns_elements
+            findings.append(
+                ValidationFinding(
+                    code="data_nosnippet_added",
+                    severity="warning",
+                    message=(
+                        f"Client-side JavaScript added {delta_elements} data-nosnippet element(s) "
+                        f"(raw: {raw_ns_elements}, rendered: {rendered_ns_elements})."
+                    ),
+                    target="data-nosnippet",
+                )
+            )
+        elif rendered_ns_elements < raw_ns_elements:
+            delta_elements = raw_ns_elements - rendered_ns_elements
+            findings.append(
+                ValidationFinding(
+                    code="data_nosnippet_removed",
+                    severity="warning",
+                    message=(
+                        f"Client-side JavaScript removed {delta_elements} data-nosnippet element(s) "
+                        f"(raw: {raw_ns_elements}, rendered: {rendered_ns_elements})."
+                    ),
+                    target="data-nosnippet",
+                )
+            )
 
     return findings
 
@@ -558,16 +730,23 @@ def _compare_content_structure(
     rendered_snapshot: DOMSnapshot,
     raw_content_structure: ContentStructureReport | None,
     *,
+    base_url: str = "",
     config: Settings | None = None,
 ) -> list[ValidationFinding]:
+    cfg = config if config is not None else settings
     findings: list[ValidationFinding] = []
+    effective_page_url = base_url or None
 
     raw_struct = (
         raw_content_structure
         if raw_content_structure is not None
-        else analyze_content_structure(raw_snapshot, config=config)
+        else analyze_content_structure(raw_snapshot, config=cfg, page_url=effective_page_url)
     )
-    rendered_struct = analyze_content_structure(rendered_snapshot, config=config)
+    rendered_struct = analyze_content_structure(
+        rendered_snapshot,
+        config=cfg,
+        page_url=effective_page_url,
+    )
 
     if rendered_struct.data_table_count > raw_struct.data_table_count:
         delta = rendered_struct.data_table_count - raw_struct.data_table_count
@@ -714,6 +893,295 @@ def _compare_content_structure(
                 )
             )
 
+    if not raw_struct.has_primary_landmark and rendered_struct.has_primary_landmark:
+        findings.append(
+            ValidationFinding(
+                code="rendered_only_primary_landmark",
+                severity="error",
+                message=(
+                    "Primary semantic landmark (<main> or <article>) exists only after "
+                    "JavaScript rendering."
+                ),
+                target="main/article",
+            )
+        )
+    elif raw_struct.has_primary_landmark and not rendered_struct.has_primary_landmark:
+        findings.append(
+            ValidationFinding(
+                code="removed_primary_landmark",
+                severity="error",
+                message=(
+                    "Primary semantic landmark (<main> or <article>) present in raw HTML "
+                    "was removed after JavaScript rendering."
+                ),
+                target="main/article",
+            )
+        )
+
+    raw_table_rows = _count_primary_table_rows(raw_snapshot)
+    rendered_table_rows = _count_primary_table_rows(rendered_snapshot)
+    if rendered_table_rows > raw_table_rows:
+        delta = rendered_table_rows - raw_table_rows
+        findings.append(
+            ValidationFinding(
+                code="rendered_only_table_rows",
+                severity=_delta_severity(delta, cfg.parity_table_row_error_delta),
+                message=(
+                    f"{delta} primary table row(s) exist only after JavaScript rendering "
+                    f"(raw: {raw_table_rows}, rendered: {rendered_table_rows})."
+                ),
+                target="tr",
+            )
+        )
+    elif rendered_table_rows < raw_table_rows:
+        delta = raw_table_rows - rendered_table_rows
+        findings.append(
+            ValidationFinding(
+                code="removed_table_rows",
+                severity="warning",
+                message=(
+                    f"{delta} primary table row(s) present in raw HTML were removed after "
+                    f"JavaScript rendering (raw: {raw_table_rows}, rendered: {rendered_table_rows})."
+                ),
+                target="tr",
+            )
+        )
+
+    raw_list_items = _count_primary_list_items(raw_snapshot)
+    rendered_list_items = _count_primary_list_items(rendered_snapshot)
+    if rendered_list_items > raw_list_items:
+        delta = rendered_list_items - raw_list_items
+        findings.append(
+            ValidationFinding(
+                code="rendered_only_list_items",
+                severity=_delta_severity(delta, cfg.parity_list_item_error_delta),
+                message=(
+                    f"{delta} primary list item(s) exist only after JavaScript rendering "
+                    f"(raw: {raw_list_items}, rendered: {rendered_list_items})."
+                ),
+                target="li/dt/dd",
+            )
+        )
+    elif rendered_list_items < raw_list_items:
+        delta = raw_list_items - rendered_list_items
+        findings.append(
+            ValidationFinding(
+                code="removed_list_items",
+                severity="warning",
+                message=(
+                    f"{delta} primary list item(s) present in raw HTML were removed after "
+                    f"JavaScript rendering (raw: {raw_list_items}, rendered: {rendered_list_items})."
+                ),
+                target="li/dt/dd",
+            )
+        )
+
+    raw_internal_links = _extract_internal_links(raw_snapshot, base_url)
+    rendered_internal_links = _extract_internal_links(rendered_snapshot, base_url)
+    added_internal = sorted(rendered_internal_links - raw_internal_links)
+    removed_internal = sorted(raw_internal_links - rendered_internal_links)
+    if added_internal:
+        delta = len(added_internal)
+        findings.append(
+            ValidationFinding(
+                code="rendered_only_internal_links",
+                severity=_delta_severity(delta, cfg.parity_internal_link_error_delta),
+                message=(
+                    f"{delta} internal link(s) in primary content exist only after JavaScript rendering "
+                    f"(raw: {len(raw_internal_links)}, rendered: {len(rendered_internal_links)})."
+                ),
+                target=", ".join(added_internal[:5]),
+            )
+        )
+    if removed_internal:
+        delta = len(removed_internal)
+        findings.append(
+            ValidationFinding(
+                code="removed_internal_links",
+                severity="warning",
+                message=(
+                    f"{delta} internal link(s) in primary content present in raw HTML were removed "
+                    f"after JavaScript rendering (raw: {len(raw_internal_links)}, "
+                    f"rendered: {len(rendered_internal_links)})."
+                ),
+                target=", ".join(removed_internal[:5]),
+            )
+        )
+
+    raw_nav_links = _extract_nav_links(raw_snapshot, base_url)
+    rendered_nav_links = _extract_nav_links(rendered_snapshot, base_url)
+    added_nav = sorted(rendered_nav_links - raw_nav_links)
+    removed_nav = sorted(raw_nav_links - rendered_nav_links)
+    if added_nav:
+        delta = len(added_nav)
+        findings.append(
+            ValidationFinding(
+                code="rendered_only_nav_links",
+                severity=_delta_severity(delta, cfg.parity_nav_link_error_delta),
+                message=(
+                    f"{delta} navigation link(s) inside <nav> exist only after JavaScript rendering "
+                    f"(raw: {len(raw_nav_links)}, rendered: {len(rendered_nav_links)})."
+                ),
+                target=", ".join(added_nav[:5]),
+            )
+        )
+    if removed_nav:
+        delta = len(removed_nav)
+        findings.append(
+            ValidationFinding(
+                code="removed_nav_links",
+                severity="warning",
+                message=(
+                    f"{delta} navigation link(s) inside <nav> present in raw HTML were removed "
+                    f"after JavaScript rendering (raw: {len(raw_nav_links)}, "
+                    f"rendered: {len(rendered_nav_links)})."
+                ),
+                target=", ".join(removed_nav[:5]),
+            )
+        )
+
+    if rendered_struct.external_citation_link_count > raw_struct.external_citation_link_count:
+        delta = rendered_struct.external_citation_link_count - raw_struct.external_citation_link_count
+        findings.append(
+            ValidationFinding(
+                code="rendered_only_external_citation_links",
+                severity=_delta_severity(delta, cfg.parity_citation_error_delta),
+                message=(
+                    f"{delta} external citation link(s) exist only after JavaScript rendering "
+                    f"(raw: {raw_struct.external_citation_link_count}, "
+                    f"rendered: {rendered_struct.external_citation_link_count})."
+                ),
+                target="a[href]",
+            )
+        )
+    elif rendered_struct.external_citation_link_count < raw_struct.external_citation_link_count:
+        delta = raw_struct.external_citation_link_count - rendered_struct.external_citation_link_count
+        findings.append(
+            ValidationFinding(
+                code="removed_external_citation_links",
+                severity="warning",
+                message=(
+                    f"{delta} external citation link(s) present in raw HTML were removed after "
+                    f"JavaScript rendering (raw: {raw_struct.external_citation_link_count}, "
+                    f"rendered: {rendered_struct.external_citation_link_count})."
+                ),
+                target="a[href]",
+            )
+        )
+
+    if rendered_struct.code_block_count > raw_struct.code_block_count:
+        delta = rendered_struct.code_block_count - raw_struct.code_block_count
+        findings.append(
+            ValidationFinding(
+                code="rendered_only_code_blocks",
+                severity=_delta_severity(delta, cfg.parity_code_block_error_delta),
+                message=(
+                    f"{delta} primary code block(s) exist only after JavaScript rendering "
+                    f"(raw: {raw_struct.code_block_count}, rendered: {rendered_struct.code_block_count})."
+                ),
+                target="pre>code",
+            )
+        )
+    elif rendered_struct.code_block_count < raw_struct.code_block_count:
+        delta = raw_struct.code_block_count - rendered_struct.code_block_count
+        findings.append(
+            ValidationFinding(
+                code="removed_code_blocks",
+                severity="warning",
+                message=(
+                    f"{delta} primary code block(s) present in raw HTML were removed after "
+                    f"JavaScript rendering (raw: {raw_struct.code_block_count}, "
+                    f"rendered: {rendered_struct.code_block_count})."
+                ),
+                target="pre>code",
+            )
+        )
+
+    if rendered_struct.blockquote_count > raw_struct.blockquote_count:
+        delta = rendered_struct.blockquote_count - raw_struct.blockquote_count
+        findings.append(
+            ValidationFinding(
+                code="rendered_only_blockquotes",
+                severity=_delta_severity(delta, cfg.parity_citation_error_delta),
+                message=(
+                    f"{delta} primary <blockquote> element(s) exist only after JavaScript rendering "
+                    f"(raw: {raw_struct.blockquote_count}, rendered: {rendered_struct.blockquote_count})."
+                ),
+                target="blockquote",
+            )
+        )
+    elif rendered_struct.blockquote_count < raw_struct.blockquote_count:
+        delta = raw_struct.blockquote_count - rendered_struct.blockquote_count
+        findings.append(
+            ValidationFinding(
+                code="removed_blockquotes",
+                severity="warning",
+                message=(
+                    f"{delta} primary <blockquote> element(s) present in raw HTML were removed after "
+                    f"JavaScript rendering (raw: {raw_struct.blockquote_count}, "
+                    f"rendered: {rendered_struct.blockquote_count})."
+                ),
+                target="blockquote",
+            )
+        )
+
+    if rendered_struct.cite_count > raw_struct.cite_count:
+        delta = rendered_struct.cite_count - raw_struct.cite_count
+        findings.append(
+            ValidationFinding(
+                code="rendered_only_citations",
+                severity=_delta_severity(delta, cfg.parity_citation_error_delta),
+                message=(
+                    f"{delta} primary <cite> element(s) exist only after JavaScript rendering "
+                    f"(raw: {raw_struct.cite_count}, rendered: {rendered_struct.cite_count})."
+                ),
+                target="cite",
+            )
+        )
+    elif rendered_struct.cite_count < raw_struct.cite_count:
+        delta = raw_struct.cite_count - rendered_struct.cite_count
+        findings.append(
+            ValidationFinding(
+                code="removed_citations",
+                severity="warning",
+                message=(
+                    f"{delta} primary <cite> element(s) present in raw HTML were removed after "
+                    f"JavaScript rendering (raw: {raw_struct.cite_count}, "
+                    f"rendered: {rendered_struct.cite_count})."
+                ),
+                target="cite",
+            )
+        )
+
+    if rendered_snapshot.primary_iframe_count > raw_snapshot.primary_iframe_count:
+        delta = rendered_snapshot.primary_iframe_count - raw_snapshot.primary_iframe_count
+        findings.append(
+            ValidationFinding(
+                code="rendered_only_primary_iframes",
+                severity=_delta_severity(delta, cfg.parity_iframe_error_delta),
+                message=(
+                    f"{delta} primary <iframe> element(s) exist only after JavaScript rendering "
+                    f"(raw: {raw_snapshot.primary_iframe_count}, "
+                    f"rendered: {rendered_snapshot.primary_iframe_count})."
+                ),
+                target="iframe",
+            )
+        )
+    elif rendered_snapshot.primary_iframe_count < raw_snapshot.primary_iframe_count:
+        delta = raw_snapshot.primary_iframe_count - rendered_snapshot.primary_iframe_count
+        findings.append(
+            ValidationFinding(
+                code="removed_primary_iframes",
+                severity="warning",
+                message=(
+                    f"{delta} primary <iframe> element(s) present in raw HTML were removed after "
+                    f"JavaScript rendering (raw: {raw_snapshot.primary_iframe_count}, "
+                    f"rendered: {rendered_snapshot.primary_iframe_count})."
+                ),
+                target="iframe",
+            )
+        )
+
     return findings
 
 
@@ -746,6 +1214,8 @@ def analyze_render_parity(
         raw_meta_directives=raw_meta_directives,
         raw_tdm_meta=raw_tdm_meta,
         has_raw_tdm_meta=has_raw_tdm_meta,
+        raw_snapshot=raw_snap,
+        rendered_snapshot=rendered_snap,
     )
     metadata_findings = _compare_metadata(
         raw_html,
@@ -766,6 +1236,7 @@ def analyze_render_parity(
         raw_snap,
         rendered_snap,
         raw_content_structure,
+        base_url=base_url,
         config=config,
     )
 

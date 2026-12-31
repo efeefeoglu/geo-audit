@@ -1305,6 +1305,62 @@ async def render_html(url: str) -> str:
         raise RuntimeError("The browser timed out while rendering the page") from exc
 
 
+def _build_static_hydration_diagnostics(
+    raw_snapshot: DOMSnapshot,
+    *,
+    config: Settings,
+    include_findings: bool,
+) -> tuple[dict[str, object], list[ValidationFinding]]:
+    hydration_frameworks = list(raw_snapshot.hydration_frameworks)
+    hydration_markers = list(raw_snapshot.hydration_markers)
+    hydration_detected = bool(hydration_frameworks)
+    spa_shell_ids = list(raw_snapshot.empty_spa_shell_ids)
+    empty_spa_shell_detected = bool(spa_shell_ids) and (
+        raw_snapshot.primary_word_count <= config.spa_shell_max_primary_words
+    )
+
+    fields: dict[str, object] = {
+        "hydration_frameworks": hydration_frameworks,
+        "hydration_markers": hydration_markers,
+        "hydration_detected": hydration_detected,
+        "empty_spa_shell_detected": empty_spa_shell_detected,
+        "spa_shell_ids": spa_shell_ids,
+    }
+
+    findings: list[ValidationFinding] = []
+    if include_findings:
+        if empty_spa_shell_detected:
+            shell_targets = ", ".join(f"#{shell_id}" for shell_id in spa_shell_ids)
+            findings.append(
+                ValidationFinding(
+                    code="static_empty_spa_shell",
+                    severity="warning",
+                    message=(
+                        f"Empty SPA mount shell ({shell_targets}) detected with sparse raw primary "
+                        f"content ({raw_snapshot.primary_word_count} word(s)); page likely relies on "
+                        "client-side JavaScript rendering."
+                    ),
+                    target=shell_targets,
+                )
+            )
+        if hydration_detected:
+            framework_list = ", ".join(hydration_frameworks)
+            marker_list = ", ".join(hydration_markers)
+            findings.append(
+                ValidationFinding(
+                    code="static_hydration_payload_detected",
+                    severity="warning" if empty_spa_shell_detected else "info",
+                    message=(
+                        f"Detected static framework hydration payload(s) for {framework_list} "
+                        f"({marker_list}) while headless browser rendering is unavailable."
+                    ),
+                    target=framework_list,
+                )
+            )
+
+    return fields, findings
+
+
 async def _check_javascript_with_snapshot(
     url: str,
     raw_html: str,
@@ -1321,6 +1377,11 @@ async def _check_javascript_with_snapshot(
     try:
         rendered_html = await render_html(url)
     except (PlaywrightError, RuntimeError, OSError):
+        hydration_fields, static_findings = _build_static_hydration_diagnostics(
+            raw_content,
+            config=cfg,
+            include_findings=True,
+        )
         return (
             JavaScriptReport(
                 raw_word_count=raw_words,
@@ -1335,6 +1396,8 @@ async def _check_javascript_with_snapshot(
                 raw_primary_heading_count=raw_primary_headings,
                 rendered_primary_heading_count=None,
                 primary_heading_parity=None,
+                findings=static_findings,
+                **hydration_fields,
             ),
             None,
             None,
@@ -1358,6 +1421,11 @@ async def _check_javascript_with_snapshot(
         raw_primary_words == 0 or primary_ratio < cfg.primary_js_word_ratio
     )
     js_reliant = word_reliant or not primary_heading_parity
+    hydration_fields, _ = _build_static_hydration_diagnostics(
+        raw_content,
+        config=cfg,
+        include_findings=False,
+    )
     return (
         JavaScriptReport(
             raw_word_count=raw_words,
@@ -1370,6 +1438,7 @@ async def _check_javascript_with_snapshot(
             raw_primary_heading_count=raw_primary_headings,
             rendered_primary_heading_count=rendered_primary_headings,
             primary_heading_parity=primary_heading_parity,
+            **hydration_fields,
         ),
         rendered_html,
         rendered_content,
@@ -2468,6 +2537,17 @@ async def run_audit(
             )
             content_structure_updated = True
 
+        hydration_fields, static_hydration_findings = _build_static_hydration_diagnostics(
+            raw_snapshot,
+            config=settings,
+            include_findings=not javascript.rendering_available,
+        )
+        if not javascript.hydration_detected and not javascript.empty_spa_shell_detected:
+            update_payload: dict[str, object] = dict(hydration_fields)
+            if not javascript.rendering_available and not javascript.findings and static_hydration_findings:
+                update_payload["findings"] = static_hydration_findings
+            javascript = javascript.model_copy(update=update_payload)
+
         if javascript.rendering_available and rendered_html is not None:
             if rendered_snapshot is None:
                 rendered_snapshot = build_dom_snapshot(rendered_html)
@@ -2493,6 +2573,7 @@ async def run_audit(
                 raw_meta_directives=raw_meta_directives,
                 raw_tdm_meta=raw_tdm_meta,
                 has_raw_tdm_meta=check_robots is _DEFAULT_CHECK_ROBOTS,
+                config=settings,
             )
             parity_passed = parity.parity_passed and (javascript.primary_heading_parity is not False)
             javascript = javascript.model_copy(

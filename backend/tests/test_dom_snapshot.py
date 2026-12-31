@@ -238,3 +238,73 @@ def test_dom_snapshot_counts_visible_iframes_and_excludes_hidden_ones():
     assert snapshot.primary_iframe_count == 2
 
 
+def test_dom_snapshot_detects_framework_hydration_payloads_before_stripping_scripts():
+    html = """
+    <html>
+      <head><title>Framework Markers</title></head>
+      <body>
+        <div id="__next"></div>
+        <astro-island uid="abc"></astro-island>
+        <div data-sveltekit-hydrate="xyz"></div>
+        <div q:container="paused"></div>
+        <script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"title":"hidden"}}}</script>
+        <script>self.__next_f.push([1,"payload"])</script>
+        <script>window.__NUXT__ = { data: [] };</script>
+        <script>window.__remixContext = { state: {} };</script>
+        <script>__sveltekit_1a2b3c = { env: {} };</script>
+        <script type="qwik/json">{"refs":{}}</script>
+      </body>
+    </html>
+    """
+    snapshot = build_dom_snapshot(html)
+
+    assert snapshot.total_word_count == 0
+    assert snapshot.primary_word_count == 0
+    assert set(snapshot.hydration_frameworks) == {
+        "nextjs",
+        "nuxt",
+        "remix",
+        "sveltekit",
+        "astro",
+        "qwik",
+    }
+    assert {
+        "__NEXT_DATA__",
+        "self.__next_f",
+        "__NUXT__",
+        "__remixContext",
+        "__sveltekit",
+        "data-sveltekit-hydrate",
+        "astro-island",
+        "qwik/json",
+        "q:container",
+    }.issubset(set(snapshot.hydration_markers))
+    assert snapshot.empty_spa_shell_ids == ("__next",)
+
+
+def test_dom_snapshot_distinguishes_empty_and_populated_spa_shells():
+    empty_html = """
+    <html>
+      <body>
+        <div id="root"><noscript>Enable JavaScript</noscript></div>
+        <div id="app">   </div>
+      </body>
+    </html>
+    """
+    populated_html = """
+    <html>
+      <body>
+        <div id="root">
+          <main><h1>Server Rendered App</h1><p>Visible content inside mount root.</p></main>
+        </div>
+      </body>
+    </html>
+    """
+    empty_snapshot = build_dom_snapshot(empty_html)
+    populated_snapshot = build_dom_snapshot(populated_html)
+
+    assert empty_snapshot.empty_spa_shell_ids == ("root", "app")
+    assert populated_snapshot.empty_spa_shell_ids == ()
+
+
+

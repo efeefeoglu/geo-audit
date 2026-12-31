@@ -11,6 +11,8 @@ HEADING_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 NON_CONTENT_TAGS = frozenset({"script", "style", "noscript", "template", "head", "svg"})
 STRIPPED_NON_CONTENT_TAGS = frozenset({"script", "style", "noscript", "template", "head"})
 BOILERPLATE_TAGS = frozenset({"header", "nav", "footer", "aside"})
+SPA_MOUNT_SHELL_IDS = ("root", "app", "__next", "__nuxt")
+SPA_MOUNT_SHELL_ID_SET = frozenset(SPA_MOUNT_SHELL_IDS)
 WORD_RE = re.compile(r"\b[\w'-]+\b")
 
 
@@ -45,6 +47,9 @@ class DOMSnapshot:
     data_nosnippet_primary_word_count: int = 0
     iframe_count: int = 0
     primary_iframe_count: int = 0
+    hydration_frameworks: tuple[str, ...] = ()
+    hydration_markers: tuple[str, ...] = ()
+    empty_spa_shell_ids: tuple[str, ...] = ()
 
     @property
     def primary_excluded_tags(self) -> frozenset[str]:
@@ -206,6 +211,80 @@ def _extract_head_metadata(soup: BeautifulSoup) -> HeadMetadata:
     return HeadMetadata(title=title_text, meta_description=meta_description)
 
 
+def _extract_hydration_signals(soup: BeautifulSoup) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Detect common framework hydration payloads before <script> nodes are stripped."""
+    frameworks: list[str] = []
+    markers: list[str] = []
+
+    def _record(framework: str, marker: str) -> None:
+        if framework not in frameworks:
+            frameworks.append(framework)
+        if marker not in markers:
+            markers.append(marker)
+
+    for script in soup.find_all("script"):
+        if script.attrs is None:
+            continue
+        script_id = script.get("id")
+        if isinstance(script_id, str):
+            cleaned_id = script_id.strip()
+            if cleaned_id == "__NEXT_DATA__":
+                _record("nextjs", "__NEXT_DATA__")
+            elif cleaned_id == "__NUXT_DATA__":
+                _record("nuxt", "__NUXT_DATA__")
+
+        script_type = script.get("type")
+        if isinstance(script_type, str) and script_type.strip().lower() == "qwik/json":
+            _record("qwik", "qwik/json")
+
+        if script.has_attr("data-sveltekit-fetched"):
+            _record("sveltekit", "data-sveltekit-fetched")
+
+        body = script.string if isinstance(script.string, str) else script.get_text()
+        if not body:
+            continue
+        if "self.__next_f" in body or "window.__next_f" in body:
+            _record("nextjs", "self.__next_f")
+        if "__NUXT__" in body:
+            _record("nuxt", "__NUXT__")
+        if "__remixContext" in body:
+            _record("remix", "__remixContext")
+        if "__sveltekit_" in body or "data-sveltekit-hydrate" in body:
+            _record("sveltekit", "__sveltekit")
+
+    if soup.find("astro-island") is not None:
+        _record("astro", "astro-island")
+
+    for tag in soup.find_all(True):
+        if tag.attrs is None:
+            continue
+        if tag.has_attr("data-sveltekit-hydrate"):
+            _record("sveltekit", "data-sveltekit-hydrate")
+        if tag.has_attr("q:container"):
+            _record("qwik", "q:container")
+
+    return tuple(frameworks), tuple(markers)
+
+
+def _find_empty_spa_shell_ids(body_scope: Tag | BeautifulSoup) -> tuple[str, ...]:
+    """Identify common SPA mount containers (#root, #app, #__next, #__nuxt) with no visible words."""
+    found: list[str] = []
+    for tag in body_scope.find_all(True):
+        if tag.attrs is None:
+            continue
+        raw_id = tag.get("id")
+        if not isinstance(raw_id, str):
+            continue
+        cleaned_id = raw_id.strip()
+        if cleaned_id not in SPA_MOUNT_SHELL_ID_SET:
+            continue
+        if is_excluded_node(tag, excluded_tags=NON_CONTENT_TAGS):
+            continue
+        if count_visible_words(tag, NON_CONTENT_TAGS) == 0 and cleaned_id not in found:
+            found.append(cleaned_id)
+    return tuple(found)
+
+
 def _is_open_shadow_template(tag: Tag) -> bool:
     if tag.name != "template" or tag.attrs is None:
         return False
@@ -256,9 +335,11 @@ def build_dom_snapshot(raw_html: str) -> DOMSnapshot:
     """Parse HTML once into a normalized DOM snapshot with head metadata and scoped content."""
     soup = BeautifulSoup(raw_html or "", "html.parser")
     head_metadata = _extract_head_metadata(soup)
+    hydration_frameworks, hydration_markers = _extract_hydration_signals(soup)
     _strip_non_content_nodes(soup)
 
     body_scope: Tag | BeautifulSoup = soup.body if soup.body is not None else soup
+    empty_spa_shell_ids = _find_empty_spa_shell_ids(body_scope)
 
     landmarks = {tag: len(body_scope.find_all(tag)) for tag in LANDMARK_TAGS}
     primary_nodes = tuple(_top_level_tags(body_scope, PRIMARY_LANDMARK_TAGS))
@@ -344,4 +425,7 @@ def build_dom_snapshot(raw_html: str) -> DOMSnapshot:
         data_nosnippet_primary_word_count=data_nosnippet_primary_word_count,
         iframe_count=iframe_count,
         primary_iframe_count=primary_iframe_count,
+        hydration_frameworks=hydration_frameworks,
+        hydration_markers=hydration_markers,
+        empty_spa_shell_ids=empty_spa_shell_ids,
     )
