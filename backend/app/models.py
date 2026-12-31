@@ -510,6 +510,9 @@ class DiscoveryReport(BaseModel):
     future_lastmod_count: int = 0
     sitemaps_checked: int = 0
     final_url_in_sitemap: bool | None = None
+    sitemap_truncated: bool = False
+    hreflang_link_count: int = 0
+    news_entry_count: int = 0
     feeds: list[FeedLink] = Field(default_factory=list)
     reachable_feed_count: int = 0
     markdown_alternates: list[MarkdownAlternateLink] = Field(default_factory=list)

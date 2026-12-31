@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     deep_max_author_profile_checks: int = 5
     deep_max_same_as_checks: int = 5
     max_sitemap_decompressed_bytes: int = 10_485_760
+    max_sitemap_protocol_bytes: int = 52_428_800
+    max_sitemap_entries: int = 50_000
     max_feed_bytes: int = 2_000_000
     llms_max_links_to_check: int = 20
     llms_full_max_links_to_check: int = 100
