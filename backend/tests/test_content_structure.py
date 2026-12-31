@@ -20,7 +20,7 @@ def test_semantic_page_passes_with_landmarks_headings_and_patterns():
               explanatory text ensures deterministic chunking without boilerplate noise.
             </p>
             <section>
-              <h2>Key Checks</h2>
+              <h2 id="key-checks">Key Checks</h2>
               <ul>
                 <li>Crawler rules</li>
                 <li>LLM guidance</li>
@@ -277,7 +277,7 @@ def test_boilerplate_lists_and_footer_headings_do_not_distort_primary_checks():
         </header>
         <main>
           <h1>Guide Title</h1>
-          <h2>Section One</h2>
+          <h2 id="section-one">Section One</h2>
           <p>
             Clear primary content explaining how retrieval chunking works across semantic
             documents, ensuring that boilerplate navigation lists and footer headings outside
@@ -481,7 +481,7 @@ def test_borderline_single_oversized_paragraph_warns_without_failing_strong_arti
         <main>
           <h1>Technical Deep Dive</h1>
           <p>{borderline_paragraph}</p>
-          <h2>Key Takeaways</h2>
+          <h2 id="key-takeaways">Key Takeaways</h2>
           <p>{short_paragraph}</p>
         </main>
       </body>
@@ -490,7 +490,7 @@ def test_borderline_single_oversized_paragraph_warns_without_failing_strong_arti
     report = analyze_content_structure(html)
 
     assert report.passed is True
-    assert report.chunkability_score == 82
+    assert report.chunkability_score == 85
     assert len(report.findings) == 1
     assert report.findings[0].code == "oversized_paragraphs"
     assert report.findings[0].severity == "warning"
@@ -1026,6 +1026,231 @@ def test_min_primary_words_env_override_controls_thin_content_gating(monkeypatch
 
     assert any(f.code == "thin_primary_content" and f.severity == "warning" for f in strict_report.findings)
     assert strict_report.score_breakdown["chunkability"] < 30
+
+
+def test_monolithic_oversized_section_with_short_headings_lowers_chunkability_score():
+    short_para = " ".join(f"alpha{i}" for i in range(60))
+    monolith_paras = "\n".join(
+        f"<p>{' '.join(f'token{p}_{i}' for i in range(80))}</p>" for p in range(4)
+    )
+    html = f"""
+    <html>
+      <head>
+        <title>Monolithic Section Guide</title>
+        <meta name="description" content="Tests per-section BPE token detection despite low global words per heading.">
+      </head>
+      <body>
+        <main>
+          <h1 id="top">Monolithic Section Guide</h1>
+          <h2 id="s1">Short One</h2>
+          <p>{short_para}</p>
+          <h2 id="s2">Short Two</h2>
+          <p>Brief summary note.</p>
+          <h2 id="s3">Short Three</h2>
+          <p>Another short note.</p>
+          <h2 id="monolith">Giant Monolithic Section</h2>
+          {monolith_paras}
+        </main>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html)
+
+    assert report.oversized_paragraph_count == 0
+    assert report.words_per_heading is not None and report.words_per_heading <= 300
+    assert report.section_count == 5
+    assert report.primary_bpe_token_count > 512
+    assert report.max_section_bpe_tokens > 512
+    assert report.avg_section_bpe_tokens is not None
+    assert report.oversized_section_count == 1
+    assert len(report.oversized_sections) == 1
+    assert report.oversized_sections[0].heading == "Giant Monolithic Section"
+    assert report.oversized_sections[0].level == 2
+    assert report.oversized_sections[0].heading_id == "monolith"
+    assert report.oversized_sections[0].token_count == report.max_section_bpe_tokens
+    assert report.score_breakdown["chunkability"] < 30
+    assert any(f.code == "oversized_section_tokens" and f.severity == "warning" for f in report.findings)
+
+
+def test_code_blocks_lists_and_tables_trigger_oversized_section_tokens_with_short_paragraphs():
+    code_lines = "\n".join(
+        f"def compute_metric_{i}(payload, threshold={i}): return payload.get('key_{i}', 0) * threshold"
+        for i in range(25)
+    )
+    list_items = "\n".join(
+        f"<li>Structured requirement item number {i} with detailed configuration parameters.</li>"
+        for i in range(25)
+    )
+    table_rows = "\n".join(
+        f"<tr><td>field_{i}</td><td>string</td><td>Deterministic value {i}</td></tr>"
+        for i in range(20)
+    )
+    html = f"""
+    <html>
+      <head>
+        <title>API Reference</title>
+        <meta name="description" content="Reference page with code, lists, and tables.">
+      </head>
+      <body>
+        <main>
+          <h1 id="api">API Reference</h1>
+          <p>All paragraphs stay concise and well under 150 words.</p>
+          <h2 id="reference">Full Payload Reference</h2>
+          <p>See code, parameters, and table below.</p>
+          <pre><code class="language-python">{code_lines}</code></pre>
+          <ul>{list_items}</ul>
+          <table>
+            <thead><tr><th>Field</th><th>Type</th><th>Description</th></tr></thead>
+            <tbody>{table_rows}</tbody>
+          </table>
+        </main>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html)
+
+    assert report.oversized_paragraph_count == 0
+    assert report.max_paragraph_word_count < 150
+    assert report.oversized_section_count == 1
+    assert report.max_section_bpe_tokens > 512
+    assert report.score_breakdown["chunkability"] < 30
+    assert any(f.code == "oversized_section_tokens" for f in report.findings)
+
+
+def test_oversized_sections_preview_list_is_capped():
+    from app.config import Settings
+    from app.content_structure import MAX_OVERSIZED_SECTIONS_REPORTED
+
+    cfg = Settings(max_section_bpe_tokens=20)
+    sections_html = "\n".join(
+        f'<h2 id="sec-{i}">Section {i}</h2><p>' + " ".join(f"item{i}_{j}" for j in range(30)) + "</p>"
+        for i in range(8)
+    )
+    html = f"""
+    <html>
+      <head>
+        <title>Many Oversized Sections</title>
+        <meta name="description" content="Verifies preview cap.">
+      </head>
+      <body>
+        <main>
+          <h1 id="top">Many Oversized Sections</h1>
+          {sections_html}
+        </main>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html, config=cfg)
+
+    assert report.oversized_section_count == 8
+    assert len(report.oversized_sections) == MAX_OVERSIZED_SECTIONS_REPORTED
+
+
+def test_heading_anchor_validation_flags_missing_empty_and_duplicate_ids():
+    body = " ".join(f"guide{i}" for i in range(60))
+    anchored_html = f"""
+    <html>
+      <head>
+        <title>Anchored Guide</title>
+        <meta name="description" content="All subheadings have unique fragment anchors.">
+      </head>
+      <body>
+        <main>
+          <h1 id="top">Anchored Guide</h1>
+          <p>{body}</p>
+          <h2 id="setup">Setup</h2>
+          <p>Install dependencies.</p>
+          <section id="usage">
+            <h2>Usage</h2>
+            <p>Run the command.</p>
+          </section>
+          <h3><a href="#advanced">#</a> Advanced</h3>
+          <p>Configure options.</p>
+          <blockquote><p>Citations need deep links.</p><cite>GEO Spec</cite></blockquote>
+        </main>
+      </body>
+    </html>
+    """
+    anchored_report = analyze_content_structure(anchored_html)
+    assert anchored_report.subheading_count == 3
+    assert anchored_report.anchored_subheading_count == 3
+    assert anchored_report.heading_anchor_coverage == 1.0
+    assert anchored_report.empty_heading_id_count == 0
+    assert anchored_report.duplicate_heading_ids == []
+    assert anchored_report.score_breakdown["citation_media"] == 15
+    assert anchored_report.findings == []
+
+    unanchored_html = f"""
+    <html>
+      <head>
+        <title>Unanchored Guide</title>
+        <meta name="description" content="Missing, empty, and duplicate heading IDs.">
+      </head>
+      <body>
+        <main>
+          <h1 id="dup">Unanchored Guide</h1>
+          <p>{body}</p>
+          <h2 id="dup">Duplicate Section</h2>
+          <p>Conflicts with h1 id.</p>
+          <h2 id="">Empty ID Section</h2>
+          <p>Has an empty id attribute.</p>
+          <h2>Missing Anchor Section</h2>
+          <p>Has no id at all.</p>
+          <blockquote><p>Citations need deep links.</p><cite>GEO Spec</cite></blockquote>
+        </main>
+      </body>
+    </html>
+    """
+    unanchored_report = analyze_content_structure(unanchored_html)
+    codes = {f.code for f in unanchored_report.findings}
+    assert "missing_heading_anchors" in codes
+    assert "empty_heading_id" in codes
+    assert "duplicate_heading_ids" in codes
+    assert unanchored_report.subheading_count == 3
+    assert unanchored_report.anchored_subheading_count == 1
+    assert unanchored_report.heading_anchor_coverage == round(1 / 3, 3)
+    assert unanchored_report.empty_heading_id_count == 1
+    assert unanchored_report.duplicate_heading_ids == ["dup"]
+    assert unanchored_report.score_breakdown["citation_media"] < anchored_report.score_breakdown["citation_media"]
+
+
+def test_env_overrides_for_section_bpe_tokens_and_heading_anchor_coverage(monkeypatch):
+    from app.config import Settings
+
+    monkeypatch.setenv("GEO_AUDIT_MAX_SECTION_BPE_TOKENS", "40")
+    monkeypatch.setenv("GEO_AUDIT_MIN_HEADING_ANCHOR_COVERAGE", "0.5")
+    custom_settings = Settings()
+
+    body = " ".join(f"sectionword{i}" for i in range(45))
+    html = f"""
+    <html>
+      <head>
+        <title>Env Threshold Test</title>
+        <meta name="description" content="Testing GEO_AUDIT_MAX_SECTION_BPE_TOKENS and anchor coverage.">
+      </head>
+      <body>
+        <main>
+          <h1 id="top">Env Threshold Test</h1>
+          <h2 id="first">First Section</h2>
+          <p>{body}</p>
+          <h2>Second Unanchored Section</h2>
+          <p>Short text.</p>
+        </main>
+      </body>
+    </html>
+    """
+    default_report = analyze_content_structure(html)
+    custom_report = analyze_content_structure(html, config=custom_settings)
+
+    # Under default (512 tokens, 0.8 coverage): no oversized section, but missing_heading_anchors fires (0.5 < 0.8)
+    assert default_report.oversized_section_count == 0
+    assert any(f.code == "missing_heading_anchors" for f in default_report.findings)
+
+    # Under custom (40 tokens, 0.5 coverage): oversized_section_tokens fires, missing_heading_anchors does not (0.5 >= 0.5)
+    assert custom_report.oversized_section_count == 1
+    assert any(f.code == "oversized_section_tokens" for f in custom_report.findings)
+    assert not any(f.code == "missing_heading_anchors" for f in custom_report.findings)
+
 
 
 

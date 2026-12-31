@@ -13,12 +13,15 @@ from .dom_snapshot import (
     get_visible_text,
     is_excluded_node,
 )
-from .models import ContentStructureFinding, ContentStructureReport
+from .models import ContentStructureFinding, ContentStructureReport, OversizedSectionInfo
+from .token_budget import BPE_ENCODING_NAME, count_bpe_tokens
 
 LIST_TAGS = ("ul", "ol", "dl")
 DECORATIVE_IMAGE_ROLES = frozenset({"presentation", "none"})
 CAPTION_TRACK_KINDS = frozenset({"", "captions", "subtitles", "descriptions"})
 EXCLUDED_LINK_RELS = frozenset({"nofollow", "ugc", "sponsored"})
+MAX_OVERSIZED_SECTIONS_REPORTED = 5
+MAX_SECTION_HEADING_PREVIEW_CHARS = 120
 
 # Weighted deterministic RAG chunkability scorecard (total = 100 points).
 #
@@ -32,11 +35,15 @@ EXCLUDED_LINK_RELS = frozenset({"nofollow", "ugc", "sponsored"})
 #       minus headerless non-decorative table penalty (3 pts per table, up to -6 pts)
 #
 # Group 2 — Chunkability (30 pts):
-#   - Paragraph length (<= max_paragraph_words): 15 pts
-#       (7 pts for 1 borderline paragraph <= 1.25x limit,
-#        4 pts if max <= 1.5x limit, 0 pts for severe walls of text)
+#   - Paragraph length (<= max_paragraph_words): 10 pts
+#       (5 pts for 1 borderline paragraph <= 1.25x limit,
+#        3 pts if max <= 1.5x limit, 0 pts for severe walls of text)
 #   - Words per heading (<= max_words_per_heading, exempt below min_words_for_heading_density):
-#       15 pts (0 pts if long content has no headings, exceeds max_words_per_heading, or is gated)
+#       10 pts (0 pts if long content has no headings, exceeds max_words_per_heading, or is gated)
+#   - Per-section BPE token compliance (<= max_section_bpe_tokens, cl100k_base):
+#       10 pts (5 pts for 1 borderline section <= 1.25x limit,
+#        3 pts if max <= 1.5x limit, 0 pts for severe oversized sections;
+#        capped at 5 pts if gated below min_words_for_heading_density)
 #   - Scaled proportionally by main_content_word_count / min_primary_words when below min_primary_words
 #
 # Group 3 — Page metadata (15 pts):
@@ -47,6 +54,9 @@ EXCLUDED_LINK_RELS = frozenset({"nofollow", "ugc", "sponsored"})
 #   - Primary-content media parseability coverage: 10 pts (full credit if 0 non-decorative media)
 #   - Citation & reference signals (<blockquote>, <cite>, external editorial <a>, <pre><code>):
 #       5 pts (5 if 2+ distinct signal types or 2+ external citation links, 3 if 1 signal type, 0 if none)
+#   - Subheading anchor & heading ID penalties (exempt on single-h1 pages without subheadings):
+#       up to -4 pts for missing h2-h6 anchor coverage, -2 pts per duplicate heading ID (max -4),
+#       -1 pt per empty heading ID (max -2)
 SCORECARD_WEIGHTS: dict[str, int] = {
     "semantic_structure": 40,
     "chunkability": 30,
@@ -257,35 +267,57 @@ def _score_chunkability(
     total_heading_count: int,
     words_per_heading: float | None,
     max_words_per_heading: int,
+    oversized_section_count: int = 0,
+    max_section_bpe_tokens: int = 0,
+    max_section_bpe_tokens_limit: int = 512,
     is_gated: bool = False,
 ) -> int:
     if oversized_paragraph_count == 0:
-        paragraph_score = 15
+        paragraph_score = 10
     elif (
         oversized_paragraph_count == 1
         and max_paragraph_word_count <= int(max_paragraph_words * 1.25)
     ):
-        paragraph_score = 7
+        paragraph_score = 5
     elif max_paragraph_word_count <= int(max_paragraph_words * 1.5):
-        paragraph_score = 4
+        paragraph_score = 3
     else:
         paragraph_score = 0
 
     if main_content_word_count < min_words_for_heading_density:
-        heading_density_score = 0 if is_gated else 15
+        heading_density_score = 0 if is_gated else 10
     elif total_heading_count == 0:
         heading_density_score = 0
     elif words_per_heading is not None and words_per_heading <= max_words_per_heading:
-        heading_density_score = 15
+        heading_density_score = 10
     else:
         heading_density_score = 0
+
+    if oversized_section_count == 0:
+        section_token_score = 10
+    elif (
+        oversized_section_count == 1
+        and max_section_bpe_tokens <= int(max_section_bpe_tokens_limit * 1.25)
+    ):
+        section_token_score = 5
+    elif max_section_bpe_tokens <= int(max_section_bpe_tokens_limit * 1.5):
+        section_token_score = 3
+    else:
+        section_token_score = 0
+
+    if is_gated and main_content_word_count < min_words_for_heading_density:
+        section_token_score = min(section_token_score, 5)
 
     if min_primary_words > 0 and main_content_word_count < min_primary_words:
         scale = max(0.0, main_content_word_count / min_primary_words)
         paragraph_score = round(paragraph_score * scale)
         heading_density_score = round(heading_density_score * scale)
+        section_token_score = round(section_token_score * scale)
 
-    return min(paragraph_score + heading_density_score, SCORECARD_WEIGHTS["chunkability"])
+    return min(
+        paragraph_score + heading_density_score + section_token_score,
+        SCORECARD_WEIGHTS["chunkability"],
+    )
 
 
 def _score_page_metadata(*, has_title: bool, has_meta_description: bool) -> int:
@@ -314,6 +346,10 @@ def _score_citation_media(
     captioned_audio_count: int = 0,
     canvas_count: int = 0,
     accessible_canvas_count: int = 0,
+    subheading_count: int = 0,
+    heading_anchor_coverage: float | None = None,
+    duplicate_heading_id_count: int = 0,
+    empty_heading_id_count: int = 0,
 ) -> int:
     total_media = image_count + svg_count + video_count + audio_count + canvas_count
     if total_media == 0:
@@ -347,7 +383,15 @@ def _score_citation_media(
     else:
         citation_score = 0
 
-    return min(media_score + citation_score, SCORECARD_WEIGHTS["citation_media"])
+    anchor_penalty = 0
+    if subheading_count > 0 and heading_anchor_coverage is not None and heading_anchor_coverage < 1.0:
+        anchor_penalty += max(1, round(4 * (1.0 - heading_anchor_coverage)))
+    if duplicate_heading_id_count > 0:
+        anchor_penalty += min(duplicate_heading_id_count * 2, 4)
+    if empty_heading_id_count > 0:
+        anchor_penalty += min(empty_heading_id_count, 2)
+
+    return max(0, min(media_score + citation_score - anchor_penalty, SCORECARD_WEIGHTS["citation_media"]))
 
 
 def analyze_content_structure(
@@ -437,6 +481,63 @@ def analyze_content_structure(
         if main_content_word_count > 0 and total_heading_count > 0
         else None
     )
+
+    primary_bpe_token_count = (
+        count_bpe_tokens(snapshot.primary_text) if snapshot.primary_text else 0
+    )
+    section_token_counts: list[int] = []
+    oversized_section_count = 0
+    oversized_sections: list[OversizedSectionInfo] = []
+    for section in snapshot.primary_sections:
+        section_tokens = count_bpe_tokens(section.text) if section.text else 0
+        section_token_counts.append(section_tokens)
+        if section_tokens > cfg.max_section_bpe_tokens:
+            oversized_section_count += 1
+            if len(oversized_sections) < MAX_OVERSIZED_SECTIONS_REPORTED:
+                heading_text = section.heading.text if section.heading is not None else ""
+                if len(heading_text) > MAX_SECTION_HEADING_PREVIEW_CHARS:
+                    heading_text = heading_text[: MAX_SECTION_HEADING_PREVIEW_CHARS - 3].rstrip() + "..."
+                oversized_sections.append(
+                    OversizedSectionInfo(
+                        heading=heading_text,
+                        level=section.heading.level if section.heading is not None else 0,
+                        heading_id=(
+                            section.heading.effective_anchor_id
+                            if section.heading is not None
+                            else None
+                        ),
+                        token_count=section_tokens,
+                    )
+                )
+
+    section_count = len(section_token_counts)
+    max_section_bpe_tokens = max(section_token_counts, default=0)
+    avg_section_bpe_tokens: float | None = (
+        round(sum(section_token_counts) / section_count, 1) if section_count > 0 else None
+    )
+
+    subheadings = [h for h in snapshot.primary_heading_details if h.level >= 2]
+    subheading_count = len(subheadings)
+    anchored_subheading_count = sum(1 for h in subheadings if h.has_anchor)
+    heading_anchor_coverage: float | None = (
+        round(anchored_subheading_count / subheading_count, 3)
+        if subheading_count > 0
+        else None
+    )
+    empty_heading_id_count = sum(
+        1 for h in snapshot.primary_heading_details if h.has_empty_id
+    )
+    seen_heading_ids: set[str] = set()
+    duplicate_heading_ids: list[str] = []
+    for h in snapshot.primary_heading_details:
+        anchor_id = h.effective_anchor_id
+        if anchor_id is None:
+            continue
+        if anchor_id in seen_heading_ids:
+            if anchor_id not in duplicate_heading_ids:
+                duplicate_heading_ids.append(anchor_id)
+        else:
+            seen_heading_ids.add(anchor_id)
 
     has_title = snapshot.head_metadata.has_title
     has_meta_description = snapshot.head_metadata.has_meta_description
@@ -673,6 +774,60 @@ def analyze_content_structure(
                     ),
                 )
             )
+    if oversized_section_count > 0:
+        findings.append(
+            ContentStructureFinding(
+                code="oversized_section_tokens",
+                severity="warning",
+                message=(
+                    f"Found {oversized_section_count} heading-delimited section(s) exceeding "
+                    f"{cfg.max_section_bpe_tokens} {BPE_ENCODING_NAME} BPE tokens "
+                    f"(max {max_section_bpe_tokens} tokens); split monolithic sections with subheadings "
+                    "to fit standard RAG chunk windows."
+                ),
+            )
+        )
+    if (
+        subheading_count > 0
+        and heading_anchor_coverage is not None
+        and heading_anchor_coverage < cfg.min_heading_anchor_coverage
+    ):
+        unanchored_count = subheading_count - anchored_subheading_count
+        findings.append(
+            ContentStructureFinding(
+                code="missing_heading_anchors",
+                severity="warning",
+                message=(
+                    f"{unanchored_count} of {subheading_count} subheading(s) (h2-h6) lack fragment "
+                    f"anchor IDs ({round(heading_anchor_coverage * 100)}% coverage, "
+                    f"target >= {round(cfg.min_heading_anchor_coverage * 100)}%); add stable id attributes "
+                    "for deep-linked AI passage citations."
+                ),
+            )
+        )
+    if empty_heading_id_count > 0:
+        findings.append(
+            ContentStructureFinding(
+                code="empty_heading_id",
+                severity="warning",
+                message=(
+                    f"Found {empty_heading_id_count} primary heading(s) with an empty or "
+                    "whitespace-only id attribute."
+                ),
+            )
+        )
+    if duplicate_heading_ids:
+        preview_dups = ", ".join(duplicate_heading_ids[:MAX_OVERSIZED_SECTIONS_REPORTED])
+        findings.append(
+            ContentStructureFinding(
+                code="duplicate_heading_ids",
+                severity="warning",
+                message=(
+                    f"Found duplicate primary heading anchor ID(s): {preview_dups}; "
+                    "ensure every heading anchor ID is unique for reliable fragment citations."
+                ),
+            )
+        )
     if not has_title:
         findings.append(
             ContentStructureFinding(
@@ -830,6 +985,9 @@ def analyze_content_structure(
             total_heading_count=total_heading_count,
             words_per_heading=words_per_heading,
             max_words_per_heading=cfg.max_words_per_heading,
+            oversized_section_count=oversized_section_count,
+            max_section_bpe_tokens=max_section_bpe_tokens,
+            max_section_bpe_tokens_limit=cfg.max_section_bpe_tokens,
             is_gated=is_gated,
         ),
         "page_metadata": _score_page_metadata(
@@ -852,6 +1010,10 @@ def analyze_content_structure(
             cite_count=cite_count,
             external_citation_link_count=external_citation_link_count,
             code_block_count=code_block_count,
+            subheading_count=subheading_count,
+            heading_anchor_coverage=heading_anchor_coverage,
+            duplicate_heading_id_count=len(duplicate_heading_ids),
+            empty_heading_id_count=empty_heading_id_count,
         ),
     }
     chunkability_score = sum(score_breakdown.values())
@@ -912,4 +1074,15 @@ def analyze_content_structure(
         data_nosnippet_word_ratio=data_nosnippet_word_ratio,
         iframe_count=iframe_count,
         primary_iframe_count=primary_iframe_count,
+        primary_bpe_token_count=primary_bpe_token_count,
+        section_count=section_count,
+        max_section_bpe_tokens=max_section_bpe_tokens,
+        avg_section_bpe_tokens=avg_section_bpe_tokens,
+        oversized_section_count=oversized_section_count,
+        oversized_sections=oversized_sections,
+        subheading_count=subheading_count,
+        anchored_subheading_count=anchored_subheading_count,
+        heading_anchor_coverage=heading_anchor_coverage,
+        empty_heading_id_count=empty_heading_id_count,
+        duplicate_heading_ids=duplicate_heading_ids,
     )

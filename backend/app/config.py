@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     max_paragraph_words: int = 150
     max_words_per_heading: int = 300
     min_words_for_heading_density: int = 300
+    max_section_bpe_tokens: int = 512
+    min_heading_anchor_coverage: float = 0.8
     primary_js_word_ratio: float = 0.5
     spa_shell_max_primary_words: int = 20
     parity_internal_link_error_delta: int = 1

@@ -363,6 +363,13 @@ class ContentStructureFinding(BaseModel):
     message: str
 
 
+class OversizedSectionInfo(BaseModel):
+    heading: str = ""
+    level: int = 0
+    heading_id: str | None = None
+    token_count: int = 0
+
+
 class ContentStructureReport(BaseModel):
     landmarks: dict[str, int]
     has_primary_landmark: bool
@@ -415,6 +422,17 @@ class ContentStructureReport(BaseModel):
     data_nosnippet_word_ratio: float = 0.0
     iframe_count: int = 0
     primary_iframe_count: int = 0
+    primary_bpe_token_count: int = 0
+    section_count: int = 0
+    max_section_bpe_tokens: int = 0
+    avg_section_bpe_tokens: float | None = None
+    oversized_section_count: int = 0
+    oversized_sections: list[OversizedSectionInfo] = Field(default_factory=list)
+    subheading_count: int = 0
+    anchored_subheading_count: int = 0
+    heading_anchor_coverage: float | None = None
+    empty_heading_id_count: int = 0
+    duplicate_heading_ids: list[str] = Field(default_factory=list)
 
 
 class HreflangLink(BaseModel):
