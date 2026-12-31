@@ -4346,6 +4346,132 @@ def test_check_javascript_counts_serialized_open_shadow_dom_words_and_headings(m
     assert report.js_reliant is True
 
 
+def test_check_javascript_excludes_computed_hidden_marker_in_light_and_shadow_dom(monkeypatch):
+    from app.dom_snapshot import COMPUTED_HIDDEN_ATTR
+
+    raw_html = (
+        "<html><body><main><h1>Docs</h1><p>Visible raw content.</p></main></body></html>"
+    )
+    rendered_html = (
+        "<html><body><main>"
+        "<h1>Docs</h1>"
+        "<p>Visible raw content.</p>"
+        f'<div class="tab-inactive" {COMPUTED_HIDDEN_ATTR}="true">'
+        "<h2>Hidden Tab Heading</h2><p>Stylesheet hidden tab words.</p>"
+        "</div>"
+        '<my-widget><template shadowrootmode="open">'
+        "<p>Visible shadow words.</p>"
+        f'<div class="s-hidden" {COMPUTED_HIDDEN_ATTR}="true"><p>Hidden shadow words.</p></div>'
+        "</template></my-widget>"
+        "</main></body></html>"
+    )
+
+    async def fake_render(url: str) -> str:
+        return rendered_html
+
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    report, _ = asyncio.run(check_javascript("https://example.com/docs", raw_html))
+
+    assert "getComputedStyle" in auditor._SERIALIZE_DOM_WITH_SHADOW_JS
+    assert COMPUTED_HIDDEN_ATTR in auditor._SERIALIZE_DOM_WITH_SHADOW_JS
+    # Visible rendered primary words: Docs(1) + Visible raw content(3) + Visible shadow words(3) = 7
+    assert report.rendered_primary_word_count == 7
+    assert report.rendered_primary_heading_count == 1
+    assert report.primary_heading_parity is True
+
+
+def test_playwright_serialization_marks_stylesheet_hidden_light_and_shadow_dom():
+    import shutil
+    from playwright.async_api import async_playwright
+    from app.dom_snapshot import COMPUTED_HIDDEN_ATTR, build_dom_snapshot
+
+    chrome_path = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+    if not chrome_path:
+        pytest.skip("No local Chrome/Chromium binary available for live Playwright serialization test")
+
+    html = """<!doctype html>
+    <html>
+      <head>
+        <style>
+          .css-none { display: none; }
+          .css-vis-hidden { visibility: hidden; }
+          .sr-only {
+            position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+            overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+          }
+        </style>
+      </head>
+      <body>
+        <main>
+          <h1>Rendered Page</h1>
+          <p>Visible primary copy.</p>
+          <span class="sr-only">Accessible helper label</span>
+          <div class="css-none"><p>Hidden stylesheet tab text.</p></div>
+          <div class="css-vis-hidden"><p>Visibility hidden box text.</p></div>
+          <x-panel id="panel"></x-panel>
+        </main>
+        <script>
+          const host = document.getElementById("panel");
+          const shadow = host.attachShadow({ mode: "open" });
+          shadow.innerHTML = `
+            <style>.sh-none { display: none; } .sh-vis { visibility: hidden; }</style>
+            <p>Visible shadow copy.</p>
+            <div class="sh-none"><p>Hidden shadow display none.</p></div>
+            <div class="sh-vis"><p>Hidden shadow visibility hidden.</p></div>
+          `;
+        </script>
+      </body>
+    </html>
+    """
+
+    async def _run() -> tuple[str, int, int, str]:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                executable_path=chrome_path,
+                headless=True,
+                args=["--no-sandbox"],
+            )
+            try:
+                page = await browser.new_page()
+                await page.set_content(html, wait_until="load")
+                serialized = await page.evaluate(auditor._SERIALIZE_DOM_WITH_SHADOW_JS)
+                leftover_light = await page.evaluate(
+                    f'document.querySelectorAll("[{COMPUTED_HIDDEN_ATTR}]").length'
+                )
+                leftover_shadow = await page.evaluate(
+                    f'document.getElementById("panel").shadowRoot.querySelectorAll("[{COMPUTED_HIDDEN_ATTR}]").length'
+                )
+                # Also exercise fallback serializeNode path when getHTML is absent
+                fallback_script = (
+                    "() => { const orig = Element.prototype.getHTML; "
+                    "try { delete Element.prototype.getHTML; return ("
+                    + auditor._SERIALIZE_DOM_WITH_SHADOW_JS
+                    + ")(); } finally { Element.prototype.getHTML = orig; } }"
+                )
+                fallback_serialized = await page.evaluate(fallback_script)
+                return serialized, leftover_light, leftover_shadow, fallback_serialized
+            finally:
+                await browser.close()
+
+    serialized, leftover_light, leftover_shadow, fallback_serialized = asyncio.run(_run())
+
+    assert leftover_light == 0
+    assert leftover_shadow == 0
+    for output in (serialized, fallback_serialized):
+        assert COMPUTED_HIDDEN_ATTR in output
+        snap = build_dom_snapshot(output)
+        # Rendered Page(2) + Visible primary copy(3) + Accessible helper label(3) + Visible shadow copy(3) = 11
+        assert snap.primary_word_count == 11
+        assert snap.hidden_primary_element_count == 4
+        assert snap.hidden_primary_word_count == 16
+        assert "Accessible helper label" in snap.primary_text
+        assert "Visible shadow copy." in snap.primary_text
+        assert "Hidden stylesheet tab text" not in snap.primary_text
+        assert "Visibility hidden box text" not in snap.primary_text
+        assert "Hidden shadow display none" not in snap.primary_text
+        assert "Hidden shadow visibility hidden" not in snap.primary_text
+
+
 def test_decode_response_text_skips_lossy_decoding_for_binary_media_types():
     pdf_bytes = b"%PDF-1.7\n\xff\xfe\xfd\x00binary payload"
     pdf_response = httpx.Response(

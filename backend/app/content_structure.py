@@ -447,13 +447,29 @@ def analyze_content_structure(
             for caption in table.find_all("caption")
         )
     )
+    primary_details = snapshot.iter_primary_elements("details")
     faq_count = sum(
         1
-        for details in snapshot.iter_primary_elements("details")
+        for details in primary_details
         if any(
-            not is_excluded_node(summary, excluded_tags=primary_excluded)
+            not is_excluded_node(
+                summary,
+                excluded_tags=primary_excluded,
+                exclude_modal_overlays=True,
+            )
             for summary in details.find_all("summary")
         )
+    )
+    open_details_count = sum(1 for details in primary_details if details.has_attr("open"))
+    collapsed_details = [details for details in primary_details if not details.has_attr("open")]
+    collapsed_details_count = len(collapsed_details)
+    collapsed_details_word_count = sum(
+        count_visible_words(
+            details,
+            primary_excluded | {"summary"},
+            exclude_modal_overlays=True,
+        )
+        for details in collapsed_details
     )
 
     total_word_count = snapshot.total_word_count
@@ -643,6 +659,11 @@ def analyze_content_structure(
     )
     iframe_count = snapshot.iframe_count
     primary_iframe_count = snapshot.primary_iframe_count
+    hidden_element_count = snapshot.hidden_element_count
+    hidden_primary_element_count = snapshot.hidden_primary_element_count
+    hidden_primary_word_count = snapshot.hidden_primary_word_count
+    modal_overlay_count = snapshot.modal_overlay_count
+    modal_overlay_word_count = snapshot.modal_overlay_word_count
 
     findings: list[ContentStructureFinding] = []
     if not has_primary_landmark:
@@ -959,6 +980,45 @@ def analyze_content_structure(
                     ),
                 )
             )
+    if hidden_primary_word_count >= cfg.hidden_primary_words_warning_threshold:
+        findings.append(
+            ContentStructureFinding(
+                code="hidden_primary_content",
+                severity="warning",
+                message=(
+                    f"Found {hidden_primary_word_count} hidden primary word(s) across "
+                    f"{hidden_primary_element_count} hidden element(s) (e.g., inactive tabs, "
+                    "CSS-hidden panels, or inert subtrees) that may be missed by AI retrievers."
+                ),
+            )
+        )
+    if (
+        collapsed_details_count >= cfg.collapsed_details_warning_threshold
+        or collapsed_details_word_count >= cfg.collapsed_details_words_warning_threshold
+    ):
+        findings.append(
+            ContentStructureFinding(
+                code="collapsed_disclosures",
+                severity="warning",
+                message=(
+                    f"Found {collapsed_details_count} collapsed <details> disclosure(s) containing "
+                    f"{collapsed_details_word_count} hidden word(s); consider expanding key FAQ or "
+                    "documentation answers so crawlers see them immediately."
+                ),
+            )
+        )
+    if modal_overlay_count >= cfg.modal_overlay_warning_threshold:
+        findings.append(
+            ContentStructureFinding(
+                code="modal_overlay_pollution",
+                severity="warning",
+                message=(
+                    f"Found {modal_overlay_count} visible modal/dialog overlay(s) contributing "
+                    f"{modal_overlay_word_count} boilerplate word(s); ensure consent banners or "
+                    "dialogs do not obscure primary content."
+                ),
+            )
+        )
 
     score_breakdown = {
         "semantic_structure": _score_semantic_structure(
@@ -1085,4 +1145,12 @@ def analyze_content_structure(
         heading_anchor_coverage=heading_anchor_coverage,
         empty_heading_id_count=empty_heading_id_count,
         duplicate_heading_ids=duplicate_heading_ids,
+        hidden_element_count=hidden_element_count,
+        hidden_primary_element_count=hidden_primary_element_count,
+        hidden_primary_word_count=hidden_primary_word_count,
+        open_details_count=open_details_count,
+        collapsed_details_count=collapsed_details_count,
+        collapsed_details_word_count=collapsed_details_word_count,
+        modal_overlay_count=modal_overlay_count,
+        modal_overlay_word_count=modal_overlay_word_count,
     )
