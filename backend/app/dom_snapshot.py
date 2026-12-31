@@ -31,6 +31,30 @@ class HeadMetadata:
 
 
 @dataclass(frozen=True)
+class HeadingInfo:
+    level: int
+    text: str
+    heading_id: str | None = None
+    has_empty_id: bool = False
+    section_id: str | None = None
+    nested_anchor_id: str | None = None
+
+    @property
+    def effective_anchor_id(self) -> str | None:
+        return self.heading_id or self.section_id or self.nested_anchor_id
+
+    @property
+    def has_anchor(self) -> bool:
+        return self.effective_anchor_id is not None
+
+
+@dataclass(frozen=True)
+class PrimarySection:
+    heading: HeadingInfo | None
+    text: str
+
+
+@dataclass(frozen=True)
 class DOMSnapshot:
     soup: BeautifulSoup
     head_metadata: HeadMetadata
@@ -50,6 +74,9 @@ class DOMSnapshot:
     hydration_frameworks: tuple[str, ...] = ()
     hydration_markers: tuple[str, ...] = ()
     empty_spa_shell_ids: tuple[str, ...] = ()
+    primary_heading_details: tuple[HeadingInfo, ...] = ()
+    primary_sections: tuple[PrimarySection, ...] = ()
+    primary_text: str = ""
 
     @property
     def primary_excluded_tags(self) -> frozenset[str]:
@@ -331,6 +358,145 @@ def _is_descendant_of_any(node: Tag, ancestors: set[int]) -> bool:
     return any(id(parent) in ancestors for parent in node.parents)
 
 
+def _extract_heading_id(tag: Tag) -> tuple[str | None, bool]:
+    """Return (cleaned_id, has_empty_id) for a heading tag's id attribute."""
+    if tag.attrs is None or not tag.has_attr("id"):
+        return None, False
+    raw_id = tag.get("id")
+    if isinstance(raw_id, str):
+        cleaned = raw_id.strip()
+        if cleaned:
+            return cleaned, False
+    return None, True
+
+
+def _extract_enclosing_section_id(
+    heading: Tag,
+    root: Tag | BeautifulSoup,
+    claimed_section_nodes: set[int],
+) -> str | None:
+    """Return the nearest enclosing <section id=...> within root, claimed once per section."""
+    for parent in heading.parents:
+        if parent is root:
+            break
+        if isinstance(parent, Tag) and parent.name == "section":
+            node_id = id(parent)
+            if node_id in claimed_section_nodes:
+                return None
+            claimed_section_nodes.add(node_id)
+            if parent.attrs is not None and parent.has_attr("id"):
+                raw_id = parent.get("id")
+                if isinstance(raw_id, str):
+                    cleaned = raw_id.strip()
+                    if cleaned:
+                        return cleaned
+            return None
+    return None
+
+
+def _extract_nested_anchor_id(
+    heading: Tag,
+    excluded_tags: frozenset[str],
+) -> str | None:
+    """Return an anchor target ID from a visible nested <a> inside heading."""
+    for anchor in heading.find_all("a"):
+        if anchor.attrs is None or is_excluded_node(anchor, excluded_tags=excluded_tags):
+            continue
+        for attr in ("id", "name"):
+            raw_val = anchor.get(attr)
+            if isinstance(raw_val, str):
+                cleaned = raw_val.strip()
+                if cleaned:
+                    return cleaned
+        raw_href = anchor.get("href")
+        if isinstance(raw_href, str):
+            cleaned_href = raw_href.strip()
+            if cleaned_href.startswith("#") and len(cleaned_href) > 1:
+                fragment = cleaned_href[1:].strip()
+                if fragment:
+                    return fragment
+    return None
+
+
+def _extract_headings_and_sections(
+    roots: Iterable[Tag | BeautifulSoup],
+    excluded_tags: frozenset[str],
+) -> tuple[tuple[tuple[int, str], ...], tuple[HeadingInfo, ...], tuple[PrimarySection, ...], str]:
+    """Extract primary headings, structured anchor metadata, and heading-delimited sections."""
+    heading_tag_set = frozenset(HEADING_TAGS)
+    primary_headings: list[tuple[int, str]] = []
+    primary_heading_details: list[HeadingInfo] = []
+    primary_sections: list[PrimarySection] = []
+    all_text_parts: list[str] = []
+
+    current_heading: HeadingInfo | None = None
+    current_parts: list[str] = []
+    claimed_section_nodes: set[int] = set()
+    processed_heading_nodes: set[int] = set()
+
+    def _flush_section() -> None:
+        if current_heading is not None or current_parts:
+            primary_sections.append(
+                PrimarySection(
+                    heading=current_heading,
+                    text=" ".join(current_parts),
+                )
+            )
+
+    for root in roots:
+        if isinstance(root, Tag) and is_excluded_node(root, excluded_tags=excluded_tags):
+            continue
+        for node in root.descendants:
+            if isinstance(node, Tag) and node.name in heading_tag_set:
+                if is_excluded_node(node, excluded_tags=excluded_tags):
+                    continue
+                if _is_descendant_of_any(node, processed_heading_nodes):
+                    continue
+                text = get_visible_text(node, excluded_tags)
+                if not text:
+                    continue
+                level = int(node.name[1])
+                heading_id, has_empty_id = _extract_heading_id(node)
+                section_id = _extract_enclosing_section_id(node, root, claimed_section_nodes)
+                nested_anchor_id = _extract_nested_anchor_id(node, excluded_tags)
+                info = HeadingInfo(
+                    level=level,
+                    text=text,
+                    heading_id=heading_id,
+                    has_empty_id=has_empty_id,
+                    section_id=section_id,
+                    nested_anchor_id=nested_anchor_id,
+                )
+                processed_heading_nodes.add(id(node))
+                primary_headings.append((level, text))
+                primary_heading_details.append(info)
+
+                _flush_section()
+                current_heading = info
+                current_parts = [text]
+                all_text_parts.append(text)
+                continue
+
+            if type(node) is not NavigableString:
+                continue
+            if is_excluded_node(node, excluded_tags=excluded_tags):
+                continue
+            if any(id(parent) in processed_heading_nodes for parent in node.parents):
+                continue
+            text = str(node).strip()
+            if text:
+                current_parts.append(text)
+                all_text_parts.append(text)
+
+    _flush_section()
+    return (
+        tuple(primary_headings),
+        tuple(primary_heading_details),
+        tuple(primary_sections),
+        " ".join(all_text_parts),
+    )
+
+
 def build_dom_snapshot(raw_html: str) -> DOMSnapshot:
     """Parse HTML once into a normalized DOM snapshot with head metadata and scoped content."""
     soup = BeautifulSoup(raw_html or "", "html.parser")
@@ -371,18 +537,15 @@ def build_dom_snapshot(raw_html: str) -> DOMSnapshot:
     primary_excluded = (
         NON_CONTENT_TAGS if uses_primary_landmarks else (NON_CONTENT_TAGS | BOILERPLATE_TAGS)
     )
-    heading_roots: Iterable[Tag | BeautifulSoup] = (
+    heading_roots: tuple[Tag | BeautifulSoup, ...] = (
         primary_nodes if uses_primary_landmarks else (body_scope,)
     )
-    primary_headings: list[tuple[int, str]] = []
-    for root in heading_roots:
-        for heading in root.find_all(HEADING_TAGS):
-            if is_excluded_node(heading, excluded_tags=primary_excluded):
-                continue
-            text = get_visible_text(heading, primary_excluded)
-            if not text:
-                continue
-            primary_headings.append((int(heading.name[1]), text))
+    (
+        primary_headings,
+        primary_heading_details,
+        primary_sections,
+        primary_text,
+    ) = _extract_headings_and_sections(heading_roots, primary_excluded)
 
     data_nosnippet_element_count = _count_data_nosnippet_elements(body_scope)
     if uses_primary_landmarks:
@@ -420,7 +583,7 @@ def build_dom_snapshot(raw_html: str) -> DOMSnapshot:
         total_word_count=total_word_count,
         primary_word_count=primary_word_count,
         boilerplate_word_count=boilerplate_word_count,
-        primary_headings=tuple(primary_headings),
+        primary_headings=primary_headings,
         data_nosnippet_element_count=data_nosnippet_element_count,
         data_nosnippet_primary_word_count=data_nosnippet_primary_word_count,
         iframe_count=iframe_count,
@@ -428,4 +591,7 @@ def build_dom_snapshot(raw_html: str) -> DOMSnapshot:
         hydration_frameworks=hydration_frameworks,
         hydration_markers=hydration_markers,
         empty_spa_shell_ids=empty_spa_shell_ids,
+        primary_heading_details=primary_heading_details,
+        primary_sections=primary_sections,
+        primary_text=primary_text,
     )

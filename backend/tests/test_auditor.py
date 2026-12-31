@@ -952,7 +952,7 @@ def test_run_audit_returns_content_structure_when_rendering_unavailable(monkeypa
       <body>
         <main>
           <h1>Structured Page</h1>
-          <h2>Overview</h2>
+          <h2 id="overview">Overview</h2>
           <p>
             This page has clear semantic landmarks and readable content designed for reliable
             deterministic retrieval by AI answer engines and crawlers, with enough substantive

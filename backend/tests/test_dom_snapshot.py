@@ -307,4 +307,130 @@ def test_dom_snapshot_distinguishes_empty_and_populated_spa_shells():
     assert populated_snapshot.empty_spa_shell_ids == ()
 
 
+def test_dom_snapshot_extracts_heading_anchor_metadata_and_preserves_primary_headings():
+    html = """
+    <html>
+      <body>
+        <main>
+          <h1 id="page-title">Page Title</h1>
+          <h2 id="direct-id">Direct ID</h2>
+          <section id="section-anchor">
+            <h2>Section Anchored</h2>
+            <h3>Unanchored Nested Subheading</h3>
+          </section>
+          <h2><a id="nested-a-id"></a>Nested Anchor ID</h2>
+          <h2><a name="nested-a-name"></a>Nested Anchor Name</h2>
+          <h2><a href="#nested-fragment">#</a> Nested Fragment</h2>
+          <h2 id="   ">Empty Whitespace ID</h2>
+          <h2>No Anchor At All</h2>
+        </main>
+      </body>
+    </html>
+    """
+    snapshot = build_dom_snapshot(html)
+
+    assert snapshot.primary_headings == (
+        (1, "Page Title"),
+        (2, "Direct ID"),
+        (2, "Section Anchored"),
+        (3, "Unanchored Nested Subheading"),
+        (2, "Nested Anchor ID"),
+        (2, "Nested Anchor Name"),
+        (2, "# Nested Fragment"),
+        (2, "Empty Whitespace ID"),
+        (2, "No Anchor At All"),
+    )
+    details = snapshot.primary_heading_details
+    assert len(details) == 9
+
+    assert details[0].heading_id == "page-title"
+    assert details[0].has_empty_id is False
+    assert details[0].has_anchor is True
+
+    assert details[1].heading_id == "direct-id"
+    assert details[1].effective_anchor_id == "direct-id"
+
+    assert details[2].heading_id is None
+    assert details[2].section_id == "section-anchor"
+    assert details[2].effective_anchor_id == "section-anchor"
+    assert details[2].has_anchor is True
+
+    # Enclosing section id is claimed only by the first heading in that <section>
+    assert details[3].section_id is None
+    assert details[3].has_anchor is False
+
+    assert details[4].nested_anchor_id == "nested-a-id"
+    assert details[4].has_anchor is True
+
+    assert details[5].nested_anchor_id == "nested-a-name"
+    assert details[5].has_anchor is True
+
+    assert details[6].nested_anchor_id == "nested-fragment"
+    assert details[6].has_anchor is True
+
+    assert details[7].heading_id is None
+    assert details[7].has_empty_id is True
+    assert details[7].has_anchor is False
+
+    assert details[8].heading_id is None
+    assert details[8].has_empty_id is False
+    assert details[8].has_anchor is False
+
+
+def test_dom_snapshot_partitions_primary_sections_without_double_counting_nested_elements():
+    html = """
+    <html>
+      <body>
+        <header><nav>Boilerplate Nav</nav></header>
+        <main>
+          <p>Lead-in preamble text.</p>
+          <h1 id="intro">Introduction</h1>
+          <div>
+            <p>Nested <strong>bold <em>italic</em></strong> text.</p>
+            <ul>
+              <li><span>Item alpha</span></li>
+              <li>Item beta</li>
+            </ul>
+          </div>
+          <section id="specs">
+            <h2>Specifications</h2>
+            <table>
+              <thead><tr><th>Key</th><th>Value</th></tr></thead>
+              <tbody><tr><td>Tokens</td><td>512</td></tr></tbody>
+            </table>
+            <pre><code>def chunk(text): return text.split()</code></pre>
+            <div hidden><p>Hidden should not appear</p></div>
+          </section>
+        </main>
+        <footer>Footer boilerplate</footer>
+      </body>
+    </html>
+    """
+    snapshot = build_dom_snapshot(html)
+
+    assert len(snapshot.primary_sections) == 3
+
+    preamble, intro, specs = snapshot.primary_sections
+    assert preamble.heading is None
+    assert preamble.text == "Lead-in preamble text."
+
+    assert intro.heading is not None
+    assert intro.heading.level == 1
+    assert intro.heading.effective_anchor_id == "intro"
+    assert intro.text == "Introduction Nested bold italic text. Item alpha Item beta"
+    # Verify no double-counting of nested words
+    assert intro.text.count("italic") == 1
+    assert intro.text.count("alpha") == 1
+
+    assert specs.heading is not None
+    assert specs.heading.level == 2
+    assert specs.heading.effective_anchor_id == "specs"
+    assert "Key Value Tokens 512" in specs.text
+    assert "def chunk(text): return text.split()" in specs.text
+    assert "Hidden should not appear" not in specs.text
+    assert "Boilerplate Nav" not in snapshot.primary_text
+    assert "Footer boilerplate" not in snapshot.primary_text
+
+
+
 
