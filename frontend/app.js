@@ -2026,6 +2026,9 @@ function formatFilterStatus(filter, visibleCount) {
   if (filter === "passed") {
     return `Showing ${pluralize(visibleCount, "passed check")}.`;
   }
+  if (filter === "untested") {
+    return `Showing ${pluralize(visibleCount, "untested check")}.`;
+  }
   return `Showing all ${pluralize(visibleCount, "check")}.`;
 }
 
@@ -2125,7 +2128,7 @@ function createLiveRegionCoordinator({
 }
 
 function applyFilter(filter, doc = document) {
-  const normalizedFilter = ["all", "attention", "passed"].includes(filter) ? filter : "all";
+  const normalizedFilter = ["all", "attention", "passed", "untested"].includes(filter) ? filter : "all";
 
   if (typeof doc.querySelectorAll === "function") {
     const pills = doc.querySelectorAll("#filter-bar .filter-pill");
@@ -2182,7 +2185,8 @@ function renderReport(data, doc = document, registry = AUDIT_CATEGORY_REGISTRY) 
       }
       const evaluated = entry.evaluate(data);
       const card = entry.build(sectionData, { evaluated, data });
-      const filterStatus = card.state === "pass" ? "passed" : "attention";
+      const filterStatus =
+        evaluated === null ? "untested" : card.state === "pass" ? "passed" : "attention";
       return {
         entry,
         evaluated,
@@ -2203,6 +2207,7 @@ function renderReport(data, doc = document, registry = AUDIT_CATEGORY_REGISTRY) 
     .filter((value) => value !== null);
   const passed = evaluatedResults.filter(Boolean).length;
   const attention = evaluatedResults.length - passed;
+  const untested = outcomes.length - evaluatedResults.length;
   const score = evaluatedResults.length ? Math.round((passed / evaluatedResults.length) * 100) : 0;
 
   doc.querySelector("#score-value").textContent = score;
@@ -2212,6 +2217,10 @@ function renderReport(data, doc = document, registry = AUDIT_CATEGORY_REGISTRY) 
   scoreRing.setAttribute("aria-valuetext", `${score} out of 100`);
   doc.querySelector("#passed-count").textContent = passed;
   doc.querySelector("#attention-count").textContent = attention;
+  const untestedStat = doc.querySelector("#untested-stat");
+  const untestedCount = doc.querySelector("#untested-count");
+  if (untestedCount) untestedCount.textContent = untested;
+  if (untestedStat) untestedStat.hidden = untested === 0;
 
   const scoreTitle =
     score >= 75
@@ -2228,14 +2237,19 @@ function renderReport(data, doc = document, registry = AUDIT_CATEGORY_REGISTRY) 
 
   const totalCards = outcomes.length;
   const passedCardsCount = outcomes.filter((o) => o.card.filterStatus === "passed").length;
-  const attentionCardsCount = totalCards - passedCardsCount;
+  const untestedCardsCount = outcomes.filter((o) => o.card.filterStatus === "untested").length;
+  const attentionCardsCount = outcomes.filter((o) => o.card.filterStatus === "attention").length;
 
   const filterCountAll = doc.querySelector("#filter-count-all");
   const filterCountAttention = doc.querySelector("#filter-count-attention");
   const filterCountPassed = doc.querySelector("#filter-count-passed");
+  const filterCountUntested = doc.querySelector("#filter-count-untested");
+  const filterPillUntested = doc.querySelector("#filter-pill-untested");
   if (filterCountAll) filterCountAll.textContent = String(totalCards);
   if (filterCountAttention) filterCountAttention.textContent = String(attentionCardsCount);
   if (filterCountPassed) filterCountPassed.textContent = String(passedCardsCount);
+  if (filterCountUntested) filterCountUntested.textContent = String(untestedCardsCount);
+  if (filterPillUntested) filterPillUntested.hidden = untestedCardsCount === 0;
 
   const sectionsHtml = AUDIT_PILLARS.map((pillar) => {
     const pillarOutcomes = outcomes.filter((outcome) => outcome.entry.pillar === pillar.id);
