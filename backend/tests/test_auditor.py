@@ -162,6 +162,18 @@ def test_extract_schema_tracks_all_twelve_key_entities_and_required_properties()
         "VideoObject",
         "AudioObject",
         "MediaObject",
+        "LocalBusiness",
+        "Event",
+        "Course",
+        "ClaimReview",
+        "Recipe",
+        "QAPage",
+        "WebApplication",
+        "NewsMediaOrganization",
+        "Review",
+        "WebPage",
+        "ProfilePage",
+        "ItemList",
     }
     assert set(KEY_ENTITIES) == expected_entities
 
@@ -171,7 +183,7 @@ def test_extract_schema_tracks_all_twelve_key_entities_and_required_properties()
         "@context": "https://schema.org",
         "@graph": [
           {"@type": "Article", "headline": "GEO Guide", "author": {"@type": "Person", "name": "Ada"}, "datePublished": "2026-01-01"},
-          {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "What is GEO?"}]},
+          {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "What is GEO?", "acceptedAnswer": {"@type": "Answer", "text": "Generative Engine Optimization."}}]},
           {"@type": "Product", "name": "Widget"}
         ]
       }
@@ -224,7 +236,7 @@ def test_extract_schema_diffs_rendered_only_types():
     rendered_html = '''
       <html><body>
         <script type="application/ld+json">
-          {"@context": "https://schema.org", "@type": "Product", "name": "Widget", "offers": {"@type": "Offer", "price": "10"}}
+          {"@context": "https://schema.org", "@type": "Product", "name": "Widget", "offers": {"@type": "Offer", "price": "10", "priceCurrency": "USD"}}
         </script>
       </body></html>
     '''
