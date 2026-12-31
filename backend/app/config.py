@@ -10,8 +10,14 @@ class Settings(BaseSettings):
     user_agent: str = "GeoAuditBot/1.0"
     crawler_probe_agents: tuple[str, ...] = (
         "Googlebot",
+        "Bingbot",
+        "Applebot",
         "OAI-SearchBot",
+        "ChatGPT-User",
         "PerplexityBot",
+        "Perplexity-User",
+        "Claude-SearchBot",
+        "Claude-User",
         "ClaudeBot",
         "GPTBot",
     )
@@ -19,6 +25,7 @@ class Settings(BaseSettings):
     crawler_probe_timeout_seconds: float = 4.0
     crawler_probe_max_redirect_hops: int = 5
     crawler_probe_min_body_size_ratio: float = 0.5
+    robots_max_crawl_delay_seconds: float = 10.0
     min_content_density: float = 0.3
     min_primary_words: int = 50
     max_paragraph_words: int = 150

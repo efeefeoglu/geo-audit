@@ -45,6 +45,7 @@ AI_AGENT_CATEGORIES: dict[str, Literal["search", "training"]] = {
     "Amazonbot": "search",
     "Googlebot": "search",
     "Bingbot": "search",
+    "Applebot": "search",
     "DuckAssistBot": "search",
     "MistralAI-User": "search",
     "Meta-ExternalFetcher": "search",

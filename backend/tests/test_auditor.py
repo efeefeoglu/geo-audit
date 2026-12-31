@@ -2274,27 +2274,57 @@ def test_check_robots_uses_robots_txt_parser_without_protego(monkeypatch):
 
 
 def test_check_robots_rfc9309_4xx_and_5xx_status_codes():
-    async def _fetch_status(code: int):
+    async def _fetch_status(code: int, *, headers: dict[str, str] | None = None, text: str | None = None):
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(code, text=f"Status {code}")
+            return httpx.Response(code, headers=headers or {}, text=text if text is not None else f"Status {code}")
 
         async with _mock_client(handler) as client:
             return await check_robots(client, "https://example.com/docs/guide")
 
     async def _run():
-        results_4xx = [await _fetch_status(code) for code in (401, 403, 404, 410)]
+        results_missing = [await _fetch_status(code) for code in (404, 410)]
+        r403_cf = await _fetch_status(
+            403,
+            headers={"cf-mitigated": "challenge", "server": "cloudflare"},
+            text="<html><title>Just a moment...</title><body>Enable JavaScript and cookies to continue cloudflare</body></html>",
+        )
+        r403_generic = await _fetch_status(403, headers={"server": "nginx"}, text="Forbidden")
+        r429 = await _fetch_status(429, headers={"retry-after": "60"}, text="Too Many Requests")
         results_5xx = [await _fetch_status(code) for code in (500, 502, 503)]
-        return results_4xx, results_5xx
+        return results_missing, r403_cf, r403_generic, r429, results_5xx
 
-    results_4xx, results_5xx = asyncio.run(_run())
+    results_missing, r403_cf, r403_generic, r429, results_5xx = asyncio.run(_run())
 
-    for report in results_4xx:
+    for report in results_missing:
         assert report.found is False
         assert report.passed is True
         assert report.search_passed is True
         assert report.training_passed is True
+        assert report.waf_detected is False
+        assert report.waf_barriers == []
         assert report.error is None
         assert all(rule.status == "allowed" for rule in report.agents)
+
+    for report in (r403_cf, r403_generic):
+        assert report.found is False
+        assert report.passed is False
+        assert report.search_passed is False
+        assert report.training_passed is False
+        assert report.waf_detected is True
+        assert len(report.waf_barriers) >= 1
+        assert report.error is not None
+        assert all(rule.status == "blocked" for rule in report.agents)
+        assert any(f.code == "robots_waf_blocked" and f.severity == "error" for f in report.findings)
+
+    assert any(b.provider == "cloudflare" for b in r403_cf.waf_barriers)
+
+    assert r429.found is False
+    assert r429.passed is False
+    assert r429.search_passed is False
+    assert r429.training_passed is False
+    assert r429.error is not None and "429" in r429.error
+    assert all(rule.status == "blocked" for rule in r429.agents)
+    assert any(f.code == "robots_rate_limited" and f.severity == "error" for f in r429.findings)
 
     for code, report in zip((500, 502, 503), results_5xx, strict=True):
         assert report.found is False
@@ -2305,7 +2335,53 @@ def test_check_robots_rfc9309_4xx_and_5xx_status_codes():
         assert all(rule.status == "blocked" for rule in report.agents)
 
 
-def test_check_robots_over_512_kib_and_crawl_delay_reporting():
+def test_check_robots_rejects_http_200_waf_interstitial_and_flags_html_soft_404():
+    waf_html = (
+        "<!DOCTYPE html><html><head><title>Just a moment...</title></head>"
+        "<body><script src='/cdn-cgi/challenge-platform/scripts/jsd/main.js'></script>"
+        "<p>Enable JavaScript and cookies to continue</p></body></html>"
+    )
+    soft_404_html = "<!DOCTYPE html><html><head><title>Page Not Found</title></head><body><h1>404</h1></body></html>"
+
+    async def _run():
+        async with _mock_client(
+            lambda req: httpx.Response(200, headers={"content-type": "text/html; charset=utf-8"}, text=waf_html)
+        ) as c_waf:
+            r_waf = await check_robots(c_waf, "https://example.com/docs/guide")
+
+        async with _mock_client(
+            lambda req: httpx.Response(200, headers={"content-type": "text/html"}, text=soft_404_html)
+        ) as c_soft:
+            r_soft_html_ct = await check_robots(c_soft, "https://example.com/docs/guide")
+
+        async with _mock_client(
+            lambda req: httpx.Response(200, headers={"content-type": "text/plain"}, text=soft_404_html)
+        ) as c_soft_plain:
+            r_soft_plain_ct = await check_robots(c_soft_plain, "https://example.com/docs/guide")
+
+        return r_waf, r_soft_html_ct, r_soft_plain_ct
+
+    r_waf, r_soft_html_ct, r_soft_plain_ct = asyncio.run(_run())
+
+    assert r_waf.found is False
+    assert r_waf.passed is False
+    assert r_waf.search_passed is False
+    assert r_waf.training_passed is False
+    assert r_waf.waf_detected is True
+    assert len(r_waf.waf_barriers) >= 1
+    assert r_waf.error is not None
+    assert all(rule.status == "blocked" for rule in r_waf.agents)
+    assert any(f.code == "robots_waf_interstitial" and f.severity == "error" for f in r_waf.findings)
+
+    for report in (r_soft_html_ct, r_soft_plain_ct):
+        assert report.found is False
+        assert not (report.found and report.passed)
+        assert report.waf_detected is False
+        assert report.error is None
+        assert any(f.code == "robots_html_soft_404" and f.severity == "warning" for f in report.findings)
+
+
+def test_check_robots_over_512_kib_and_crawl_delay_reporting(monkeypatch):
     from app.robots_parser import MAX_ROBOTS_BYTES
 
     header = (
@@ -2320,7 +2396,8 @@ def test_check_robots_over_512_kib_and_crawl_delay_reporting():
     repetitions = (MAX_ROBOTS_BYTES // len(padding_line.encode("utf-8"))) + 5
     # Rule after 512 KiB must be ignored consistently by the single parser
     robots_txt = header + (padding_line * repetitions) + "User-agent: *\nDisallow: /docs/\n"
-    assert len(robots_txt.encode("utf-8")) > MAX_ROBOTS_BYTES
+    expected_bytes = len(robots_txt.encode("utf-8"))
+    assert expected_bytes > MAX_ROBOTS_BYTES
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text=robots_txt)
@@ -2331,8 +2408,23 @@ def test_check_robots_over_512_kib_and_crawl_delay_reporting():
 
     report = asyncio.run(_run())
     assert report.found is True
+    assert report.truncated is True
+    assert report.byte_length == expected_bytes
     assert report.crawl_delay == 3.0
     assert report.crawl_delays == {"*": 3.0, "GPTBot": 15.0}
+
+    finding_codes = {(f.code, f.severity, f.target) for f in report.findings}
+    assert ("robots_truncated", "warning", "https://example.com/robots.txt") in finding_codes
+    assert ("robots_excessive_crawl_delay", "warning", "GPTBot") in finding_codes
+    assert ("robots_excessive_crawl_delay", "warning", "*") not in finding_codes
+
+    # Configurable threshold on Settings lowers the warning bar
+    monkeypatch.setattr(auditor.settings, "robots_max_crawl_delay_seconds", 2.0)
+    stricter_report = asyncio.run(_run())
+    stricter_targets = {
+        f.target for f in stricter_report.findings if f.code == "robots_excessive_crawl_delay"
+    }
+    assert stricter_targets == {"*", "GPTBot"}
 
     by_agent = {rule.agent: rule for rule in report.agents}
     assert by_agent["OAI-SearchBot"].status == "allowed"

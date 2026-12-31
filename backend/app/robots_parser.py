@@ -154,8 +154,18 @@ class RobotsTxtParser:
         self._group_display_names: dict[str, str] = {}
         self._crawl_delays: dict[str, float] = {}
         self._sitemaps: list[str] = []
+        self._byte_length: int = 0
+        self._truncated: bool = False
         if content:
             self.parse(content)
+
+    @property
+    def byte_length(self) -> int:
+        return self._byte_length
+
+    @property
+    def truncated(self) -> bool:
+        return self._truncated
 
     @property
     def sitemaps(self) -> list[str]:
@@ -183,7 +193,9 @@ class RobotsTxtParser:
         self._sitemaps.clear()
 
         raw_bytes = content.encode("utf-8", errors="replace")
-        if len(raw_bytes) > MAX_ROBOTS_BYTES:
+        self._byte_length = len(raw_bytes)
+        self._truncated = self._byte_length > MAX_ROBOTS_BYTES
+        if self._truncated:
             content = raw_bytes[:MAX_ROBOTS_BYTES].decode("utf-8", errors="ignore")
 
         if content.startswith("\ufeff"):
