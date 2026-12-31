@@ -541,6 +541,19 @@ class MarkdownParityReport(BaseModel):
     is_empty: bool = False
     is_html_disguised: bool = False
     severely_truncated: bool = False
+    is_bloated: bool = False
+    actual_markdown_tokens: int | None = None
+    html_tokens: int | None = None
+    token_reduction_ratio: float | None = None
+    html_table_count: int = 0
+    markdown_table_count: int = 0
+    table_retention_ratio: float | None = None
+    html_code_block_count: int = 0
+    markdown_code_block_count: int = 0
+    code_block_retention_ratio: float | None = None
+    html_link_count: int = 0
+    markdown_link_count: int = 0
+    link_retention_ratio: float | None = None
     passed: bool = False
     issues: list[str] = Field(default_factory=list)
 
@@ -570,13 +583,19 @@ class MarkdownDeliveryReport(BaseModel):
     vary_accept: bool = False
     html_vary_accept: bool | None = None
     markdown_tokens: int | None = None
+    actual_markdown_tokens: int | None = None
+    html_tokens: int | None = None
+    token_reduction_ratio: float | None = None
+    token_encoding: str | None = None
+    token_header_drift: bool = False
+    token_header_drift_ratio: float | None = None
     byte_length: int | None = None
     truncated: bool = False
     alternate_links: list[MarkdownAlternateLink] = Field(default_factory=list)
     parity: MarkdownParityReport | None = None
     alternate_verifications: list[MarkdownAlternateVerification] = Field(default_factory=list)
     deep_verification_performed: bool = False
-    delivery_mode: Literal["negotiated", "alternate", "both", "none"] = "none"
+    delivery_mode: Literal["negotiated", "alternate", "both", "direct", "none"] = "none"
     negotiated_passed: bool = False
     alternate_passed: bool = False
     passed: bool = False
