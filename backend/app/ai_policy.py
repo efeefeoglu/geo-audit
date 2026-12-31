@@ -4,7 +4,7 @@ import json
 import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Literal, NamedTuple
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -341,6 +341,42 @@ def parse_content_signals_from_robots(
     return directives, malformed
 
 
+def _split_rfc8941_dictionary(raw: str) -> tuple[list[str], bool]:
+    """Split an RFC 8941 Structured Field Dictionary on top-level commas.
+
+    Respects double-quoted string parameter values and backslash escapes
+    (RFC 8941 Section 3.3.3). Returns ``(parts, has_unclosed_quote)``.
+    """
+    parts: list[str] = []
+    current: list[str] = []
+    in_quotes = False
+    escaped = False
+
+    for ch in raw:
+        if escaped:
+            current.append(ch)
+            escaped = False
+            continue
+        if in_quotes:
+            current.append(ch)
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quotes = False
+            continue
+        if ch == '"':
+            in_quotes = True
+            current.append(ch)
+        elif ch == ",":
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+
+    parts.append("".join(current))
+    return parts, (in_quotes or escaped)
+
+
 def parse_content_usage_value(
     raw_value: str,
 ) -> tuple[dict[str, Literal["y", "n"]], list[str]]:
@@ -352,17 +388,23 @@ def parse_content_usage_value(
     if not stripped:
         return preferences, ["Empty Content-Usage directive"]
 
-    for part in stripped.split(","):
+    parts, has_unclosed_quote = _split_rfc8941_dictionary(stripped)
+    last_idx = len(parts) - 1
+
+    for idx, part in enumerate(parts):
         entry = part.strip()
         if not entry:
             malformed.append(f"Empty Content-Usage segment in '{stripped}'")
+            continue
+        if idx == last_idx and has_unclosed_quote:
+            malformed.append(entry)
             continue
         if "=" not in entry:
             malformed.append(entry)
             continue
         raw_key, raw_val = entry.split("=", 1)
         key = raw_key.strip().lower()
-        # Strip optional RFC 8941 Structured Field parameters (e.g. ';foo=bar')
+        # Strip optional RFC 8941 Structured Field parameters (e.g. ';foo="a,b"')
         val_bare = raw_val.split(";", 1)[0].strip().lower()
         if key not in VALID_CONTENT_USAGE_KEYS or val_bare not in VALID_CONTENT_USAGE_VALUES:
             malformed.append(entry)
@@ -931,43 +973,58 @@ def parse_tdmrep_json(
     )
 
 
+_DIMENSION_LABELS: dict[str, str] = {
+    "search": "search",
+    "ai_train": "AI training",
+    "ai_input": "AI input",
+}
+
+
+class _PolicyVote(NamedTuple):
+    layer: str
+    display: str
+    scope: Literal["agent", "global"]
+    detail: str
+
+
+def _layer_sort_key(layer: str) -> tuple[int, str]:
+    if layer == "robots.txt":
+        return (0, layer)
+    if layer.startswith("page_directive:"):
+        return (1, layer)
+    if layer.startswith("content_usage:"):
+        return (2, layer)
+    if layer.startswith("content_signal:"):
+        return (3, layer)
+    if layer == "ai.txt":
+        return (4, layer)
+    if layer == "tdm" or layer.startswith("tdm:"):
+        return (5, layer)
+    return (6, layer)
+
+
 def _detect_policy_conflicts(
     *,
-    content_signals: list[ContentSignalDirective],
+    content_signals: list[ContentSignalDirective] | None = None,
     content_usage: list[ContentUsageDirective] | None = None,
     ai_txt_file: AITxtReport | None = None,
     tdm_signals: list[TDMSignal],
-    effective_tdm: Literal["reserved", "not_reserved", "not_declared"],
-    robots_report: RobotsReport | None,
+    effective_tdm: Literal["reserved", "not_reserved", "not_declared"] = "not_declared",
+    tdm_reservation_source: Literal["http_header", "html_meta", "tdmrep_json"] | None = None,
+    robots_report: RobotsReport | None = None,
     now: datetime | None = None,
+    reconciled_conflicts: list[PolicyConflict] | None = None,
 ) -> list[PolicyConflict]:
+    """Assemble deduplicated report-level policy conflicts from global TDM layer mismatches and reconciled agent votes."""
     conflicts: list[PolicyConflict] = []
     seen_messages: set[str] = set()
-    usage_directives = list(content_usage) if content_usage else []
 
     def _add_conflict(layers: list[str], message: str) -> None:
         if message not in seen_messages:
             seen_messages.add(message)
             conflicts.append(PolicyConflict(layers=layers, message=message))
 
-    # Precompute per-category robots.txt statuses strictly from robots.txt agent rules
-    # (excluding WAF barriers and aggregate pass flags so single-bot blocks and WAFs
-    # do not trigger false conflicts against wildcard/global usage declarations).
-    agents_by_lower: dict[str, AgentRule] = {}
-    training_all_allowed = False
-    training_all_blocked = False
-    search_all_allowed = False
-    search_all_blocked = False
-    if robots_report is not None and robots_report.found and robots_report.agents:
-        agents_by_lower = {rule.agent.lower(): rule for rule in robots_report.agents}
-        training_agents = [rule for rule in robots_report.agents if rule.category == "training"]
-        search_agents = [rule for rule in robots_report.agents if rule.category == "search"]
-        training_all_allowed = bool(training_agents) and all(rule.status == "allowed" for rule in training_agents)
-        training_all_blocked = bool(training_agents) and all(rule.status == "blocked" for rule in training_agents)
-        search_all_allowed = bool(search_agents) and all(rule.status == "allowed" for rule in search_agents)
-        search_all_blocked = bool(search_agents) and all(rule.status == "blocked" for rule in search_agents)
-
-    # 1. Conflicts between W3C TDM layers (http_header vs html_meta vs tdmrep_json)
+    # 1. Global conflicts between W3C TDM layers (http_header vs html_meta vs tdmrep_json)
     declared_tdm = [sig for sig in tdm_signals if sig.reservation is not None]
     for i in range(len(declared_tdm)):
         for j in range(i + 1, len(declared_tdm)):
@@ -982,373 +1039,84 @@ def _detect_policy_conflicts(
                     ),
                 )
 
-    # 2. Conflicts between HTTP header Content-Signal and robots.txt Content-Signal
-    header_cs = [cs for cs in content_signals if cs.source == "http_header"]
-    robots_cs = [cs for cs in content_signals if cs.source == "robots.txt"]
-    if header_cs and robots_cs:
-        header_signals = header_cs[0].signals
-        for rcs in robots_cs:
-            for key, header_val in header_signals.items():
-                robots_val = rcs.signals.get(key)
-                if robots_val is not None and robots_val != header_val:
-                    agent_label = rcs.user_agent or "*"
-                    _add_conflict(
-                        ["content_signal:http_header", "content_signal:robots.txt"],
-                        (
-                            f"Content-Signal conflict for '{key}': HTTP header declares '{header_val}' "
-                            f"while robots.txt ({agent_label}) declares '{robots_val}'."
-                        ),
-                    )
+    # 2. Conflicts derived from unified per-agent policy reconciliation
+    if reconciled_conflicts is None:
+        _, reconciled_conflicts = _reconcile_agent_policies_with_conflicts(
+            robots_report=robots_report,
+            content_signals=list(content_signals) if content_signals else [],
+            effective_tdm=effective_tdm,
+            tdm_reservation_source=tdm_reservation_source,
+            content_usage=content_usage,
+            ai_txt_file=ai_txt_file,
+            now=now,
+        )
 
-    # 2b. Conflicts between HTTP header Content-Usage and robots.txt Content-Usage
-    header_cu = [cu for cu in usage_directives if cu.source == "http_header"]
-    robots_cu = [cu for cu in usage_directives if cu.source == "robots.txt"]
-    if header_cu and robots_cu:
-        header_cu_dims = _content_usage_prefs_to_dimensions(header_cu[0].preferences)
-        for rcu in robots_cu:
-            robots_cu_dims = _content_usage_prefs_to_dimensions(rcu.preferences)
-            for dim, header_val in header_cu_dims.items():
-                robots_val = robots_cu_dims.get(dim)
-                if robots_val is not None and robots_val != header_val:
-                    agent_label = rcu.user_agent or "*"
-                    _add_conflict(
-                        ["content_usage:http_header", "content_usage:robots.txt"],
-                        (
-                            f"Content-Usage conflict for '{dim}': HTTP header declares '{header_val}' "
-                            f"while robots.txt ({agent_label}) declares '{robots_val}'."
-                        ),
-                    )
-
-    # 2c. Conflicts between Content-Usage and Content-Signal
-    for cu in usage_directives:
-        cu_dims = _content_usage_prefs_to_dimensions(cu.preferences)
-        cu_layer = f"content_usage:{cu.source}"
-        for cs in content_signals:
-            if (
-                cu.user_agent
-                and cu.user_agent != "*"
-                and cs.user_agent
-                and cs.user_agent != "*"
-                and cu.user_agent.lower() != cs.user_agent.lower()
-            ):
-                continue
-            cs_layer = f"content_signal:{cs.source}"
-            for cs_key, dim in _CONTENT_SIGNAL_TO_DIMENSION.items():
-                cs_val = cs.signals.get(cs_key)
-                cu_val = cu_dims.get(dim)
-                if cs_val is None or cu_val is None:
-                    continue
-                if (cs_val == "yes" and cu_val == "n") or (cs_val == "no" and cu_val == "y"):
-                    _add_conflict(
-                        [cu_layer, cs_layer],
-                        (
-                            f"Content-Usage ({cu.source}) declares {dim}='{cu_val}', "
-                            f"but Content-Signal ({cs.source}) declares {cs_key}={cs_val}."
-                        ),
-                    )
-
-    # 3. Conflicts between robots.txt crawler rules and Content-Signal directives (per-agent)
-    if robots_report is not None and robots_report.found:
-        for cs in content_signals:
-            layer_name = f"content_signal:{cs.source}"
-            agent_scope = cs.user_agent
-            if agent_scope and agent_scope != "*":
-                matched_agent = agents_by_lower.get(agent_scope.lower())
-                if matched_agent is not None:
-                    ai_train = cs.signals.get("ai-train")
-                    if matched_agent.category == "training" and ai_train is not None:
-                        if matched_agent.status == "blocked" and ai_train == "yes":
-                            _add_conflict(
-                                ["robots.txt", layer_name],
-                                (
-                                    f"robots.txt blocks {matched_agent.agent}, but Content-Signal "
-                                    f"({cs.source}, {agent_scope}) declares ai-train=yes."
-                                ),
-                            )
-                        elif matched_agent.status == "allowed" and ai_train == "no":
-                            _add_conflict(
-                                ["robots.txt", layer_name],
-                                (
-                                    f"robots.txt allows {matched_agent.agent}, but Content-Signal "
-                                    f"({cs.source}, {agent_scope}) declares ai-train=no."
-                                ),
-                            )
-                    search_sig = cs.signals.get("search")
-                    if matched_agent.category == "search" and search_sig is not None:
-                        if matched_agent.status == "blocked" and search_sig == "yes":
-                            _add_conflict(
-                                ["robots.txt", layer_name],
-                                (
-                                    f"robots.txt blocks {matched_agent.agent}, but Content-Signal "
-                                    f"({cs.source}, {agent_scope}) declares search=yes."
-                                ),
-                            )
-                        elif matched_agent.status == "allowed" and search_sig == "no":
-                            _add_conflict(
-                                ["robots.txt", layer_name],
-                                (
-                                    f"robots.txt allows {matched_agent.agent}, but Content-Signal "
-                                    f"({cs.source}, {agent_scope}) declares search=no."
-                                ),
-                            )
-            else:
-                ai_train = cs.signals.get("ai-train")
-                if ai_train == "yes" and training_all_blocked:
-                    _add_conflict(
-                        ["robots.txt", layer_name],
-                        (
-                            f"robots.txt blocks AI training crawlers, but Content-Signal "
-                            f"({cs.source}) declares ai-train=yes."
-                        ),
-                    )
-                elif ai_train == "no" and training_all_allowed:
-                    _add_conflict(
-                        ["robots.txt", layer_name],
-                        (
-                            f"robots.txt allows AI training crawlers, but Content-Signal "
-                            f"({cs.source}) declares ai-train=no."
-                        ),
-                    )
-                search_sig = cs.signals.get("search")
-                if search_sig == "yes" and search_all_blocked:
-                    _add_conflict(
-                        ["robots.txt", layer_name],
-                        (
-                            f"robots.txt blocks AI search crawlers, but Content-Signal "
-                            f"({cs.source}) declares search=yes."
-                        ),
-                    )
-                elif search_sig == "no" and search_all_allowed:
-                    _add_conflict(
-                        ["robots.txt", layer_name],
-                        (
-                            f"robots.txt allows AI search crawlers, but Content-Signal "
-                            f"({cs.source}) declares search=no."
-                        ),
-                    )
-
-        # 3b. Conflicts between robots.txt crawler rules and Content-Usage directives (per-agent)
-        for cu in usage_directives:
-            layer_name = f"content_usage:{cu.source}"
-            cu_dims = _content_usage_prefs_to_dimensions(cu.preferences)
-            agent_scope = cu.user_agent
-            if agent_scope and agent_scope != "*":
-                matched_agent = agents_by_lower.get(agent_scope.lower())
-                if matched_agent is not None:
-                    cu_train = cu_dims.get("ai_train")
-                    if matched_agent.category == "training" and cu_train is not None:
-                        if matched_agent.status == "blocked" and cu_train == "y":
-                            _add_conflict(
-                                ["robots.txt", layer_name],
-                                (
-                                    f"robots.txt blocks {matched_agent.agent}, but Content-Usage "
-                                    f"({cu.source}, {agent_scope}) allows AI training."
-                                ),
-                            )
-                        elif matched_agent.status == "allowed" and cu_train == "n":
-                            _add_conflict(
-                                ["robots.txt", layer_name],
-                                (
-                                    f"robots.txt allows {matched_agent.agent}, but Content-Usage "
-                                    f"({cu.source}, {agent_scope}) disallows AI training."
-                                ),
-                            )
-                    cu_search = cu_dims.get("search")
-                    if matched_agent.category == "search" and cu_search is not None:
-                        if matched_agent.status == "blocked" and cu_search == "y":
-                            _add_conflict(
-                                ["robots.txt", layer_name],
-                                (
-                                    f"robots.txt blocks {matched_agent.agent}, but Content-Usage "
-                                    f"({cu.source}, {agent_scope}) allows search."
-                                ),
-                            )
-                        elif matched_agent.status == "allowed" and cu_search == "n":
-                            _add_conflict(
-                                ["robots.txt", layer_name],
-                                (
-                                    f"robots.txt allows {matched_agent.agent}, but Content-Usage "
-                                    f"({cu.source}, {agent_scope}) disallows search."
-                                ),
-                            )
-            else:
-                cu_train = cu_dims.get("ai_train")
-                if cu_train == "y" and training_all_blocked:
-                    _add_conflict(
-                        ["robots.txt", layer_name],
-                        (
-                            f"robots.txt blocks AI training crawlers, but Content-Usage "
-                            f"({cu.source}) allows AI training."
-                        ),
-                    )
-                elif cu_train == "n" and training_all_allowed:
-                    _add_conflict(
-                        ["robots.txt", layer_name],
-                        (
-                            f"robots.txt allows AI training crawlers, but Content-Usage "
-                            f"({cu.source}) disallows AI training."
-                        ),
-                    )
-                cu_search = cu_dims.get("search")
-                if cu_search == "y" and search_all_blocked:
-                    _add_conflict(
-                        ["robots.txt", layer_name],
-                        (
-                            f"robots.txt blocks AI search crawlers, but Content-Usage "
-                            f"({cu.source}) allows search."
-                        ),
-                    )
-                elif cu_search == "n" and search_all_allowed:
-                    _add_conflict(
-                        ["robots.txt", layer_name],
-                        (
-                            f"robots.txt allows AI search crawlers, but Content-Usage "
-                            f"({cu.source}) disallows search."
-                        ),
-                    )
-
-    # 4. Conflicts between robots.txt training rules and effective W3C TDM reservation (per-agent)
-    if robots_report is not None and robots_report.found and effective_tdm != "not_declared":
-        if effective_tdm == "reserved" and training_all_allowed:
-            _add_conflict(
-                ["robots.txt", "tdm"],
-                "robots.txt allows AI training crawlers, but W3C TDM reserves TDM rights (TDM-Reservation: 1).",
-            )
-        elif effective_tdm == "not_reserved" and training_all_blocked:
-            _add_conflict(
-                ["robots.txt", "tdm"],
-                "robots.txt blocks AI training crawlers, but W3C TDM declares TDM is not reserved (TDM-Reservation: 0).",
-            )
-
-    # 5. Conflicts between Content-Signal / Content-Usage ai_train and effective W3C TDM reservation
-    if effective_tdm != "not_declared":
-        for cs in content_signals:
-            ai_train = cs.signals.get("ai-train")
-            if ai_train is None:
-                continue
-            layer_name = f"content_signal:{cs.source}"
-            if ai_train == "yes" and effective_tdm == "reserved":
-                _add_conflict(
-                    [layer_name, "tdm"],
-                    (
-                        f"Content-Signal ({cs.source}) declares ai-train=yes, "
-                        "but W3C TDM reserves TDM rights (TDM-Reservation: 1)."
-                    ),
-                )
-            elif ai_train == "no" and effective_tdm == "not_reserved":
-                _add_conflict(
-                    [layer_name, "tdm"],
-                    (
-                        f"Content-Signal ({cs.source}) declares ai-train=no, "
-                        "but W3C TDM declares TDM is not reserved (TDM-Reservation: 0)."
-                    ),
-                )
-
-        for cu in usage_directives:
-            cu_train = _content_usage_prefs_to_dimensions(cu.preferences).get("ai_train")
-            if cu_train is None:
-                continue
-            layer_name = f"content_usage:{cu.source}"
-            if cu_train == "y" and effective_tdm == "reserved":
-                _add_conflict(
-                    [layer_name, "tdm"],
-                    (
-                        f"Content-Usage ({cu.source}) allows AI training, "
-                        "but W3C TDM reserves TDM rights (TDM-Reservation: 1)."
-                    ),
-                )
-            elif cu_train == "n" and effective_tdm == "not_reserved":
-                _add_conflict(
-                    [layer_name, "tdm"],
-                    (
-                        f"Content-Usage ({cu.source}) disallows AI training, "
-                        "but W3C TDM declares TDM is not reserved (TDM-Reservation: 0)."
-                    ),
-                )
-
-    # 5b. Conflicts involving /ai.txt usage preferences against W3C TDM
-    if ai_txt_file is not None and ai_txt_file.found and ai_txt_file.valid and effective_tdm != "not_declared":
-        wildcard_usage = ai_txt_file.usage_preferences.get("*", {})
-        ai_txt_train = wildcard_usage.get("ai_train")
-        if ai_txt_train == "allowed" and effective_tdm == "reserved":
-            _add_conflict(
-                ["ai.txt", "tdm"],
-                "ai.txt allows AI training, but W3C TDM reserves TDM rights (TDM-Reservation: 1).",
-            )
-        elif ai_txt_train == "blocked" and effective_tdm == "not_reserved":
-            _add_conflict(
-                ["ai.txt", "tdm"],
-                "ai.txt disallows AI training, but W3C TDM declares TDM is not reserved (TDM-Reservation: 0).",
-            )
-
-    # 6. Conflicts involving page-level directives (x-robots-tag / <meta>) vs Content-Signal, Content-Usage, and W3C TDM
-    page_directives: list[PageDirective] = list(robots_report.page_directives) if robots_report is not None else []
-    for directive in page_directives:
-        blocked_dims = page_directive_blocked_dimensions(directive, now=now)
-        if not blocked_dims:
-            continue
-        pd_layer = f"page_directive:{directive.source}"
-        target_label = f" ({directive.target})" if directive.target else ""
-        directive_label = format_page_directive_token(directive)
-
-        for cs in content_signals:
-            if (
-                directive.target
-                and cs.user_agent
-                and cs.user_agent != "*"
-                and directive.target.lower() != cs.user_agent.lower()
-            ):
-                continue
-            cs_layer = f"content_signal:{cs.source}"
-            for cs_key, dim in _CONTENT_SIGNAL_TO_DIMENSION.items():
-                if dim in blocked_dims and cs.signals.get(cs_key) == "yes":
-                    _add_conflict(
-                        [pd_layer, cs_layer],
-                        (
-                            f"{directive.source}{target_label} declares '{directive_label}', "
-                            f"but Content-Signal ({cs.source}) declares {cs_key}=yes."
-                        ),
-                    )
-
-        for cu in usage_directives:
-            if (
-                directive.target
-                and cu.user_agent
-                and cu.user_agent != "*"
-                and directive.target.lower() != cu.user_agent.lower()
-            ):
-                continue
-            cu_layer = f"content_usage:{cu.source}"
-            cu_dims = _content_usage_prefs_to_dimensions(cu.preferences)
-            for dim in blocked_dims:
-                if cu_dims.get(dim) == "y":
-                    _add_conflict(
-                        [pd_layer, cu_layer],
-                        (
-                            f"{directive.source}{target_label} declares '{directive_label}', "
-                            f"but Content-Usage ({cu.source}) allows {dim}."
-                        ),
-                    )
-
-        if "ai_train" in blocked_dims and effective_tdm == "not_reserved":
-            target_is_training_or_global = (
-                directive.target is None
-                or AI_AGENT_CATEGORIES.get(directive.target) == "training"
-                or any(
-                    name.lower() == directive.target.lower() and cat == "training"
-                    for name, cat in AI_AGENT_CATEGORIES.items()
-                )
-            )
-            if target_is_training_or_global:
-                _add_conflict(
-                    [pd_layer, "tdm"],
-                    (
-                        f"{directive.source}{target_label} declares '{directive_label}', "
-                        "but W3C TDM declares TDM is not reserved (TDM-Reservation: 0)."
-                    ),
-                )
+    for conflict in reconciled_conflicts:
+        _add_conflict(conflict.layers, conflict.message)
 
     return conflicts
+
+
+def _resolve_agent_content_signals_detailed(
+    agent: str,
+    content_signals: list[ContentSignalDirective],
+) -> tuple[
+    dict[str, tuple[Literal["yes", "no"], str, Literal["agent", "global"]]],
+    list[str],
+    list[PolicyConflict],
+]:
+    """Resolve effective Content-Signal values for a single agent with RFC 9309 group selection.
+
+    Precedence: http_header > robots.txt (exact agent) > robots.txt (*).
+    An exact matching User-agent group supersedes '*' without merging wildcard signals.
+    """
+    agent_lower = agent.lower()
+    wildcard_robots: dict[str, Literal["yes", "no"]] = {}
+    exact_robots: dict[str, Literal["yes", "no"]] = {}
+    has_exact_robots = False
+    header_vals: dict[str, Literal["yes", "no"]] = {}
+
+    for cs in content_signals:
+        if cs.source == "http_header":
+            header_vals.update(cs.signals)
+        elif cs.source == "robots.txt":
+            if cs.user_agent == "*":
+                wildcard_robots.update(cs.signals)
+            elif cs.user_agent and cs.user_agent.lower() == agent_lower:
+                has_exact_robots = True
+                exact_robots.update(cs.signals)
+
+    robots_effective: dict[str, Literal["yes", "no"]] = (
+        exact_robots if has_exact_robots else wildcard_robots
+    )
+    robots_scope: Literal["agent", "global"] = "agent" if has_exact_robots else "global"
+    robots_label = agent if has_exact_robots else "*"
+
+    resolved: dict[str, tuple[Literal["yes", "no"], str, Literal["agent", "global"]]] = {}
+    agent_conflicts: list[str] = []
+    report_conflicts: list[PolicyConflict] = []
+
+    for key in ("search", "ai-train", "ai-input"):
+        if key in header_vals:
+            resolved[key] = (header_vals[key], "content_signal:http_header", "global")
+            if key in robots_effective and robots_effective[key] != header_vals[key]:
+                agent_conflicts.append(
+                    f"Content-Signal conflict for '{key}': HTTP header declares '{header_vals[key]}' "
+                    f"while robots.txt declares '{robots_effective[key]}'."
+                )
+                report_conflicts.append(
+                    PolicyConflict(
+                        layers=["content_signal:http_header", "content_signal:robots.txt"],
+                        message=(
+                            f"Content-Signal conflict for '{key}': HTTP header declares '{header_vals[key]}' "
+                            f"while robots.txt ({robots_label}) declares '{robots_effective[key]}'."
+                        ),
+                    )
+                )
+        elif key in robots_effective:
+            resolved[key] = (robots_effective[key], "content_signal:robots.txt", robots_scope)
+
+    return resolved, agent_conflicts, report_conflicts
 
 
 def _resolve_agent_content_signals(
@@ -1360,36 +1128,85 @@ def _resolve_agent_content_signals(
     Precedence: http_header > robots.txt (exact agent) > robots.txt (*).
     Returns (resolved_by_key, per_agent_conflicts).
     """
+    detailed, agent_conflicts, _ = _resolve_agent_content_signals_detailed(agent, content_signals)
+    resolved: dict[str, tuple[Literal["yes", "no"], str]] = {
+        key: (val, layer) for key, (val, layer, _) in detailed.items()
+    }
+    return resolved, agent_conflicts
+
+
+def _resolve_agent_content_usage_detailed(
+    agent: str,
+    content_usage: list[ContentUsageDirective],
+) -> tuple[
+    dict[str, tuple[Literal["y", "n"], str, Literal["agent", "global"]]],
+    list[str],
+    list[PolicyConflict],
+]:
+    """Resolve effective IETF Content-Usage dimensions for a single agent.
+
+    Precedence: http_header > robots.txt (exact agent) > robots.txt (*).
+    Within the selected robots.txt User-agent group, matching directives are applied in
+    ascending path-length order so the longest matching path wins.
+    """
     agent_lower = agent.lower()
-    wildcard_robots: dict[str, Literal["yes", "no"]] = {}
-    exact_robots: dict[str, Literal["yes", "no"]] = {}
-    header_vals: dict[str, Literal["yes", "no"]] = {}
+    wildcard_directives: list[ContentUsageDirective] = []
+    exact_directives: list[ContentUsageDirective] = []
+    header_prefs: dict[str, Literal["y", "n"]] = {}
 
-    for cs in content_signals:
-        if cs.source == "http_header":
-            header_vals.update(cs.signals)
-        elif cs.source == "robots.txt":
-            if cs.user_agent == "*":
-                wildcard_robots.update(cs.signals)
-            elif cs.user_agent and cs.user_agent.lower() == agent_lower:
-                exact_robots.update(cs.signals)
+    for cu in content_usage:
+        if cu.source == "http_header":
+            header_prefs.update(cu.preferences)
+        elif cu.source == "robots.txt":
+            if cu.user_agent == "*":
+                wildcard_directives.append(cu)
+            elif cu.user_agent and cu.user_agent.lower() == agent_lower:
+                exact_directives.append(cu)
 
-    robots_effective: dict[str, Literal["yes", "no"]] = {**wildcard_robots, **exact_robots}
-    resolved: dict[str, tuple[Literal["yes", "no"], str]] = {}
-    conflicts: list[str] = []
+    has_exact_robots = bool(exact_directives)
+    selected_robots = exact_directives if has_exact_robots else wildcard_directives
+    prefs_by_path: dict[str | None, dict[str, Literal["y", "n"]]] = {}
+    for cu in selected_robots:
+        if cu.path not in prefs_by_path:
+            prefs_by_path[cu.path] = {}
+        prefs_by_path[cu.path].update(cu.preferences)
 
-    for key in ("search", "ai-train", "ai-input"):
-        if key in header_vals:
-            resolved[key] = (header_vals[key], "content_signal:http_header")
-            if key in robots_effective and robots_effective[key] != header_vals[key]:
-                conflicts.append(
-                    f"Content-Signal conflict for '{key}': HTTP header declares '{header_vals[key]}' "
-                    f"while robots.txt declares '{robots_effective[key]}'."
+    robots_dims: dict[str, Literal["y", "n"]] = {}
+    for _, prefs in sorted(
+        prefs_by_path.items(),
+        key=lambda item: len(item[0]) if item[0] else 0,
+    ):
+        robots_dims.update(_content_usage_prefs_to_dimensions(prefs))
+
+    header_dims = _content_usage_prefs_to_dimensions(header_prefs)
+    robots_scope: Literal["agent", "global"] = "agent" if has_exact_robots else "global"
+    robots_label = agent if has_exact_robots else "*"
+
+    resolved: dict[str, tuple[Literal["y", "n"], str, Literal["agent", "global"]]] = {}
+    agent_conflicts: list[str] = []
+    report_conflicts: list[PolicyConflict] = []
+
+    for dim in ("search", "ai_train", "ai_input"):
+        if dim in header_dims:
+            resolved[dim] = (header_dims[dim], "content_usage:http_header", "global")
+            if dim in robots_dims and robots_dims[dim] != header_dims[dim]:
+                agent_conflicts.append(
+                    f"Content-Usage conflict for '{dim}': HTTP header declares '{header_dims[dim]}' "
+                    f"while robots.txt declares '{robots_dims[dim]}'."
                 )
-        elif key in robots_effective:
-            resolved[key] = (robots_effective[key], "content_signal:robots.txt")
+                report_conflicts.append(
+                    PolicyConflict(
+                        layers=["content_usage:http_header", "content_usage:robots.txt"],
+                        message=(
+                            f"Content-Usage conflict for '{dim}': HTTP header declares '{header_dims[dim]}' "
+                            f"while robots.txt ({robots_label}) declares '{robots_dims[dim]}'."
+                        ),
+                    )
+                )
+        elif dim in robots_dims:
+            resolved[dim] = (robots_dims[dim], "content_usage:robots.txt", robots_scope)
 
-    return resolved, conflicts
+    return resolved, agent_conflicts, report_conflicts
 
 
 def _resolve_agent_content_usage(
@@ -1400,40 +1217,14 @@ def _resolve_agent_content_usage(
 
     Precedence: http_header > robots.txt (exact agent) > robots.txt (*).
     """
-    agent_lower = agent.lower()
-    wildcard_prefs: dict[str, Literal["y", "n"]] = {}
-    exact_prefs: dict[str, Literal["y", "n"]] = {}
-    header_prefs: dict[str, Literal["y", "n"]] = {}
-
-    for cu in content_usage:
-        if cu.source == "http_header":
-            header_prefs.update(cu.preferences)
-        elif cu.source == "robots.txt":
-            if cu.user_agent == "*":
-                wildcard_prefs.update(cu.preferences)
-            elif cu.user_agent and cu.user_agent.lower() == agent_lower:
-                exact_prefs.update(cu.preferences)
-
-    robots_dims = _content_usage_prefs_to_dimensions({**wildcard_prefs, **exact_prefs})
-    header_dims = _content_usage_prefs_to_dimensions(header_prefs)
-    resolved: dict[str, tuple[Literal["y", "n"], str]] = {}
-    conflicts: list[str] = []
-
-    for dim in ("search", "ai_train", "ai_input"):
-        if dim in header_dims:
-            resolved[dim] = (header_dims[dim], "content_usage:http_header")
-            if dim in robots_dims and robots_dims[dim] != header_dims[dim]:
-                conflicts.append(
-                    f"Content-Usage conflict for '{dim}': HTTP header declares '{header_dims[dim]}' "
-                    f"while robots.txt declares '{robots_dims[dim]}'."
-                )
-        elif dim in robots_dims:
-            resolved[dim] = (robots_dims[dim], "content_usage:robots.txt")
-
-    return resolved, conflicts
+    detailed, agent_conflicts, _ = _resolve_agent_content_usage_detailed(agent, content_usage)
+    resolved: dict[str, tuple[Literal["y", "n"], str]] = {
+        dim: (val, layer) for dim, (val, layer, _) in detailed.items()
+    }
+    return resolved, agent_conflicts
 
 
-def reconcile_agent_policies(
+def _reconcile_agent_policies_with_conflicts(
     *,
     robots_report: RobotsReport | None,
     content_signals: list[ContentSignalDirective],
@@ -1442,8 +1233,8 @@ def reconcile_agent_policies(
     content_usage: list[ContentUsageDirective] | None = None,
     ai_txt_file: AITxtReport | None = None,
     now: datetime | None = None,
-) -> list[AgentEffectivePolicy]:
-    """Deterministically reconcile robots.txt, page directives, Content-Signal, Content-Usage, ai.txt, and W3C TDMRep per agent."""
+) -> tuple[list[AgentEffectivePolicy], list[PolicyConflict]]:
+    """Deterministically reconcile all policy layers per agent and derive deduplicated report-level conflicts."""
     if robots_report is not None and robots_report.agents:
         agent_rules = list(robots_report.agents)
     else:
@@ -1460,8 +1251,36 @@ def reconcile_agent_policies(
         if ai_txt_valid and ai_txt_file is not None
         else {}
     )
+    ai_txt_exact_rule_agents: set[str] = (
+        {r.user_agent.lower() for r in ai_txt_file.rules if r.user_agent != "*"}
+        if ai_txt_valid and ai_txt_file is not None
+        else set()
+    )
+
+    # Precompute category-wide robots.txt statuses strictly from robots.txt agent rules
+    # (excluding WAF barriers and aggregate pass flags so single-bot blocks and WAFs
+    # do not trigger false conflicts against wildcard/global usage declarations).
+    training_all_allowed = False
+    training_all_blocked = False
+    search_all_allowed = False
+    search_all_blocked = False
+    if robots_found and robots_report is not None and robots_report.agents:
+        training_agents = [r for r in robots_report.agents if r.category == "training"]
+        search_agents = [r for r in robots_report.agents if r.category == "search"]
+        training_all_allowed = bool(training_agents) and all(r.status == "allowed" for r in training_agents)
+        training_all_blocked = bool(training_agents) and all(r.status == "blocked" for r in training_agents)
+        search_all_allowed = bool(search_agents) and all(r.status == "allowed" for r in search_agents)
+        search_all_blocked = bool(search_agents) and all(r.status == "blocked" for r in search_agents)
 
     policies: list[AgentEffectivePolicy] = []
+    report_conflicts: list[PolicyConflict] = []
+    seen_report_messages: set[str] = set()
+
+    def _add_report_conflict(layers: list[str], message: str) -> None:
+        if message not in seen_report_messages:
+            seen_report_messages.add(message)
+            report_conflicts.append(PolicyConflict(layers=layers, message=message))
+
     for rule in agent_rules:
         agent = rule.agent
         agent_lower = agent.lower()
@@ -1480,19 +1299,19 @@ def reconcile_agent_policies(
         if robots_report is not None and (robots_found or crawl != "unknown"):
             _add_source("robots.txt")
 
-        # Track explicit allow/block votes per dimension: (layer, reason)
-        allows: dict[str, list[str]] = {"search": [], "ai_train": [], "ai_input": []}
-        blocks: dict[str, list[str]] = {"search": [], "ai_train": [], "ai_input": []}
+        # Track structured allow/block votes per dimension
+        allows: dict[str, list[_PolicyVote]] = {"search": [], "ai_train": [], "ai_input": []}
+        blocks: dict[str, list[_PolicyVote]] = {"search": [], "ai_train": [], "ai_input": []}
 
         # 1. robots.txt crawl rule
         if crawl == "blocked":
             for dim in ("search", "ai_train", "ai_input"):
-                blocks[dim].append("robots.txt")
+                blocks[dim].append(_PolicyVote("robots.txt", "robots.txt", "agent", "blocks"))
         elif crawl == "allowed" and robots_found:
             if rule.category == "search":
-                allows["search"].append("robots.txt")
+                allows["search"].append(_PolicyVote("robots.txt", "robots.txt", "agent", "allows"))
             elif rule.category == "training":
-                allows["ai_train"].append("robots.txt")
+                allows["ai_train"].append(_PolicyVote("robots.txt", "robots.txt", "agent", "allows"))
 
         # 2. Page directives (x-robots-tag and <meta>)
         for directive in page_directives:
@@ -1504,79 +1323,232 @@ def reconcile_agent_policies(
             layer = f"page_directive:{directive.source}"
             _add_source(layer)
             directive_label = format_page_directive_token(directive)
+            pd_scope: Literal["agent", "global"] = "agent" if directive.target is not None else "global"
+            target_label = f" ({directive.target})" if directive.target else ""
+            pd_detail = f"{directive.source}{target_label} declares '{directive_label}'"
+            pd_display = f"{directive.source} ({directive_label})"
             for dim in blocked_dims:
-                blocks[dim].append(f"{directive.source} ({directive_label})")
+                blocks[dim].append(_PolicyVote(layer, pd_display, pd_scope, pd_detail))
 
         # 3. Content-Signal (http_header > robots.txt exact > robots.txt *)
-        cs_resolved, cs_conflicts = _resolve_agent_content_signals(agent, content_signals)
-        for msg in cs_conflicts:
+        cs_resolved, cs_agent_conflicts, cs_report_conflicts = _resolve_agent_content_signals_detailed(
+            agent, content_signals
+        )
+        for msg in cs_agent_conflicts:
             _add_agent_conflict(msg)
-        for cs_key, (val, layer) in cs_resolved.items():
+        for rc in cs_report_conflicts:
+            _add_report_conflict(rc.layers, rc.message)
+        for cs_key, (val, layer, cs_scope) in cs_resolved.items():
             dim = _CONTENT_SIGNAL_TO_DIMENSION[cs_key]
             _add_source(layer)
+            cs_source = layer.split(":", 1)[1]
+            scope_suffix = f", {agent}" if cs_scope == "agent" else ""
+            cs_detail = f"Content-Signal ({cs_source}{scope_suffix}) declares {cs_key}={val}"
+            vote = _PolicyVote(layer, layer, cs_scope, cs_detail)
             if val == "no":
-                blocks[dim].append(layer)
+                blocks[dim].append(vote)
             else:
-                allows[dim].append(layer)
+                allows[dim].append(vote)
 
         # 4. IETF Content-Usage (http_header > robots.txt exact > robots.txt *)
-        cu_resolved, cu_conflicts = _resolve_agent_content_usage(agent, usage_directives)
-        for msg in cu_conflicts:
+        cu_resolved, cu_agent_conflicts, cu_report_conflicts = _resolve_agent_content_usage_detailed(
+            agent, usage_directives
+        )
+        for msg in cu_agent_conflicts:
             _add_agent_conflict(msg)
-        for dim, (val, layer) in cu_resolved.items():
+        for rc in cu_report_conflicts:
+            _add_report_conflict(rc.layers, rc.message)
+        for dim, (val, layer, cu_scope) in cu_resolved.items():
             _add_source(layer)
+            cu_source = layer.split(":", 1)[1]
+            scope_suffix = f", {agent}" if cu_scope == "agent" else ""
+            dim_label = _DIMENSION_LABELS[dim]
+            verb = "allows" if val == "y" else "disallows"
+            cu_detail = f"Content-Usage ({cu_source}{scope_suffix}) {verb} {dim_label}"
+            vote = _PolicyVote(layer, layer, cu_scope, cu_detail)
             if val == "n":
-                blocks[dim].append(layer)
+                blocks[dim].append(vote)
             else:
-                allows[dim].append(layer)
+                allows[dim].append(vote)
 
         # 5. /ai.txt agent and usage rules
         if ai_txt_valid and ai_txt_file is not None:
             ai_txt_agent_status = ai_txt_file.matched_agents.get(agent)
+            ai_txt_rule_scope: Literal["agent", "global"] = (
+                "agent" if agent_lower in ai_txt_exact_rule_agents else "global"
+            )
+            ai_txt_rule_label = f"ai.txt ({agent})" if ai_txt_rule_scope == "agent" else "ai.txt"
             if ai_txt_agent_status == "blocked":
                 _add_source("ai.txt")
                 for dim in ("search", "ai_train", "ai_input"):
-                    blocks[dim].append("ai.txt")
+                    blocks[dim].append(
+                        _PolicyVote(
+                            "ai.txt",
+                            "ai.txt",
+                            ai_txt_rule_scope,
+                            f"{ai_txt_rule_label} blocks {_DIMENSION_LABELS[dim]}",
+                        )
+                    )
             elif ai_txt_agent_status == "allowed":
                 _add_source("ai.txt")
                 if rule.category == "search":
-                    allows["search"].append("ai.txt")
+                    allows["search"].append(
+                        _PolicyVote(
+                            "ai.txt",
+                            "ai.txt",
+                            ai_txt_rule_scope,
+                            f"{ai_txt_rule_label} allows search",
+                        )
+                    )
                 elif rule.category == "training":
-                    allows["ai_train"].append("ai.txt")
+                    allows["ai_train"].append(
+                        _PolicyVote(
+                            "ai.txt",
+                            "ai.txt",
+                            ai_txt_rule_scope,
+                            f"{ai_txt_rule_label} allows AI training",
+                        )
+                    )
 
-            ai_txt_effective_usage: dict[str, Literal["allowed", "blocked"]] = {
-                **ai_txt_usage_by_lower.get("*", {}),
-                **ai_txt_usage_by_lower.get(agent_lower, {}),
-            }
+            # Follow RFC 9309 group selection for /ai.txt usage preferences:
+            # exact agent usage overrides '*'; agents with an exact path rule group
+            # do not inherit conflicting wildcard usage preferences.
+            if agent_lower in ai_txt_usage_by_lower:
+                ai_txt_effective_usage = ai_txt_usage_by_lower[agent_lower]
+                ai_txt_usage_scope: Literal["agent", "global"] = "agent"
+            elif agent_lower not in ai_txt_exact_rule_agents:
+                ai_txt_effective_usage = ai_txt_usage_by_lower.get("*", {})
+                ai_txt_usage_scope = "global"
+            else:
+                ai_txt_effective_usage = {}
+                ai_txt_usage_scope = "agent"
+
+            ai_txt_usage_label = f"ai.txt ({agent})" if ai_txt_usage_scope == "agent" else "ai.txt"
             for dim, verdict in ai_txt_effective_usage.items():
                 if dim not in allows:
                     continue
                 _add_source("ai.txt")
+                dim_label = _DIMENSION_LABELS[dim]
                 if verdict == "blocked":
-                    blocks[dim].append("ai.txt")
+                    blocks[dim].append(
+                        _PolicyVote(
+                            "ai.txt",
+                            "ai.txt",
+                            ai_txt_usage_scope,
+                            f"{ai_txt_usage_label} disallows {dim_label}",
+                        )
+                    )
                 else:
-                    allows[dim].append("ai.txt")
+                    allows[dim].append(
+                        _PolicyVote(
+                            "ai.txt",
+                            "ai.txt",
+                            ai_txt_usage_scope,
+                            f"{ai_txt_usage_label} allows {dim_label}",
+                        )
+                    )
 
         # 6. Effective W3C TDM reservation
         if effective_tdm != "not_declared":
-            tdm_layer = f"tdm:{tdm_reservation_source}" if tdm_reservation_source else "tdm"
-            _add_source(tdm_layer)
+            tdm_display = f"tdm:{tdm_reservation_source}" if tdm_reservation_source else "tdm"
+            _add_source(tdm_display)
             if effective_tdm == "reserved":
-                blocks["ai_train"].append(tdm_layer)
+                blocks["ai_train"].append(
+                    _PolicyVote(
+                        "tdm",
+                        tdm_display,
+                        "global",
+                        "W3C TDM reserves TDM rights (TDM-Reservation: 1)",
+                    )
+                )
             elif effective_tdm == "not_reserved":
-                allows["ai_train"].append(tdm_layer)
+                allows["ai_train"].append(
+                    _PolicyVote(
+                        "tdm",
+                        tdm_display,
+                        "global",
+                        "W3C TDM declares TDM is not reserved (TDM-Reservation: 0)",
+                    )
+                )
 
         # Resolve final effective permission per dimension (restrictive/opt-out wins;
-        # undeclared dimensions remain 'unknown')
+        # undeclared dimensions remain 'unknown') and emit unified cross-layer conflicts.
         effective_dims: dict[str, Literal["allowed", "blocked", "unknown"]] = {}
         for dim in ("search", "ai_train", "ai_input"):
             if blocks[dim]:
                 effective_dims[dim] = "blocked"
                 if allows[dim]:
-                    _add_agent_conflict(
-                        f"{dim}: blocked by {', '.join(dict.fromkeys(blocks[dim]))} "
-                        f"but allowed by {', '.join(dict.fromkeys(allows[dim]))}."
+                    has_cross_layer = any(
+                        b.layer != a.layer for b in blocks[dim] for a in allows[dim]
                     )
+                    if has_cross_layer:
+                        _add_agent_conflict(
+                            f"{dim}: blocked by {', '.join(dict.fromkeys(v.display for v in blocks[dim]))} "
+                            f"but allowed by {', '.join(dict.fromkeys(v.display for v in allows[dim]))}."
+                        )
+                    for b_vote in blocks[dim]:
+                        for a_vote in allows[dim]:
+                            if b_vote.layer == a_vote.layer:
+                                continue
+                            first_vote, second_vote = (
+                                (b_vote, a_vote)
+                                if _layer_sort_key(b_vote.layer) <= _layer_sort_key(a_vote.layer)
+                                else (a_vote, b_vote)
+                            )
+                            if first_vote.layer == "robots.txt":
+                                robots_blocks = first_vote is b_vote
+                                other = second_vote
+                                # robots.txt allow + page_directive block (e.g. noindex/max-snippet:0) is valid practice
+                                if other.layer.startswith("page_directive:"):
+                                    continue
+                                dim_matches_category = (
+                                    (rule.category == "training" and dim == "ai_train")
+                                    or (rule.category == "search" and dim == "search")
+                                )
+                                if other.layer == "ai.txt":
+                                    if other.scope != "agent" and not dim_matches_category:
+                                        continue
+                                else:
+                                    if not dim_matches_category:
+                                        continue
+                                    if other.scope == "global":
+                                        if rule.category == "training":
+                                            if robots_blocks and not training_all_blocked:
+                                                continue
+                                            if not robots_blocks and not training_all_allowed:
+                                                continue
+                                        elif rule.category == "search":
+                                            if robots_blocks and not search_all_blocked:
+                                                continue
+                                            if not robots_blocks and not search_all_allowed:
+                                                continue
+
+                                action = "blocks" if robots_blocks else "allows"
+                                if other.scope == "agent":
+                                    subject = agent
+                                elif rule.category == "training":
+                                    all_same = training_all_blocked if robots_blocks else training_all_allowed
+                                    subject = "AI training crawlers" if all_same else "some AI training crawlers"
+                                else:
+                                    all_same = search_all_blocked if robots_blocks else search_all_allowed
+                                    subject = "AI search crawlers" if all_same else "some AI search crawlers"
+                                _add_report_conflict(
+                                    [first_vote.layer, second_vote.layer],
+                                    f"robots.txt {action} {subject}, but {other.detail}.",
+                                )
+                            else:
+                                # Search-agent-targeted page directives do not conflict with W3C TDM
+                                if (
+                                    first_vote.layer.startswith("page_directive:")
+                                    and second_vote.layer == "tdm"
+                                    and first_vote.scope == "agent"
+                                    and rule.category != "training"
+                                ):
+                                    continue
+                                _add_report_conflict(
+                                    [first_vote.layer, second_vote.layer],
+                                    f"{first_vote.detail}, but {second_vote.detail}.",
+                                )
             elif allows[dim]:
                 effective_dims[dim] = "allowed"
             else:
@@ -1595,6 +1567,29 @@ def reconcile_agent_policies(
             )
         )
 
+    return policies, report_conflicts
+
+
+def reconcile_agent_policies(
+    *,
+    robots_report: RobotsReport | None,
+    content_signals: list[ContentSignalDirective],
+    effective_tdm: Literal["reserved", "not_reserved", "not_declared"],
+    tdm_reservation_source: Literal["http_header", "html_meta", "tdmrep_json"] | None,
+    content_usage: list[ContentUsageDirective] | None = None,
+    ai_txt_file: AITxtReport | None = None,
+    now: datetime | None = None,
+) -> list[AgentEffectivePolicy]:
+    """Deterministically reconcile robots.txt, page directives, Content-Signal, Content-Usage, ai.txt, and W3C TDMRep per agent."""
+    policies, _ = _reconcile_agent_policies_with_conflicts(
+        robots_report=robots_report,
+        content_signals=content_signals,
+        effective_tdm=effective_tdm,
+        tdm_reservation_source=tdm_reservation_source,
+        content_usage=content_usage,
+        ai_txt_file=ai_txt_file,
+        now=now,
+    )
     return policies
 
 
@@ -1670,19 +1665,7 @@ def build_ai_policy_report(
                 tdm_policy_url = winning.policy_url
             break
 
-    conflicts = _detect_policy_conflicts(
-        content_signals=content_signals,
-        content_usage=content_usage,
-        ai_txt_file=ai_txt_file,
-        tdm_signals=tdm_signals,
-        effective_tdm=tdm_reservation,
-        robots_report=robots_report,
-        now=now,
-    )
-    for conflict in conflicts:
-        issues.append(conflict.message)
-
-    effective_policies = reconcile_agent_policies(
+    effective_policies, reconciled_conflicts = _reconcile_agent_policies_with_conflicts(
         robots_report=robots_report,
         content_signals=content_signals,
         effective_tdm=tdm_reservation,
@@ -1691,6 +1674,13 @@ def build_ai_policy_report(
         ai_txt_file=ai_txt_file,
         now=now,
     )
+
+    conflicts = _detect_policy_conflicts(
+        tdm_signals=tdm_signals,
+        reconciled_conflicts=reconciled_conflicts,
+    )
+    for conflict in conflicts:
+        issues.append(conflict.message)
 
     has_policy_declarations = bool(
         content_signals
