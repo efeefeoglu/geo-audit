@@ -44,6 +44,20 @@ from .discovery import (
     parse_sitemap_xml,
 )
 from .dom_snapshot import DOMSnapshot, HEADING_TAGS, LANDMARK_TAGS, WORD_RE, build_dom_snapshot
+from .markdown_delivery import (
+    MARKDOWN_MEDIA_TYPES,
+    NegotiatedMarkdownProbe,
+    _compute_delivery_mode,
+    _extract_markdown_text_and_headings,
+    _normalize_heading_text,
+    analyze_markdown_parity,
+    build_direct_markdown_reports,
+    probe_markdown_delivery as _probe_markdown_delivery_impl,
+    recompute_markdown_delivery_with_baseline,
+    select_markdown_parity_baseline,
+    verify_markdown_alternate_url as _verify_markdown_alternate_url_impl,
+    verify_markdown_alternates as _verify_markdown_alternates_impl,
+)
 from .metadata_extractor import (
     ENTITY_LINK_FIELDS,
     ENTITY_REQUIRED_PROPERTIES,
@@ -127,7 +141,6 @@ _PARAM_DIRECTIVE_START_RE = re.compile(
 ALLOWED_LLMS_MEDIA_TYPES = frozenset(
     {"text/plain", "text/markdown", "text/x-markdown", "application/octet-stream"}
 )
-MARKDOWN_MEDIA_TYPES = frozenset({"text/markdown", "text/x-markdown"})
 HTML_MEDIA_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 JSON_MEDIA_TYPES = frozenset({"application/json", "application/ld+json", "application/odrl+json"})
 TEXTUAL_APPLICATION_MEDIA_TYPES = frozenset(
@@ -1745,150 +1758,6 @@ async def fetch_ai_txt_file(
     return parse_ai_txt(text, final_url, final_ai_txt_url)
 
 
-def _normalize_heading_text(text: str) -> str:
-    cleaned = _HEADING_NORM_RE.sub("", text.lower())
-    return " ".join(cleaned.split())
-
-
-def _extract_markdown_text_and_headings(markdown_text: str) -> tuple[int, list[str]]:
-    """Parse Markdown with MarkdownIt to extract visible word count and heading texts."""
-    tokens = MarkdownIt().parse(markdown_text)
-    word_count = 0
-    headings: list[str] = []
-    in_heading = False
-
-    for token in tokens:
-        if token.type == "heading_open":
-            in_heading = True
-        elif token.type == "heading_close":
-            in_heading = False
-        elif token.type == "inline":
-            if token.children:
-                parts = [
-                    child.content
-                    for child in token.children
-                    if child.type in {"text", "code_inline"} and child.content
-                ]
-                visible = " ".join(parts).strip()
-            else:
-                visible = token.content.strip()
-            if visible:
-                word_count += len(WORD_RE.findall(visible))
-                if in_heading:
-                    headings.append(visible)
-        elif token.type in {"fence", "code_block"} and token.content:
-            word_count += len(WORD_RE.findall(token.content))
-
-    return word_count, headings
-
-
-def analyze_markdown_parity(
-    markdown_text: str,
-    content_structure: ContentStructureReport,
-    html_headings: Sequence[tuple[int, str]],
-    *,
-    source: Literal["negotiated", "alternate"],
-    source_url: str,
-    truncated: bool = False,
-    config: Settings | None = None,
-) -> MarkdownParityReport:
-    """Compare Markdown content against HTML structure for word-count and heading overlap parity."""
-    cfg = config if config is not None else settings
-    html_word_count = (
-        content_structure.main_content_word_count
-        if content_structure.main_content_word_count > 0
-        else content_structure.total_word_count
-    )
-    html_heading_count = len(html_headings)
-
-    unique_html_headings: dict[str, str] = {}
-    for _, heading_text in html_headings:
-        norm = _normalize_heading_text(heading_text)
-        if norm and norm not in unique_html_headings:
-            unique_html_headings[norm] = heading_text.strip()
-
-    issues: list[str] = []
-    is_empty = not markdown_text.strip()
-    is_html_disguised = (not is_empty) and _looks_like_html(markdown_text)
-
-    if is_empty:
-        markdown_word_count = 0
-        md_headings: list[str] = []
-        issues.append("Markdown response is empty.")
-    elif is_html_disguised:
-        markdown_word_count = 0
-        md_headings = []
-        issues.append("Markdown response appears to be HTML disguised as Markdown.")
-    else:
-        markdown_word_count, md_headings = _extract_markdown_text_and_headings(markdown_text)
-
-    word_count_ratio: float | None = (
-        round(markdown_word_count / html_word_count, 3) if html_word_count > 0 else None
-    )
-    severely_truncated = truncated or (
-        html_word_count > 0
-        and word_count_ratio is not None
-        and word_count_ratio < cfg.min_markdown_word_ratio
-    )
-    if truncated:
-        issues.append("Markdown response exceeded max_response_bytes and was truncated.")
-    elif severely_truncated and not is_empty and not is_html_disguised:
-        issues.append(
-            f"Markdown content is severely truncated compared to HTML "
-            f"(word ratio {word_count_ratio:.2f} < {cfg.min_markdown_word_ratio:.2f})."
-        )
-
-    md_heading_norms = {
-        norm for h in md_headings if (norm := _normalize_heading_text(h))
-    }
-    matched_heading_count = sum(1 for norm in unique_html_headings if norm in md_heading_norms)
-    missing_headings = [
-        orig for norm, orig in unique_html_headings.items() if norm not in md_heading_norms
-    ][:10]
-    heading_overlap_ratio: float | None = (
-        round(matched_heading_count / len(unique_html_headings), 3)
-        if unique_html_headings
-        else None
-    )
-    if (
-        not is_empty
-        and not is_html_disguised
-        and heading_overlap_ratio is not None
-        and heading_overlap_ratio < cfg.min_markdown_heading_overlap
-    ):
-        issues.append(
-            f"Low heading overlap between HTML and Markdown "
-            f"({matched_heading_count}/{len(unique_html_headings)} headings matched)."
-        )
-
-    passed = (
-        not is_empty
-        and not is_html_disguised
-        and not severely_truncated
-        and (
-            heading_overlap_ratio is None
-            or heading_overlap_ratio >= cfg.min_markdown_heading_overlap
-        )
-    )
-    return MarkdownParityReport(
-        source=source,
-        source_url=source_url,
-        html_word_count=html_word_count,
-        markdown_word_count=markdown_word_count,
-        word_count_ratio=word_count_ratio,
-        html_heading_count=html_heading_count,
-        markdown_heading_count=len(md_headings),
-        matched_heading_count=matched_heading_count,
-        heading_overlap_ratio=heading_overlap_ratio,
-        missing_headings=missing_headings,
-        is_empty=is_empty,
-        is_html_disguised=is_html_disguised,
-        severely_truncated=severely_truncated,
-        passed=passed,
-        issues=issues,
-    )
-
-
 async def verify_tdm_policy_url(
     client: httpx.AsyncClient,
     url: str,
@@ -1997,102 +1866,21 @@ async def verify_markdown_alternate_url(
     content_structure: ContentStructureReport,
     html_headings: Sequence[tuple[int, str]],
     *,
+    html_snapshot: DOMSnapshot | None = None,
+    html_text: str | None = None,
     config: Settings | None = None,
 ) -> MarkdownAlternateVerification:
     """Validate, fetch, and check Markdown parity for a <link rel="alternate" type="text/markdown"> URL."""
-    url = link.url
-    try:
-        await validate_public_url(url)
-        try:
-            response, text, byte_length, truncated = await _get_text(
-                client,
-                url,
-                validate_redirects=True,
-                headers={"Accept": "text/markdown, text/plain;q=0.9, */*;q=0.1"},
-            )
-        except TypeError:
-            response, text, byte_length, truncated = await _get_text(
-                client,
-                url,
-                validate_redirects=True,
-            )
-        final_url = str(response.url)
-        if final_url != url:
-            await validate_public_url(final_url)
-    except ValueError as exc:
-        return MarkdownAlternateVerification(url=url, reachable=False, passed=False, error=str(exc))
-    except httpx.HTTPStatusError as exc:
-        return MarkdownAlternateVerification(
-            url=url,
-            reachable=False,
-            status_code=int(exc.response.status_code),
-            passed=False,
-            error=f"HTTP {exc.response.status_code}",
-        )
-    except (httpx.HTTPError, asyncio.TimeoutError) as exc:
-        return MarkdownAlternateVerification(
-            url=url,
-            reachable=False,
-            passed=False,
-            error=str(exc) or "Request timed out",
-        )
-
-    status_code = int(getattr(response, "status_code", 200))
-    media_type = _normalize_media_type(response.headers.get("content-type"))
-    serves_markdown = media_type in MARKDOWN_MEDIA_TYPES
-    valid_markdown = False
-    issues: list[str] = []
-
-    if not serves_markdown:
-        if media_type in HTML_MEDIA_TYPES or _looks_like_html(text):
-            issues.append("Alternate Markdown link returned HTML instead of text/markdown")
-        else:
-            issues.append(
-                f"Alternate Markdown link returned '{media_type or 'unknown'}' instead of text/markdown"
-            )
-    else:
-        if _looks_like_html(text):
-            issues.append("Alternate Markdown link returned HTML disguised as text/markdown")
-        elif not text.strip():
-            issues.append("Alternate Markdown link returned an empty document")
-        else:
-            tokens = MarkdownIt().parse(text)
-            valid_markdown = bool(tokens)
-            if not valid_markdown:
-                issues.append("Alternate Markdown response did not parse into valid Markdown tokens")
-
-    parity = analyze_markdown_parity(
-        text,
+    return await _verify_markdown_alternate_url_impl(
+        client,
+        link,
         content_structure,
         html_headings,
-        source="alternate",
-        source_url=final_url,
-        truncated=truncated,
+        html_snapshot=html_snapshot,
+        html_text=html_text,
         config=config,
-    )
-    if not parity.passed:
-        for parity_issue in parity.issues:
-            if (
-                parity_issue not in issues
-                and not (parity.is_empty and any("empty" in i.lower() for i in issues))
-                and not (parity.is_html_disguised and any("html" in i.lower() for i in issues))
-            ):
-                issues.append(parity_issue)
-
-    passed = serves_markdown and valid_markdown and parity.passed
-    return MarkdownAlternateVerification(
-        url=url,
-        final_url=final_url,
-        reachable=True,
-        status_code=status_code,
-        content_type=media_type,
-        serves_markdown=serves_markdown,
-        valid_markdown=valid_markdown,
-        byte_length=byte_length,
-        truncated=truncated,
-        parity=parity,
-        passed=passed,
-        issues=issues,
+        validate_url=validate_public_url,
+        fetch_text=_get_text,
     )
 
 
@@ -2102,60 +1890,26 @@ async def verify_markdown_alternates(
     content_structure: ContentStructureReport,
     html_headings: Sequence[tuple[int, str]],
     *,
+    html_snapshot: DOMSnapshot | None = None,
+    html_text: str | None = None,
     max_urls: int | None = None,
     timeout: float | None = None,
     config: Settings | None = None,
 ) -> list[MarkdownAlternateVerification]:
     """Verify up to a capped number of Markdown alternate links within a timeout budget."""
-    cap = max_urls if max_urls is not None else settings.max_deep_verification_urls
-    deduped: list[MarkdownAlternateLink] = []
-    seen: set[str] = set()
-    for link in alternate_links:
-        if link.url and link.url not in seen:
-            seen.add(link.url)
-            deduped.append(link)
-        if len(deduped) >= cap:
-            break
-
-    if not deduped:
-        return []
-
-    budget = timeout if timeout is not None else settings.request_timeout_seconds
-
-    async def _bounded(link: MarkdownAlternateLink) -> MarkdownAlternateVerification:
-        try:
-            return await asyncio.wait_for(
-                verify_markdown_alternate_url(
-                    client,
-                    link,
-                    content_structure,
-                    html_headings,
-                    config=config,
-                ),
-                timeout=budget,
-            )
-        except asyncio.TimeoutError:
-            return MarkdownAlternateVerification(
-                url=link.url,
-                reachable=False,
-                passed=False,
-                error="Timed out while verifying Markdown alternate URL",
-            )
-
-    return list(await asyncio.gather(*(_bounded(link) for link in deduped)))
-
-
-def _compute_delivery_mode(
-    negotiated_passed: bool,
-    alternate_passed: bool,
-) -> Literal["negotiated", "alternate", "both", "none"]:
-    if negotiated_passed and alternate_passed:
-        return "both"
-    if negotiated_passed:
-        return "negotiated"
-    if alternate_passed:
-        return "alternate"
-    return "none"
+    return await _verify_markdown_alternates_impl(
+        client,
+        alternate_links,
+        content_structure,
+        html_headings,
+        html_snapshot=html_snapshot,
+        html_text=html_text,
+        max_urls=max_urls,
+        timeout=timeout,
+        config=config,
+        validate_url=validate_public_url,
+        fetch_text=_get_text,
+    )
 
 
 async def check_markdown_delivery(
@@ -2167,195 +1921,26 @@ async def check_markdown_delivery(
     html_response_headers: httpx.Headers | Mapping[str, str] | None = None,
     content_structure: ContentStructureReport | None = None,
     html_headings: Sequence[tuple[int, str]] | None = None,
+    html_snapshot: DOMSnapshot | None = None,
     config: Settings | None = None,
 ) -> MarkdownDeliveryReport:
-    effective_html_headers = (
-        html_response_headers if html_response_headers is not None else response_headers
-    )
-    html_vary_accept: bool | None = (
-        _has_vary_accept(effective_html_headers)
-        if effective_html_headers is not None
-        else None
-    )
-    alternate_links = extract_markdown_alternates(
-        raw_html,
+    probe = await _probe_markdown_delivery_impl(
+        client,
         final_url,
-        response_headers=effective_html_headers,
+        raw_html,
+        response_headers=response_headers,
+        html_response_headers=html_response_headers,
+        content_structure=content_structure,
+        html_headings=html_headings,
+        html_snapshot=html_snapshot,
+        config=config,
+        validate_url=validate_public_url,
+        fetch_text=_get_text,
     )
-    try:
-        await validate_public_url(final_url)
-        try:
-            response, text, byte_length, truncated = await _get_text(
-                client,
-                final_url,
-                validate_redirects=True,
-                headers={"Accept": "text/markdown"},
-            )
-        except TypeError:
-            response, text, byte_length, truncated = await _get_text(
-                client,
-                final_url,
-                validate_redirects=True,
-            )
-        probed_final_url = str(response.url)
-        if probed_final_url != final_url:
-            await validate_public_url(probed_final_url)
-    except ValueError as exc:
-        return MarkdownDeliveryReport(
-            probed_url=final_url,
-            html_vary_accept=html_vary_accept,
-            alternate_links=alternate_links,
-            delivery_mode="none",
-            negotiated_passed=False,
-            alternate_passed=False,
-            passed=False,
-            error=str(exc),
-        )
-    except httpx.HTTPStatusError as exc:
-        status_code = int(exc.response.status_code)
-        if status_code == 406:
-            resp_headers = getattr(exc.response, "headers", None)
-            resp_url = getattr(exc.response, "url", None)
-            return MarkdownDeliveryReport(
-                probed_url=str(resp_url) if resp_url is not None else final_url,
-                status_code=406,
-                content_type=_normalize_media_type(resp_headers.get("content-type")) if resp_headers else None,
-                serves_markdown=False,
-                valid_markdown=False,
-                vary_accept=_has_vary_accept(resp_headers) if resp_headers else False,
-                html_vary_accept=html_vary_accept,
-                alternate_links=alternate_links,
-                delivery_mode="none",
-                negotiated_passed=False,
-                alternate_passed=False,
-                passed=False,
-                issues=[
-                    "Server returned HTTP 406 Not Acceptable for Accept: text/markdown "
-                    "(content negotiation for Markdown is not supported)"
-                ],
-                error=None,
-            )
-        return MarkdownDeliveryReport(
-            probed_url=final_url,
-            status_code=status_code,
-            html_vary_accept=html_vary_accept,
-            alternate_links=alternate_links,
-            delivery_mode="none",
-            negotiated_passed=False,
-            alternate_passed=False,
-            passed=False,
-            error=f"HTTP {status_code}",
-        )
-    except httpx.HTTPError as exc:
-        return MarkdownDeliveryReport(
-            probed_url=final_url,
-            html_vary_accept=html_vary_accept,
-            alternate_links=alternate_links,
-            delivery_mode="none",
-            negotiated_passed=False,
-            alternate_passed=False,
-            passed=False,
-            error=str(exc),
-        )
+    return probe.report
 
-    status_code = int(getattr(response, "status_code", 200))
-    media_type = _normalize_media_type(response.headers.get("content-type"))
-    vary_accept = _has_vary_accept(response.headers)
-    issues: list[str] = []
 
-    markdown_tokens: int | None = None
-    raw_tokens = _get_header(response.headers, "x-markdown-tokens")
-    if raw_tokens is not None and raw_tokens.strip():
-        try:
-            parsed_tokens = int(raw_tokens.strip())
-            if parsed_tokens >= 0:
-                markdown_tokens = parsed_tokens
-            else:
-                issues.append(f"Invalid x-markdown-tokens header value: '{raw_tokens.strip()}'")
-        except ValueError:
-            issues.append(f"Invalid x-markdown-tokens header value: '{raw_tokens.strip()}'")
-
-    serves_markdown = media_type in MARKDOWN_MEDIA_TYPES
-    valid_markdown = False
-    parity: MarkdownParityReport | None = None
-
-    if not serves_markdown:
-        if media_type in HTML_MEDIA_TYPES or _looks_like_html(text):
-            issues.append("Server returned HTML fallback instead of Markdown for Accept: text/markdown")
-        else:
-            issues.append(
-                f"Server returned '{media_type or 'unknown'}' instead of text/markdown for Accept: text/markdown"
-            )
-    else:
-        if _looks_like_html(text):
-            issues.append("Returned HTML document disguised as text/markdown")
-        elif not text.strip():
-            issues.append("Returned empty Markdown document")
-        else:
-            tokens = MarkdownIt().parse(text)
-            valid_markdown = bool(tokens)
-            if not valid_markdown:
-                issues.append("Markdown response did not parse into valid Markdown tokens")
-
-        if not vary_accept:
-            issues.append("Missing Vary: Accept header on Markdown response")
-        if html_vary_accept is False:
-            issues.append(
-                "Missing Vary: Accept header on baseline HTML response "
-                "(risk of cache poisoning when negotiating Markdown)"
-            )
-
-        cs = content_structure
-        headings = html_headings
-        if cs is None and raw_html:
-            snapshot = build_dom_snapshot(raw_html)
-            cs = analyze_content_structure(snapshot, config=config, page_url=probed_final_url)
-            headings = snapshot.primary_headings
-        if cs is not None:
-            parity = analyze_markdown_parity(
-                text,
-                cs,
-                headings if headings is not None else (),
-                source="negotiated",
-                source_url=probed_final_url,
-                truncated=truncated,
-                config=config,
-            )
-            if not parity.passed:
-                for parity_issue in parity.issues:
-                    if (
-                        parity_issue not in issues
-                        and not (parity.is_empty and any("empty" in i.lower() for i in issues))
-                        and not (parity.is_html_disguised and any("disguised" in i.lower() for i in issues))
-                    ):
-                        issues.append(parity_issue)
-
-    negotiated_passed = (
-        valid_markdown
-        and vary_accept
-        and (html_vary_accept is not False)
-        and (parity is None or parity.passed)
-    )
-    delivery_mode = _compute_delivery_mode(negotiated_passed, False)
-    return MarkdownDeliveryReport(
-        probed_url=probed_final_url,
-        status_code=status_code,
-        content_type=media_type,
-        serves_markdown=serves_markdown,
-        valid_markdown=valid_markdown,
-        vary_accept=vary_accept,
-        html_vary_accept=html_vary_accept,
-        markdown_tokens=markdown_tokens,
-        byte_length=byte_length,
-        truncated=truncated,
-        alternate_links=alternate_links,
-        parity=parity,
-        delivery_mode=delivery_mode,
-        negotiated_passed=negotiated_passed,
-        alternate_passed=False,
-        passed=negotiated_passed,
-        issues=issues,
-    )
+_DEFAULT_CHECK_MARKDOWN_DELIVERY = check_markdown_delivery
 
 
 async def check_discovery(
@@ -2846,37 +2431,60 @@ async def run_audit(
 
         if not is_html:
             media_label = media_type or "unknown"
-            non_html_structure_msg = (
-                f"Target URL returned non-HTML Content-Type '{media_label}'; "
-                "HTML content structure analysis was skipped."
-            )
-            content_structure = ContentStructureReport(
-                landmarks={tag: 0 for tag in LANDMARK_TAGS},
-                has_primary_landmark=False,
-                heading_counts={tag: 0 for tag in HEADING_TAGS},
-                h1_count=0,
-                skipped_heading_levels=[],
-                heading_hierarchy_valid=False,
-                list_count=0,
-                data_table_count=0,
-                faq_count=0,
-                total_word_count=0,
-                main_content_word_count=0,
-                content_density=0.0,
-                passed=False,
-                issues=[non_html_structure_msg],
-                chunkability_score=0,
-                score_breakdown={},
-                findings=[
-                    ContentStructureFinding(
-                        code="non_html_content_type",
-                        severity="warning",
-                        message=non_html_structure_msg,
-                    )
-                ],
-            )
+            is_direct_markdown = media_type in MARKDOWN_MEDIA_TYPES
+            if is_direct_markdown:
+                markdown_delivery, content_structure = build_direct_markdown_reports(
+                    raw_html,
+                    final_url=final_url,
+                    status_code=crawl_access.final_status_code,
+                    content_type=media_type,
+                    byte_length=baseline_body_bytes,
+                    truncated=baseline_body_bytes > settings.max_response_bytes,
+                    response_headers=raw_response.headers,
+                )
+            else:
+                non_html_structure_msg = (
+                    f"Target URL returned non-HTML Content-Type '{media_label}'; "
+                    "HTML content structure analysis was skipped."
+                )
+                content_structure = ContentStructureReport(
+                    landmarks={tag: 0 for tag in LANDMARK_TAGS},
+                    has_primary_landmark=False,
+                    heading_counts={tag: 0 for tag in HEADING_TAGS},
+                    h1_count=0,
+                    skipped_heading_levels=[],
+                    heading_hierarchy_valid=False,
+                    list_count=0,
+                    data_table_count=0,
+                    faq_count=0,
+                    total_word_count=0,
+                    main_content_word_count=0,
+                    content_density=0.0,
+                    passed=False,
+                    issues=[non_html_structure_msg],
+                    chunkability_score=0,
+                    score_breakdown={},
+                    findings=[
+                        ContentStructureFinding(
+                            code="non_html_content_type",
+                            severity="warning",
+                            message=non_html_structure_msg,
+                        )
+                    ],
+                )
+                markdown_delivery = MarkdownDeliveryReport(
+                    probed_url=final_url,
+                    status_code=crawl_access.final_status_code,
+                    content_type=media_type,
+                    serves_markdown=False,
+                    passed=False,
+                    issues=[
+                        f"Target URL returned non-HTML Content-Type '{media_label}'; "
+                        "Markdown parity checks were skipped."
+                    ],
+                )
             javascript = JavaScriptReport(
-                raw_word_count=0,
+                raw_word_count=content_structure.total_word_count if is_direct_markdown else 0,
                 rendered_word_count=None,
                 raw_to_rendered_ratio=None,
                 js_reliant=None,
@@ -2902,17 +2510,6 @@ async def run_audit(
                 issues=[
                     f"Target URL returned non-HTML Content-Type '{media_label}'; "
                     "HTML provenance extraction was skipped."
-                ],
-            )
-            markdown_delivery = MarkdownDeliveryReport(
-                probed_url=final_url,
-                status_code=crawl_access.final_status_code,
-                content_type=media_type,
-                serves_markdown=media_type in MARKDOWN_MEDIA_TYPES,
-                passed=False,
-                issues=[
-                    f"Target URL returned non-HTML Content-Type '{media_label}'; "
-                    "Markdown parity checks were skipped."
                 ],
             )
 
@@ -3053,14 +2650,31 @@ async def run_audit(
             deep_deadline=deep_deadline,
             validate_url=validate_public_url,
         )
-        markdown_task = check_markdown_delivery(
-            client,
-            final_url,
-            raw_html,
-            html_response_headers=raw_response.headers,
-            content_structure=content_structure,
-            html_headings=raw_snapshot.primary_headings,
-        )
+        async def _markdown_with_probe() -> tuple[MarkdownDeliveryReport, NegotiatedMarkdownProbe | None]:
+            if check_markdown_delivery is _DEFAULT_CHECK_MARKDOWN_DELIVERY:
+                probe = await _probe_markdown_delivery_impl(
+                    client,
+                    final_url,
+                    raw_html,
+                    html_response_headers=raw_response.headers,
+                    content_structure=content_structure,
+                    html_headings=raw_snapshot.primary_headings,
+                    html_snapshot=raw_snapshot,
+                    validate_url=validate_public_url,
+                    fetch_text=_get_text,
+                )
+                return probe.report, probe
+            report = await check_markdown_delivery(
+                client,
+                final_url,
+                raw_html,
+                html_response_headers=raw_response.headers,
+                content_structure=content_structure,
+                html_headings=raw_snapshot.primary_headings,
+            )
+            return report, None
+
+        markdown_task = _markdown_with_probe()
         crawler_probes_task = _run_crawler_probes(
             client,
             url,
@@ -3076,7 +2690,7 @@ async def run_audit(
             tdmrep_file,
             ai_txt_file,
             agent_discovery,
-            markdown_delivery,
+            (markdown_delivery, markdown_probe),
             (crawler_probes, probe_parity_passed),
         ) = await asyncio.gather(
             robots_discovery_task,
@@ -3116,14 +2730,19 @@ async def run_audit(
             rendered_html=rendered_html,
         )
 
+        effective_is_gated = crawl_access.access_gate_detected or schema_report.paywall_declared
+        content_structure_updated = False
         if schema_report.paywall_declared and not crawl_access.access_gate_detected:
             content_structure = analyze_content_structure(
                 raw_snapshot,
                 is_gated=True,
                 page_url=final_url,
             )
+            content_structure_updated = True
 
         if javascript.rendering_available and rendered_html is not None:
+            if rendered_snapshot is None:
+                rendered_snapshot = build_dom_snapshot(rendered_html)
             raw_meta_directives = (
                 [d for d in robots.page_directives if d.source == "meta"]
                 if check_robots is _DEFAULT_CHECK_ROBOTS
@@ -3160,6 +2779,30 @@ async def run_audit(
                 }
             )
 
+        (
+            parity_snapshot,
+            parity_content_structure,
+            parity_html,
+            used_rendered_baseline,
+        ) = select_markdown_parity_baseline(
+            raw_snapshot=raw_snapshot,
+            raw_content_structure=content_structure,
+            raw_html=raw_html,
+            javascript=javascript,
+            rendered_snapshot=rendered_snapshot,
+            rendered_html=rendered_html,
+            is_gated=effective_is_gated,
+            page_url=final_url,
+        )
+        if markdown_probe is not None and (used_rendered_baseline or content_structure_updated):
+            markdown_delivery = recompute_markdown_delivery_with_baseline(
+                markdown_probe,
+                content_structure=parity_content_structure,
+                html_headings=parity_snapshot.primary_headings,
+                html_snapshot=parity_snapshot,
+                html_text=parity_html,
+            )
+
         if depth == "deep":
             provenance_report = await verify_provenance_deep(
                 client,
@@ -3188,8 +2831,10 @@ async def run_audit(
                 verify_markdown_alternates(
                     client,
                     markdown_delivery.alternate_links,
-                    content_structure,
-                    raw_snapshot.primary_headings,
+                    parity_content_structure,
+                    parity_snapshot.primary_headings,
+                    html_snapshot=parity_snapshot,
+                    html_text=parity_html,
                     timeout=remaining_budget,
                 ),
             )

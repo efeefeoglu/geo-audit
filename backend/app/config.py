@@ -30,7 +30,10 @@ class Settings(BaseSettings):
     data_nosnippet_error_ratio: float = 0.5
     max_deep_verification_urls: int = 3
     min_markdown_word_ratio: float = 0.35
+    max_markdown_word_ratio: float = 2.5
     min_markdown_heading_overlap: float = 0.5
+    min_markdown_zero_baseline_words: int = 5
+    markdown_token_header_drift_tolerance: float = 0.25
     max_sitemaps_to_check: int = 5
     max_sitemap_index_children: int = 5
     max_feeds_to_check: int = 5

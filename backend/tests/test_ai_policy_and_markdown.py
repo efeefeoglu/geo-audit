@@ -368,7 +368,7 @@ def test_check_markdown_delivery_valid_negotiation_and_vary_accept(monkeypatch):
             headers={
                 "Content-Type": "text/markdown; charset=utf-8",
                 "Vary": "Accept-Encoding, Accept",
-                "x-markdown-tokens": "42",
+                "x-markdown-tokens": "11",
             },
         )
 
@@ -385,7 +385,9 @@ def test_check_markdown_delivery_valid_negotiation_and_vary_accept(monkeypatch):
     assert report.serves_markdown is True
     assert report.valid_markdown is True
     assert report.vary_accept is True
-    assert report.markdown_tokens == 42
+    assert report.markdown_tokens == 11
+    assert report.actual_markdown_tokens == 11
+    assert report.token_header_drift is False
     assert report.passed is True
     assert report.issues == []
     assert len(report.alternate_links) == 1
