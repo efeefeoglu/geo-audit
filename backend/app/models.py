@@ -1,5 +1,5 @@
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import AnyHttpUrl, BaseModel, Field, field_validator
 
@@ -103,6 +103,14 @@ class CrawlerProbeResult(BaseModel):
     error: str | None = None
 
 
+class RateLimitInfo(BaseModel):
+    limit: int | None = None
+    remaining: int | None = None
+    reset_seconds: int | None = None
+    policy: str | None = None
+    raw_headers: dict[str, str] = Field(default_factory=dict)
+
+
 class CrawlAccessReport(BaseModel):
     initial_url: str
     final_url: str
@@ -121,6 +129,10 @@ class CrawlAccessReport(BaseModel):
     access_gate_type: Literal["auth_required", "payment_required"] | None = None
     www_authenticate_schemes: list[str] = Field(default_factory=list)
     payment_headers: dict[str, str] = Field(default_factory=dict)
+    retry_after_raw: str | None = None
+    retry_after_seconds: int | None = None
+    rate_limit_headers: dict[str, str] = Field(default_factory=dict)
+    rate_limit: RateLimitInfo | None = None
     passed: bool = True
     error: str | None = None
 
@@ -516,6 +528,7 @@ class DiscoveryReport(BaseModel):
     sitemap_type: Literal["urlset", "sitemapindex"] | None = None
     url_count: int = 0
     latest_lastmod: str | None = None
+    target_lastmod: str | None = None
     lastmod_coverage: float | None = None
     future_lastmod_count: int = 0
     sitemaps_checked: int = 0
@@ -910,6 +923,66 @@ class SiteSampleSummary(BaseModel):
     findings: list[ValidationFinding] = Field(default_factory=list)
 
 
+class CacheControlDirectives(BaseModel):
+    raw: str | None = None
+    max_age: int | None = None
+    s_maxage: int | None = None
+    no_cache: bool = False
+    no_store: bool = False
+    must_revalidate: bool = False
+    stale_while_revalidate: int | None = None
+    public: bool = False
+    private: bool = False
+
+
+class ConditionalProbeReport(BaseModel):
+    attempted: bool = False
+    skipped_reason: str | None = None
+    url: str | None = None
+    sent_if_none_match: str | None = None
+    sent_if_modified_since: str | None = None
+    status_code: int | None = None
+    revalidation_supported: bool | None = None
+    timed_out: bool = False
+    error: str | None = None
+
+
+class FreshnessDriftPair(BaseModel):
+    source_a: str
+    timestamp_a: str
+    source_b: str
+    timestamp_b: str
+    delta_seconds: float
+    delta_hours: float
+    exceeds_threshold: bool
+
+
+class HttpFreshnessReport(BaseModel):
+    status_code: int | None = None
+    cache_control: CacheControlDirectives = Field(default_factory=CacheControlDirectives)
+    etag: str | None = None
+    etag_weak: bool | None = None
+    expires: str | None = None
+    expires_utc: str | None = None
+    age_seconds: int | None = None
+    last_modified_raw: str | None = None
+    last_modified: str | None = None
+    vary_tokens: list[str] = Field(default_factory=list)
+    vary_accept: bool = False
+    vary_user_agent: bool = False
+    vary_wildcard: bool = False
+    conditional_probe: ConditionalProbeReport = Field(default_factory=ConditionalProbeReport)
+    revalidation_supported: bool | None = None
+    structured_modified_date: str | None = None
+    sitemap_lastmod: str | None = None
+    drift_threshold_hours: float = 24.0
+    drift_detected: bool = False
+    max_drift_hours: float | None = None
+    drift_pairs: list[FreshnessDriftPair] = Field(default_factory=list)
+    passed: bool = True
+    findings: list[ValidationFinding] = Field(default_factory=list)
+
+
 class AuditResponse(BaseModel):
     requested_url: str
     final_url: str
@@ -924,6 +997,9 @@ class AuditResponse(BaseModel):
     ai_policy: AIPolicyReport
     markdown_delivery: MarkdownDeliveryReport
     agent_discovery: AgentDiscoveryReport
+    http_freshness: Annotated[HttpFreshnessReport, "HTTP caching and freshness diagnostics"] = Field(
+        default_factory=HttpFreshnessReport
+    )
     site_sample: SiteSampleSummary | None = None
 
     model_config = {"populate_by_name": True}

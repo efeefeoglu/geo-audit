@@ -83,6 +83,7 @@ class SitemapScanResult:
     future_lastmod_count: int = 0
     latest_future_lastmod: str | None = None
     matched_target: bool = False
+    target_lastmod: str | None = None
     child_sitemaps: list[str] = field(default_factory=list)
     truncated: bool = False
     invalid_loc_count: int = 0
@@ -438,6 +439,7 @@ def scan_sitemap_stream(
     future_lastmod_count = 0
     latest_future_lastmod: str | None = None
     matched_target = False
+    target_lastmod: str | None = None
     child_sitemaps: list[str] = []
     invalid_loc_count = 0
     sample_invalid_loc: str | None = None
@@ -475,6 +477,7 @@ def scan_sitemap_stream(
             future_lastmod_count=future_lastmod_count,
             latest_future_lastmod=latest_future_lastmod,
             matched_target=matched_target,
+            target_lastmod=target_lastmod,
             child_sitemaps=child_sitemaps,
             truncated=truncated,
             invalid_loc_count=invalid_loc_count,
@@ -523,6 +526,7 @@ def scan_sitemap_stream(
                         future_lastmod_count=future_lastmod_count,
                         latest_future_lastmod=latest_future_lastmod,
                         matched_target=matched_target,
+                        target_lastmod=target_lastmod,
                         child_sitemaps=child_sitemaps,
                         invalid_loc_count=invalid_loc_count,
                         sample_invalid_loc=sample_invalid_loc,
@@ -541,7 +545,9 @@ def scan_sitemap_stream(
                 seen_loc = False
                 has_valid_loc = False
                 entry_loc_text: str | None = None
+                entry_matched_target = False
                 entry_has_valid_lastmod = False
+                entry_lastmod_raw: str | None = None
                 for field_elem in elem:
                     field_ns, field_tag = _split_tag(field_elem.tag)
                     if field_tag == "loc" and not seen_loc:
@@ -574,6 +580,7 @@ def scan_sitemap_stream(
                                 norm_loc = normalize_url_for_comparison(text)
                                 if norm_loc == target_normalized_url:
                                     matched_target = True
+                                    entry_matched_target = True
                             if collect_sample_candidates and len(sample_candidates) < total_candidate_cap:
                                 if norm_loc is None:
                                     norm_loc = normalize_url_for_comparison(text)
@@ -594,6 +601,7 @@ def scan_sitemap_stream(
                             invalid_lastmod_count += 1
                         else:
                             entry_has_valid_lastmod = True
+                            entry_lastmod_raw = text
                             if parsed_dt > future_limit:
                                 future_lastmod_count += 1
                                 if latest_future_lastmod is None:
@@ -626,6 +634,8 @@ def scan_sitemap_stream(
 
                 if has_valid_loc and entry_has_valid_lastmod:
                     lastmod_count += 1
+                if has_valid_loc and entry_matched_target and target_lastmod is None and entry_lastmod_raw is not None:
+                    target_lastmod = entry_lastmod_raw
 
                 elem.clear()
                 if root_elem is not None:
@@ -1510,6 +1520,7 @@ async def check_discovery(
     any_sitemap_truncated = False
     latest_dt: datetime | None = None
     latest_lastmod: str | None = None
+    target_lastmod: str | None = None
     first_error: str | None = None
     matched_final_url = False
     inspected_any_urlset = False
@@ -1535,7 +1546,7 @@ async def check_discovery(
         incomplete_search = True
 
     def _merge_scan_metrics(target: str, scan: SitemapScanResult) -> None:
-        nonlocal latest_dt, latest_lastmod, urlset_lastmod_count, index_lastmod_count
+        nonlocal latest_dt, latest_lastmod, target_lastmod, urlset_lastmod_count, index_lastmod_count
         nonlocal total_invalid_lastmod, total_future_lastmod, sample_future_lastmod
         nonlocal total_invalid_loc, sample_invalid_loc, total_cross_host_loc, sample_cross_host_loc
         nonlocal total_hreflang_links, total_malformed_hreflang, sample_malformed_hreflang
@@ -1543,6 +1554,8 @@ async def check_discovery(
         nonlocal any_sitemap_truncated, incomplete_search
         if sample_candidates_out is not None and scan.sample_candidates:
             sample_candidates_out.extend(scan.sample_candidates)
+        if scan.matched_target and target_lastmod is None and scan.target_lastmod is not None:
+            target_lastmod = scan.target_lastmod
         if scan.latest_dt is not None and (latest_dt is None or scan.latest_dt > latest_dt):
             latest_dt = scan.latest_dt
             latest_lastmod = scan.latest_lastmod
@@ -1951,6 +1964,7 @@ async def check_discovery(
         sitemap_type=primary_sitemap_type,
         url_count=total_url_count,
         latest_lastmod=latest_lastmod,
+        target_lastmod=target_lastmod,
         lastmod_coverage=lastmod_coverage,
         future_lastmod_count=total_future_lastmod,
         sitemaps_checked=sitemaps_checked,

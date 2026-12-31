@@ -95,6 +95,8 @@ class Settings(BaseSettings):
     site_sample_max_render_pages: int = 2
     site_sample_max_candidates_per_section: int = 10
     site_sample_max_total_candidates: int = 200
+    freshness_drift_threshold_hours: float = 24.0
+    conditional_probe_timeout_seconds: float = 4.0
 
     model_config = SettingsConfigDict(env_prefix="GEO_AUDIT_", env_file=".env")
 

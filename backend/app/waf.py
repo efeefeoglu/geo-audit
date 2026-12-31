@@ -7,7 +7,7 @@ from typing import Any
 from .models import WafBarrier
 
 CHALLENGE_STATUS_CODES = frozenset({403, 429, 503})
-ACCESS_BLOCK_STATUS_CODES = frozenset({401, 402, 403, 429})
+ACCESS_BLOCK_STATUS_CODES = frozenset({401, 402, 403, 429, 503})
 INTERSTITIAL_STATUS_CODES = frozenset({200, 202, 403, 429, 503})
 MAX_WAF_HTML_SCAN_BYTES = 65_536
 
@@ -16,6 +16,7 @@ _ACCESS_BLOCK_LABELS: dict[int, tuple[str, str]] = {
     402: ("payment-required", "payment required"),
     403: ("forbidden", "access forbidden"),
     429: ("rate-limited", "rate limited"),
+    503: ("service-unavailable", "service unavailable"),
 }
 
 _META_REFRESH_RE = re.compile(
