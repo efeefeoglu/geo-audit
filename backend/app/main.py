@@ -24,6 +24,8 @@ async def audit(payload: AuditRequest) -> AuditResponse:
             include_deep_verification=payload.include_deep_verification,
             depth=payload.depth,
             llms_link_check_mode=payload.llms_link_check_mode,
+            sample_pages=payload.sample_pages,
+            max_sample_pages=payload.max_sample_pages,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

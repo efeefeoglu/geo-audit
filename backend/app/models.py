@@ -12,6 +12,8 @@ class AuditRequest(BaseModel):
     include_deep_verification: bool = False
     depth: Literal["standard", "deep"] = "standard"
     llms_link_check_mode: LLMsLinkCheckMode = "sampled"
+    sample_pages: bool = False
+    max_sample_pages: int | None = Field(default=None, ge=1, le=50)
 
     @field_validator("url", mode="before")
     @classmethod
@@ -802,6 +804,104 @@ class AgentDiscoveryReport(BaseModel):
     findings: list[ValidationFinding] = Field(default_factory=list)
 
 
+class SiteSamplePassRates(BaseModel):
+    http_status: float | None = None
+    robots: float | None = None
+    directives: float | None = None
+    canonical: float | None = None
+    schema_org: float | None = Field(default=None, alias="schema")
+    provenance: float | None = None
+    content_structure: float | None = None
+    render_parity: float | None = None
+
+    model_config = {"populate_by_name": True}
+
+
+class SampledPageResult(BaseModel):
+    url: str
+    final_url: str | None = None
+    section: str
+    source: Literal["sitemap", "llms", "both"]
+    status_code: int | None = None
+    http_ok: bool = False
+    content_type: str | None = None
+    is_html: bool = False
+    byte_length: int | None = None
+    response_truncated: bool = False
+    redirect_count: int = 0
+    redirect_hops: list[RedirectHop] = Field(default_factory=list)
+    redirect_loop: bool = False
+    max_hops_exceeded: bool = False
+    ssrf_blocked: bool = False
+    robots_allowed: bool = True
+    robots_blocked_agents: list[str] = Field(default_factory=list)
+    page_directives: list[PageDirective] = Field(default_factory=list)
+    directives_passed: bool = True
+    canonical_url: str | None = None
+    canonical_status: Literal[
+        "match",
+        "normalized_match",
+        "same_origin_mismatch",
+        "cross_origin_mismatch",
+        "missing",
+    ] | None = None
+    canonical_passed: bool | None = None
+    schema_types: list[str] = Field(default_factory=list)
+    schema_present: bool | None = None
+    schema_passed: bool | None = None
+    has_author: bool = False
+    has_publisher: bool = False
+    has_dates: bool = False
+    dates_valid: bool | None = None
+    html_lang: str | None = None
+    provenance_passed: bool | None = None
+    word_count: int | None = None
+    main_content_word_count: int | None = None
+    h1_count: int | None = None
+    content_density: float | None = None
+    chunkability_score: int | None = None
+    content_structure_passed: bool | None = None
+    render_checked: bool = False
+    js_reliant: bool | None = None
+    render_parity_passed: bool | None = None
+    passed: bool = False
+    findings: list[ValidationFinding] = Field(default_factory=list)
+    error: str | None = None
+
+
+class SiteSampleSectionSummary(BaseModel):
+    section: str
+    candidate_count: int = 0
+    sampled_count: int = 0
+    passed_count: int = 0
+    failed_count: int = 0
+    pass_rate: float | None = None
+    pass_rates: SiteSamplePassRates = Field(default_factory=SiteSamplePassRates)
+    top_issue_codes: list[str] = Field(default_factory=list)
+
+
+class SiteSampleSummary(BaseModel):
+    enabled: bool = True
+    total_candidates: int = 0
+    sitemap_candidates: int = 0
+    llms_candidates: int = 0
+    selected_count: int = 0
+    sampled_count: int = 0
+    completed_count: int = 0
+    failed_count: int = 0
+    rendered_count: int = 0
+    truncated: bool = False
+    truncation_reason: str | None = None
+    budget_seconds: float = 0.0
+    elapsed_seconds: float = 0.0
+    pass_rates: SiteSamplePassRates = Field(default_factory=SiteSamplePassRates)
+    sections: list[SiteSampleSectionSummary] = Field(default_factory=list)
+    pages: list[SampledPageResult] = Field(default_factory=list)
+    passed: bool = True
+    issues: list[str] = Field(default_factory=list)
+    findings: list[ValidationFinding] = Field(default_factory=list)
+
+
 class AuditResponse(BaseModel):
     requested_url: str
     final_url: str
@@ -816,5 +916,6 @@ class AuditResponse(BaseModel):
     ai_policy: AIPolicyReport
     markdown_delivery: MarkdownDeliveryReport
     agent_discovery: AgentDiscoveryReport
+    site_sample: SiteSampleSummary | None = None
 
     model_config = {"populate_by_name": True}

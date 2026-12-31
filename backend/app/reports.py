@@ -19,11 +19,26 @@ def hostname(domain: str) -> str:
     return name
 
 
-async def get_report(domain: str) -> dict[str, object]:
-    """Run a fresh Geo Audit on the HTTPS root of a domain such as example.com."""
+async def get_report(
+    domain: str,
+    sample_pages: bool = False,
+    max_sample_pages: int | None = None,
+) -> dict[str, object]:
+    """Run a fresh Geo Audit on the HTTPS root of a domain such as example.com.
+
+    Set ``sample_pages=True`` to include bounded multi-page template sampling of
+    inner routes discovered from sitemaps and ``llms.txt``.
+    """
     name = hostname(domain)
     try:
-        report = await run_audit(f"https://{name}/")
+        if sample_pages or max_sample_pages is not None:
+            report = await run_audit(
+                f"https://{name}/",
+                sample_pages=sample_pages,
+                max_sample_pages=max_sample_pages,
+            )
+        else:
+            report = await run_audit(f"https://{name}/")
     except httpx.TimeoutException:
         raise RuntimeError("Audit timed out") from None
     except (httpx.HTTPError, RuntimeError, ValueError):

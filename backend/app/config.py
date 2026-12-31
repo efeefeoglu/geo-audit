@@ -80,6 +80,17 @@ class Settings(BaseSettings):
     agent_discovery_max_redirect_hops: int = 5
     agent_discovery_concurrency: int = 4
     deep_max_agent_link_checks: int = 5
+    site_sample_max_pages: int = 10
+    site_sample_max_pages_limit: int = 25
+    site_sample_max_per_section: int = 3
+    site_sample_concurrency: int = 4
+    site_sample_max_response_bytes: int = 512_000
+    site_sample_page_timeout_seconds: float = 5.0
+    site_sample_budget_seconds: float = 10.0
+    site_sample_max_redirect_hops: int = 5
+    site_sample_max_render_pages: int = 2
+    site_sample_max_candidates_per_section: int = 10
+    site_sample_max_total_candidates: int = 200
 
     model_config = SettingsConfigDict(env_prefix="GEO_AUDIT_", env_file=".env")
 

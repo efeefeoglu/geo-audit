@@ -21,6 +21,7 @@ from .http_links import parse_link_headers
 from .models import DiscoveryReport, FeedLink, MarkdownAlternateLink, ValidationFinding
 from .provenance import _BCP47_RE, normalize_url_for_comparison, rel_tokens
 from .security import validate_public_url
+from .site_sampler import section_prefix_for_url
 
 UrlValidator = Callable[[str], Awaitable[None]]
 
@@ -94,6 +95,7 @@ class SitemapScanResult:
     news_entry_count: int = 0
     malformed_news_count: int = 0
     sample_malformed_news: str | None = None
+    sample_candidates: list[str] = field(default_factory=list)
     error: str | None = None
     error_code: str | None = None
 
@@ -396,6 +398,9 @@ def scan_sitemap_stream(
     is_gzip: bool = False,
     pre_truncated: bool = False,
     now: datetime | None = None,
+    collect_sample_candidates: bool = False,
+    max_candidates_per_section: int | None = None,
+    max_total_candidates: int | None = None,
 ) -> SitemapScanResult:
     """Stream-parse a plain or gzipped sitemap XML stream with bounded memory via ET.iterparse."""
     scan_limit = (
@@ -444,6 +449,19 @@ def scan_sitemap_stream(
     news_entry_count = 0
     malformed_news_count = 0
     sample_malformed_news: str | None = None
+    sample_candidates: list[str] = []
+    sample_seen: set[str] = set()
+    sample_section_counts: dict[str, int] = {}
+    per_section_candidate_cap = (
+        max_candidates_per_section
+        if max_candidates_per_section is not None
+        else settings.site_sample_max_candidates_per_section
+    )
+    total_candidate_cap = (
+        max_total_candidates
+        if max_total_candidates is not None
+        else settings.site_sample_max_total_candidates
+    )
 
     def _build_valid_result(*, truncated: bool) -> SitemapScanResult:
         return SitemapScanResult(
@@ -469,6 +487,7 @@ def scan_sitemap_stream(
             news_entry_count=news_entry_count,
             malformed_news_count=malformed_news_count,
             sample_malformed_news=sample_malformed_news,
+            sample_candidates=sample_candidates,
         )
 
     try:
@@ -550,12 +569,20 @@ def scan_sitemap_stream(
                         url_count += 1
                         has_valid_loc = True
                         if sitemap_type == "urlset":
-                            if (
-                                target_normalized_url is not None
-                                and not matched_target
-                                and normalize_url_for_comparison(text) == target_normalized_url
-                            ):
-                                matched_target = True
+                            norm_loc: str | None = None
+                            if target_normalized_url is not None and not matched_target:
+                                norm_loc = normalize_url_for_comparison(text)
+                                if norm_loc == target_normalized_url:
+                                    matched_target = True
+                            if collect_sample_candidates and len(sample_candidates) < total_candidate_cap:
+                                if norm_loc is None:
+                                    norm_loc = normalize_url_for_comparison(text)
+                                if norm_loc != target_normalized_url and norm_loc not in sample_seen:
+                                    section = section_prefix_for_url(text)
+                                    if sample_section_counts.get(section, 0) < per_section_candidate_cap:
+                                        sample_seen.add(norm_loc)
+                                        sample_section_counts[section] = sample_section_counts.get(section, 0) + 1
+                                        sample_candidates.append(text)
                         elif sitemap_type == "sitemapindex":
                             child_sitemaps.append(text)
                     elif field_tag == "lastmod":
@@ -1104,6 +1131,9 @@ async def _fetch_and_scan_sitemap(
     validate_url: UrlValidator,
     max_protocol_bytes: int | None = None,
     max_entries: int | None = None,
+    collect_sample_candidates: bool = False,
+    max_candidates_per_section: int | None = None,
+    max_total_candidates: int | None = None,
 ) -> tuple[str, bool, SitemapScanResult]:
     protocol_limit = (
         max_protocol_bytes
@@ -1375,6 +1405,9 @@ async def _fetch_and_scan_sitemap(
         target_normalized_url=target_normalized_url,
         is_gzip=is_gzip,
         pre_truncated=pre_truncated,
+        collect_sample_candidates=collect_sample_candidates,
+        max_candidates_per_section=max_candidates_per_section,
+        max_total_candidates=max_total_candidates,
     )
     return final_sitemap_url, True, scan_result
 
@@ -1391,6 +1424,7 @@ async def check_discovery(
     deadline: float | None = None,
     config: Settings | None = None,
     validate_url: UrlValidator = validate_public_url,
+    sample_candidates_out: list[str] | None = None,
 ) -> DiscoveryReport:
     cfg = config if config is not None else settings
     extracted_feeds = extract_feeds(raw_html, final_url, response_headers=response_headers)
@@ -1507,6 +1541,8 @@ async def check_discovery(
         nonlocal total_hreflang_links, total_malformed_hreflang, sample_malformed_hreflang
         nonlocal total_news_entries, total_malformed_news, sample_malformed_news
         nonlocal any_sitemap_truncated, incomplete_search
+        if sample_candidates_out is not None and scan.sample_candidates:
+            sample_candidates_out.extend(scan.sample_candidates)
         if scan.latest_dt is not None and (latest_dt is None or scan.latest_dt > latest_dt):
             latest_dt = scan.latest_dt
             latest_lastmod = scan.latest_lastmod
@@ -1579,6 +1615,9 @@ async def check_discovery(
                 max_protocol_bytes=cfg.max_sitemap_protocol_bytes,
                 max_entries=cfg.max_sitemap_entries,
                 validate_url=validate_url,
+                collect_sample_candidates=sample_candidates_out is not None,
+                max_candidates_per_section=cfg.site_sample_max_candidates_per_section,
+                max_total_candidates=cfg.site_sample_max_total_candidates,
             )
             visited_sitemaps.add(resolved_url)
 
@@ -1606,7 +1645,7 @@ async def check_discovery(
                         if resolved_child not in visited_sitemaps and resolved_child not in child_candidates:
                             child_candidates.append(resolved_child)
 
-        if child_candidates and not matched_final_url:
+        if child_candidates and (not matched_final_url or sample_candidates_out is not None):
             prioritized_children = [
                 url
                 for _, url in sorted(
@@ -1627,7 +1666,7 @@ async def check_discovery(
             children_to_check = prioritized_children[: cfg.max_sitemap_index_children]
 
             for child_url in children_to_check:
-                if matched_final_url:
+                if matched_final_url and sample_candidates_out is None:
                     break
                 if child_url in visited_sitemaps:
                     continue
@@ -1641,6 +1680,9 @@ async def check_discovery(
                     max_protocol_bytes=cfg.max_sitemap_protocol_bytes,
                     max_entries=cfg.max_sitemap_entries,
                     validate_url=validate_url,
+                    collect_sample_candidates=sample_candidates_out is not None,
+                    max_candidates_per_section=cfg.site_sample_max_candidates_per_section,
+                    max_total_candidates=cfg.site_sample_max_total_candidates,
                 )
                 visited_sitemaps.add(resolved_child_url)
 
@@ -1669,7 +1711,7 @@ async def check_discovery(
                 heapq.heappush(queue, ((0, 0, 0, idx), candidate, False))
                 seq += 1
 
-        while queue and not matched_final_url:
+        while queue and (not matched_final_url or sample_candidates_out is not None):
             if sitemaps_checked >= max_deep_sitemaps:
                 incomplete_search = True
                 findings.append(
@@ -1706,6 +1748,9 @@ async def check_discovery(
                     max_protocol_bytes=cfg.max_sitemap_protocol_bytes,
                     max_entries=cfg.max_sitemap_entries,
                     validate_url=validate_url,
+                    collect_sample_candidates=sample_candidates_out is not None,
+                    max_candidates_per_section=cfg.site_sample_max_candidates_per_section,
+                    max_total_candidates=cfg.site_sample_max_total_candidates,
                 )
                 resolved_url, found, scan = (
                     await asyncio.wait_for(coro, timeout=remaining_time)
