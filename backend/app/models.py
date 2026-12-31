@@ -171,6 +171,8 @@ class RobotsReport(BaseModel):
     evaluated_url: str | None = None
     search_passed: bool = True
     training_passed: bool = True
+    byte_length: int | None = None
+    truncated: bool = False
     crawl_delay: float | None = None
     crawl_delays: dict[str, float] = Field(default_factory=dict)
     page_directives: list[PageDirective] = Field(default_factory=list)
@@ -186,6 +188,7 @@ class RobotsReport(BaseModel):
     redirect_hops: list[RedirectHop] = Field(default_factory=list)
     waf_detected: bool = False
     waf_barriers: list[WafBarrier] = Field(default_factory=list)
+    findings: list[ValidationFinding] = Field(default_factory=list)
     error: str | None = None
 
 

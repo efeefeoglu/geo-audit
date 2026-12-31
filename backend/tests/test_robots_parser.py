@@ -271,14 +271,21 @@ def test_crawl_delay_exact_and_wildcard_groups_and_invalid_values():
 def test_robots_over_512_kib_truncates_consistently():
     from app.robots_parser import MAX_ROBOTS_BYTES
 
+    small_parser = RobotsTxtParser("User-agent: *\nAllow: /\n")
+    assert small_parser.truncated is False
+    assert small_parser.byte_length == len(b"User-agent: *\nAllow: /\n")
+
     header = "User-agent: *\nAllow: /docs/\n"
     # Pad past 512 KiB with comments so trailing Disallow is beyond MAX_ROBOTS_BYTES
     padding_line = "# " + ("x" * 1000) + "\n"
     repetitions = (MAX_ROBOTS_BYTES // len(padding_line.encode("utf-8"))) + 5
     robots_txt = header + (padding_line * repetitions) + "Disallow: /docs/\n"
-    assert len(robots_txt.encode("utf-8")) > MAX_ROBOTS_BYTES
+    expected_bytes = len(robots_txt.encode("utf-8"))
+    assert expected_bytes > MAX_ROBOTS_BYTES
 
     parser = RobotsTxtParser(robots_txt)
+    assert parser.truncated is True
+    assert parser.byte_length == expected_bytes
     res = parser.evaluate("OAI-SearchBot", "https://example.com/docs/guide")
     assert res.allowed is True
     assert res.matched_rule == "Allow: /docs/"

@@ -98,6 +98,7 @@ from .models import (
     TDMPolicyVerification,
     TDMRepFileReport,
     TDMSignal,
+    ValidationFinding,
     WafBarrier,
 )
 from .provenance import (
@@ -106,7 +107,7 @@ from .provenance import (
     verify_provenance_deep,
 )
 from .render_parity import analyze_render_parity
-from .robots_parser import RobotsTxtParser
+from .robots_parser import MAX_ROBOTS_BYTES, RobotsTxtParser
 from .security import validate_public_url
 from .token_budget import BPE_ENCODING_NAME, classify_token_budget_tier, count_bpe_tokens
 from .waf import ACCESS_BLOCK_STATUS_CODES, detect_waf_barriers
@@ -115,10 +116,32 @@ AI_AGENTS = tuple(AI_AGENT_CATEGORIES)
 _AI_AGENT_CATEGORY_BY_LOWER = {name.lower(): category for name, category in AI_AGENT_CATEGORIES.items()}
 CRAWLER_PROBE_USER_AGENTS: dict[str, str] = {
     "Googlebot": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+    "Bingbot": "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+    "Applebot": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+        "(KHTML, like Gecko) Version/17.4 Safari/605.1.15 "
+        "(Applebot/0.1; +http://www.apple.com/go/applebot)"
+    ),
     "OAI-SearchBot": "OAI-SearchBot/1.0; +https://openai.com/searchbot",
+    "ChatGPT-User": (
+        "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; "
+        "ChatGPT-User/1.0; +https://openai.com/bot"
+    ),
     "PerplexityBot": (
         "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; "
         "PerplexityBot/1.0; +https://perplexity.ai/perplexitybot)"
+    ),
+    "Perplexity-User": (
+        "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; "
+        "Perplexity-User/1.0; +https://perplexity.ai/perplexity-user)"
+    ),
+    "Claude-SearchBot": (
+        "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; "
+        "Claude-SearchBot/1.0; +searchbot@anthropic.com)"
+    ),
+    "Claude-User": (
+        "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; "
+        "Claude-User/1.0; +Claude-User@anthropic.com)"
     ),
     "ClaudeBot": (
         "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; "
@@ -597,8 +620,116 @@ async def _check_robots_with_text(
     tdm_signals = [sig for sig in (header_tdm, meta_tdm) if sig is not None]
     tdm_reservation, tdm_policy_url = _resolve_passive_tdm(tdm_signals)
     try:
-        _, text, _, _ = await _get_text(client, url, validate_redirects=True)
+        robots_response, text, response_byte_length, response_truncated = await _get_text(
+            client,
+            url,
+            validate_redirects=True,
+        )
         cleaned_text = text.lstrip("\ufeff")
+        robots_media_type = _normalize_media_type(
+            _get_header(getattr(robots_response, "headers", None), "content-type")
+        )
+        robots_barriers = detect_waf_barriers(robots_response, cleaned_text)
+        if robots_barriers:
+            _merge_waf_barriers(barriers, robots_barriers)
+            agents = _attach_live_probe_status(
+                [
+                    AgentRule(agent=agent, status="blocked", category=AI_AGENT_CATEGORIES[agent])
+                    for agent in AI_AGENTS
+                ],
+                crawler_probes,
+            )
+            return (
+                RobotsReport(
+                    url=url,
+                    found=False,
+                    passed=False,
+                    agents=agents,
+                    evaluated_url=target_url,
+                    search_passed=False,
+                    training_passed=False,
+                    byte_length=response_byte_length,
+                    truncated=response_truncated,
+                    page_directives=page_directives,
+                    content_signals=header_content_signals,
+                    malformed_content_signals=header_malformed_content_signals,
+                    content_usage=header_content_usage,
+                    malformed_content_usage=header_malformed_content_usage,
+                    tdm_signals=tdm_signals,
+                    tdm_reservation=tdm_reservation,
+                    tdm_policy_url=tdm_policy_url,
+                    redirect_count=len(redirect_hops),
+                    redirect_hops=redirect_hops,
+                    waf_detected=True,
+                    waf_barriers=barriers,
+                    findings=[
+                        ValidationFinding(
+                            code="robots_waf_interstitial",
+                            severity="error",
+                            message=(
+                                "robots.txt returned HTTP 200 with a WAF or bot-protection "
+                                "challenge interstitial instead of a robots.txt file."
+                            ),
+                            target=url,
+                        )
+                    ],
+                    error="HTTP 200 robots.txt response is a WAF challenge or bot-protection interstitial",
+                ),
+                None,
+            )
+
+        if robots_media_type in HTML_MEDIA_TYPES or _looks_like_html(cleaned_text):
+            agents = _attach_live_probe_status(
+                [
+                    AgentRule(agent=agent, status="allowed", category=AI_AGENT_CATEGORIES[agent])
+                    for agent in AI_AGENTS
+                ],
+                crawler_probes,
+            )
+            passed, search_passed, training_passed = _evaluate_robots_pass(
+                agents,
+                page_directives,
+                barriers,
+                crawler_probes,
+            )
+            return (
+                RobotsReport(
+                    url=url,
+                    found=False,
+                    passed=passed,
+                    agents=agents,
+                    evaluated_url=target_url,
+                    search_passed=search_passed,
+                    training_passed=training_passed,
+                    byte_length=response_byte_length,
+                    truncated=response_truncated,
+                    page_directives=page_directives,
+                    content_signals=header_content_signals,
+                    malformed_content_signals=header_malformed_content_signals,
+                    content_usage=header_content_usage,
+                    malformed_content_usage=header_malformed_content_usage,
+                    tdm_signals=tdm_signals,
+                    tdm_reservation=tdm_reservation,
+                    tdm_policy_url=tdm_policy_url,
+                    redirect_count=len(redirect_hops),
+                    redirect_hops=redirect_hops,
+                    waf_detected=waf_detected,
+                    waf_barriers=barriers,
+                    findings=[
+                        ValidationFinding(
+                            code="robots_html_soft_404",
+                            severity="warning",
+                            message=(
+                                "robots.txt returned HTTP 200 with HTML content (soft-404) "
+                                "instead of plain text; treated as missing."
+                            ),
+                            target=url,
+                        )
+                    ],
+                ),
+                None,
+            )
+
         robots_content_signals, robots_malformed_content_signals = parse_content_signals_from_robots(cleaned_text)
         content_signals = [*header_content_signals, *robots_content_signals]
         malformed_content_signals = [*header_malformed_content_signals, *robots_malformed_content_signals]
@@ -609,6 +740,8 @@ async def _check_robots_with_text(
         content_usage = [*header_content_usage, *robots_content_usage]
         malformed_content_usage = [*header_malformed_content_usage, *robots_malformed_content_usage]
         parser = RobotsTxtParser(cleaned_text)
+        byte_length = max(response_byte_length, parser.byte_length)
+        truncated = parser.truncated or response_truncated
         agents: list[AgentRule] = []
         for agent in AI_AGENTS:
             match = parser.evaluate(agent, target_url)
@@ -625,6 +758,33 @@ async def _check_robots_with_text(
         agents = _attach_live_probe_status(agents, crawler_probes)
         sitemaps = [entry.strip() for entry in parser.sitemaps if entry and entry.strip()]
         crawl_delays = parser.crawl_delays
+        findings: list[ValidationFinding] = []
+        if truncated:
+            findings.append(
+                ValidationFinding(
+                    code="robots_truncated",
+                    severity="warning",
+                    message=(
+                        f"robots.txt is {byte_length} bytes, exceeding the {MAX_ROBOTS_BYTES}-byte "
+                        "(512 KiB) RFC 9309 parsing limit; trailing rules were ignored."
+                    ),
+                    target=url,
+                )
+            )
+        max_crawl_delay = settings.robots_max_crawl_delay_seconds
+        for agent_group, delay in crawl_delays.items():
+            if delay > max_crawl_delay:
+                findings.append(
+                    ValidationFinding(
+                        code="robots_excessive_crawl_delay",
+                        severity="warning",
+                        message=(
+                            f"Crawl-delay of {delay:g}s for User-agent '{agent_group}' exceeds "
+                            f"the {max_crawl_delay:g}s threshold and may throttle crawling."
+                        ),
+                        target=agent_group,
+                    )
+                )
         passed, search_passed, training_passed = _evaluate_robots_pass(
             agents,
             page_directives,
@@ -640,6 +800,8 @@ async def _check_robots_with_text(
                 evaluated_url=target_url,
                 search_passed=search_passed,
                 training_passed=training_passed,
+                byte_length=byte_length,
+                truncated=truncated,
                 crawl_delay=crawl_delays.get("*"),
                 crawl_delays=crawl_delays,
                 page_directives=page_directives,
@@ -655,6 +817,7 @@ async def _check_robots_with_text(
                 redirect_hops=redirect_hops,
                 waf_detected=waf_detected,
                 waf_barriers=barriers,
+                findings=findings,
             ),
             cleaned_text,
         )
@@ -690,7 +853,100 @@ async def _check_robots_with_text(
         )
     except httpx.HTTPStatusError as exc:
         status_code = exc.response.status_code
+        err_body, _, _ = _decode_response_text(exc.response)
+        if status_code == 429:
+            robots_barriers = detect_waf_barriers(exc.response, err_body)
+            _merge_waf_barriers(barriers, robots_barriers)
+            agents = _attach_live_probe_status(
+                [
+                    AgentRule(agent=agent, status="blocked", category=AI_AGENT_CATEGORIES[agent])
+                    for agent in AI_AGENTS
+                ],
+                crawler_probes,
+            )
+            return (
+                RobotsReport(
+                    url=url,
+                    found=False,
+                    passed=False,
+                    agents=agents,
+                    evaluated_url=target_url,
+                    search_passed=False,
+                    training_passed=False,
+                    page_directives=page_directives,
+                    content_signals=header_content_signals,
+                    malformed_content_signals=header_malformed_content_signals,
+                    content_usage=header_content_usage,
+                    malformed_content_usage=header_malformed_content_usage,
+                    tdm_signals=tdm_signals,
+                    tdm_reservation=tdm_reservation,
+                    tdm_policy_url=tdm_policy_url,
+                    redirect_count=len(redirect_hops),
+                    redirect_hops=redirect_hops,
+                    waf_detected=bool(barriers),
+                    waf_barriers=barriers,
+                    findings=[
+                        ValidationFinding(
+                            code="robots_rate_limited",
+                            severity="error",
+                            message=(
+                                "robots.txt returned HTTP 429 Too Many Requests; treated as a "
+                                "temporary crawl hold per RFC 9309 Section 2.3.1.4."
+                            ),
+                            target=url,
+                        )
+                    ],
+                    error="HTTP 429 (Too Many Requests): temporary crawl hold per RFC 9309 Section 2.3.1.4",
+                ),
+                None,
+            )
         if 400 <= status_code <= 499:
+            robots_barriers = detect_waf_barriers(exc.response, err_body)
+            if robots_barriers:
+                _merge_waf_barriers(barriers, robots_barriers)
+                agents = _attach_live_probe_status(
+                    [
+                        AgentRule(agent=agent, status="blocked", category=AI_AGENT_CATEGORIES[agent])
+                        for agent in AI_AGENTS
+                    ],
+                    crawler_probes,
+                )
+                return (
+                    RobotsReport(
+                        url=url,
+                        found=False,
+                        passed=False,
+                        agents=agents,
+                        evaluated_url=target_url,
+                        search_passed=False,
+                        training_passed=False,
+                        page_directives=page_directives,
+                        content_signals=header_content_signals,
+                        malformed_content_signals=header_malformed_content_signals,
+                        content_usage=header_content_usage,
+                        malformed_content_usage=header_malformed_content_usage,
+                        tdm_signals=tdm_signals,
+                        tdm_reservation=tdm_reservation,
+                        tdm_policy_url=tdm_policy_url,
+                        redirect_count=len(redirect_hops),
+                        redirect_hops=redirect_hops,
+                        waf_detected=True,
+                        waf_barriers=barriers,
+                        findings=[
+                            ValidationFinding(
+                                code="robots_waf_blocked",
+                                severity="error",
+                                message=(
+                                    f"robots.txt returned HTTP {status_code} with WAF or "
+                                    "access-control barriers."
+                                ),
+                                target=url,
+                            )
+                        ],
+                        error=f"HTTP {status_code}: robots.txt blocked by WAF or access control",
+                    ),
+                    None,
+                )
             agents = _attach_live_probe_status(
                 [
                     AgentRule(agent=agent, status="allowed", category=AI_AGENT_CATEGORIES[agent])

@@ -24,6 +24,7 @@ def test_expanded_ai_agent_categories_and_robots_ai_policy_parsing():
     expected_new_agents = {
         "Googlebot": "search",
         "Bingbot": "search",
+        "Applebot": "search",
         "DuckAssistBot": "search",
         "MistralAI-User": "search",
         "Meta-ExternalFetcher": "search",
@@ -61,6 +62,7 @@ def test_expanded_ai_agent_categories_and_robots_ai_policy_parsing():
 
     assert by_agent["Googlebot"].status == "allowed"
     assert by_agent["Bingbot"].status == "allowed"
+    assert by_agent["Applebot"].status == "allowed"
     assert by_agent["MistralAI-User"].status == "allowed"
     assert by_agent["Meta-ExternalFetcher"].status == "allowed"
     assert by_agent["Google-CloudVertexBot"].status == "allowed"
@@ -206,7 +208,19 @@ def test_probe_detects_gptbot_403_block_and_flags_parity_without_failing_search_
     assert report.crawl_access.passed is False
 
     probes_by_agent = {probe.agent: probe for probe in report.crawl_access.crawler_probes}
-    assert set(probes_by_agent) == {"Googlebot", "OAI-SearchBot", "PerplexityBot", "ClaudeBot", "GPTBot"}
+    assert set(probes_by_agent) == {
+        "Googlebot",
+        "Bingbot",
+        "Applebot",
+        "OAI-SearchBot",
+        "ChatGPT-User",
+        "PerplexityBot",
+        "Perplexity-User",
+        "Claude-SearchBot",
+        "Claude-User",
+        "ClaudeBot",
+        "GPTBot",
+    }
 
     gpt_probe = probes_by_agent["GPTBot"]
     assert gpt_probe.status_code == 403
@@ -248,7 +262,21 @@ def test_baseline_waf_block_distinguishes_allowed_search_crawler_probes(monkeypa
         url = str(request.url)
         ua = request.headers.get("user-agent", "")
         if url == "https://selective.example/docs":
-            if any(bot in ua for bot in ("Googlebot", "OAI-SearchBot", "PerplexityBot")):
+            ua_lower = ua.lower()
+            if any(
+                token in ua_lower
+                for token in (
+                    "googlebot",
+                    "bingbot",
+                    "applebot",
+                    "oai-searchbot",
+                    "chatgpt-user",
+                    "perplexitybot",
+                    "perplexity-user",
+                    "claude-searchbot",
+                    "claude-user",
+                )
+            ):
                 return httpx.Response(200, headers={"content-type": "text/html"}, text=page_html)
             return httpx.Response(
                 403,
@@ -449,3 +477,96 @@ def test_crawler_probes_enforce_timeout_and_bounded_concurrency(monkeypatch):
     assert by_agent["Googlebot"].timed_out is False
     assert by_agent["Googlebot"].accessible is True
     assert by_agent["Googlebot"].parity_passed is True
+
+
+def test_default_crawler_probes_include_expanded_ai_search_and_user_fetchers_with_official_uas():
+    required_agents = {
+        "Googlebot",
+        "Bingbot",
+        "Applebot",
+        "OAI-SearchBot",
+        "ChatGPT-User",
+        "PerplexityBot",
+        "Perplexity-User",
+        "Claude-SearchBot",
+        "Claude-User",
+        "ClaudeBot",
+        "GPTBot",
+    }
+    cfg = Settings()
+    assert required_agents.issubset(set(cfg.crawler_probe_agents))
+
+    for agent in required_agents:
+        assert agent in auditor.CRAWLER_PROBE_USER_AGENTS
+        ua = auditor._crawler_probe_user_agent(agent)
+        assert ua != agent
+        assert agent.lower() in ua.lower()
+        assert "+" in ua or "http" in ua.lower() or "@" in ua
+
+
+@pytest.mark.parametrize(
+    ("robots_status", "robots_headers", "robots_body", "expect_waf"),
+    [
+        (429, {"retry-after": "120"}, "Rate limit exceeded", True),
+        (
+            403,
+            {"cf-mitigated": "challenge", "server": "cloudflare"},
+            "<html><title>Just a moment...</title><body>cloudflare</body></html>",
+            True,
+        ),
+        (
+            200,
+            {"content-type": "text/html"},
+            "<html><head><title>Just a moment...</title></head>"
+            "<body><script src='/cdn-cgi/challenge-platform/scripts/jsd/main.js'></script></body></html>",
+            True,
+        ),
+    ],
+)
+def test_run_audit_never_marks_robots_passed_on_429_waf_403_or_html_interstitial(
+    monkeypatch,
+    robots_status: int,
+    robots_headers: dict[str, str],
+    robots_body: str,
+    expect_waf: bool,
+):
+    page_html = (
+        "<html><head><title>Article</title></head>"
+        "<body><main><h1>Article</h1><p>Public article body for crawlers.</p></main></body></html>"
+    )
+
+    async def allow_url(url: str) -> None:
+        return None
+
+    async def fake_render(url: str) -> str:
+        return page_html
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://hardened.example/article":
+            return httpx.Response(200, headers={"content-type": "text/html"}, text=page_html)
+        if url == "https://hardened.example/robots.txt":
+            return httpx.Response(robots_status, headers=robots_headers, text=robots_body)
+        return httpx.Response(404, text="Not found")
+
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", allow_url)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_async_client)
+
+    report = asyncio.run(run_audit("https://hardened.example/article"))
+
+    assert report.robots.found is False
+    assert report.robots.passed is False
+    assert report.robots.search_passed is False
+    assert report.robots.training_passed is False
+    assert report.robots.error is not None
+    assert report.robots.waf_detected is expect_waf
+    if expect_waf:
+        assert len(report.robots.waf_barriers) >= 1
+    assert all(rule.status == "blocked" for rule in report.robots.agents)
