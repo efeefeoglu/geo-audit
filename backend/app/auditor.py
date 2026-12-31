@@ -11,7 +11,6 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 from bs4 import BeautifulSoup
-from markdown_it import MarkdownIt
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
@@ -44,6 +43,13 @@ from .discovery import (
     parse_sitemap_xml,
 )
 from .dom_snapshot import DOMSnapshot, HEADING_TAGS, LANDMARK_TAGS, WORD_RE, build_dom_snapshot
+from .llms_audit import (
+    ALLOWED_LLMS_MEDIA_TYPES,
+    analyze_llms_markdown as _analyze_llms_markdown,
+    audit_llms,
+    check_llms_file as _check_llms_file_impl,
+    evaluate_llms_report_passed as _evaluate_llms_report_passed,
+)
 from .markdown_delivery import (
     MARKDOWN_MEDIA_TYPES,
     NegotiatedMarkdownProbe,
@@ -137,9 +143,6 @@ _UNAVAILABLE_AFTER_WEEKDAY_RE = re.compile(
 _PARAM_DIRECTIVE_START_RE = re.compile(
     r"^(max-snippet|max-image-preview|max-video-preview|unavailable_after)\s*:\s*(.*)$",
     re.IGNORECASE,
-)
-ALLOWED_LLMS_MEDIA_TYPES = frozenset(
-    {"text/plain", "text/markdown", "text/x-markdown", "application/octet-stream"}
 )
 HTML_MEDIA_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 JSON_MEDIA_TYPES = frozenset({"application/json", "application/ld+json", "application/odrl+json"})
@@ -853,566 +856,19 @@ def _looks_like_html(text: str) -> bool:
     return bool(HTML_BODY_PREFIX_RE.match(text.lstrip("\ufeff")))
 
 
-def _is_llms_full_url(url: str) -> bool:
-    path = urlsplit(url).path.rstrip("/").lower()
-    return path.endswith("/llms-full.txt") or path == "llms-full.txt"
-
-
-@dataclass
-class _ParsedLLMsLink:
-    url: str
-    valid_syntax: bool
-    has_description: bool = False
-    error: str | None = None
-
-
-@dataclass
-class _LLMsMarkdownAnalysis:
-    has_h1: bool = False
-    has_blockquote_summary: bool = False
-    section_count: int = 0
-    link_count: int = 0
-    invalid_link_count: int = 0
-    described_link_count: int = 0
-    body_word_count: int = 0
-    body_paragraph_count: int = 0
-    valid_links: list[str] = field(default_factory=list)
-    parsed_links: list[_ParsedLLMsLink] = field(default_factory=list)
-
-
-@dataclass
-class _LinkProbeResult:
-    reachable: bool
-    status_code: int | None = None
-    error: str | None = None
-    ssrf_blocked: bool = False
-
-
-def _estimate_tokens(text: str) -> int:
-    """Compute exact cl100k_base BPE token count offline."""
-    return count_bpe_tokens(text)
-
-
-def _normalize_llms_link_with_error(raw_href: str | None, base_url: str | None) -> tuple[str | None, str | None]:
-    if raw_href is None:
-        return None, "Empty link URL"
-    href = raw_href.strip()
-    if not href:
-        return None, "Empty link URL"
-    if any(ch.isspace() or ord(ch) < 32 for ch in href):
-        return None, "URL contains whitespace or control characters"
-
-    try:
-        parsed_raw = urlsplit(href)
-    except ValueError:
-        return None, "Malformed URL syntax"
-
-    if parsed_raw.scheme:
-        if parsed_raw.scheme.lower() not in {"http", "https"}:
-            return None, f"Unsupported URL scheme '{parsed_raw.scheme.lower()}'"
-        resolved = href
-    else:
-        if "://" in href:
-            return None, "Malformed URL syntax"
-        if not base_url:
-            return None, "Relative URL cannot be resolved without a base URL"
-        try:
-            resolved = urljoin(base_url, href)
-        except ValueError:
-            return None, "Malformed relative URL"
-
-    try:
-        parsed = urlsplit(resolved)
-        _ = parsed.port
-    except ValueError:
-        return None, "Malformed URL port or authority"
-
-    scheme = parsed.scheme.lower()
-    hostname = parsed.hostname
-    if scheme not in {"http", "https"} or not parsed.netloc or not hostname:
-        return None, "URL must be a valid HTTP(S) address with a hostname"
-    if parsed.username or parsed.password:
-        return None, "URLs containing credentials are not supported"
-    if ".." in hostname or hostname.startswith("."):
-        return None, "Invalid hostname in URL"
-
-    return urlunsplit((scheme, parsed.netloc, parsed.path, parsed.query, "")), None
-
-
-def _normalize_llms_link(raw_href: str | None, base_url: str | None) -> str | None:
-    normalized, _ = _normalize_llms_link_with_error(raw_href, base_url)
-    return normalized
-
-
-def _has_list_link_description(children: Sequence[object], close_index: int) -> bool:
-    trailing_parts: list[str] = []
-    for token in children[close_index + 1 :]:
-        token_type = getattr(token, "type", "")
-        if token_type in {"link_open", "softbreak", "hardbreak"}:
-            break
-        if token_type in {"text", "code_inline"}:
-            content = getattr(token, "content", "")
-            if content:
-                trailing_parts.append(content)
-    trailing_text = "".join(trailing_parts).strip()
-    if not trailing_text:
-        return False
-    return bool(WORD_RE.search(trailing_text))
-
-
-def _analyze_llms_markdown(text: str, base_url: str | None = None) -> _LLMsMarkdownAnalysis:
-    parser = MarkdownIt()
-    # Allow AST parsing of all link schemes (e.g. javascript:, data:) so our
-    # validator explicitly flags unsupported schemes instead of silently dropping them.
-    parser.validateLink = lambda _url: True  # type: ignore[method-assign]
-    tokens = parser.parse(text)
-    analysis = _LLMsMarkdownAnalysis()
-    blockquote_depth = 0
-    list_item_depth = 0
-    in_heading = False
-    in_paragraph = False
-    paragraph_has_words = False
-    seen_valid_links: set[str] = set()
-
-    for token in tokens:
-        if token.type == "heading_open":
-            in_heading = True
-            if token.tag == "h1":
-                analysis.has_h1 = True
-            elif token.tag == "h2":
-                analysis.section_count += 1
-        elif token.type == "heading_close":
-            in_heading = False
-        elif token.type == "paragraph_open":
-            in_paragraph = True
-            paragraph_has_words = False
-        elif token.type == "paragraph_close":
-            if in_paragraph and not in_heading and paragraph_has_words:
-                analysis.body_paragraph_count += 1
-            in_paragraph = False
-            paragraph_has_words = False
-        elif token.type == "blockquote_open":
-            blockquote_depth += 1
-        elif token.type == "blockquote_close":
-            blockquote_depth = max(0, blockquote_depth - 1)
-        elif token.type == "list_item_open":
-            list_item_depth += 1
-        elif token.type == "list_item_close":
-            list_item_depth = max(0, list_item_depth - 1)
-        elif token.type in {"fence", "code_block"}:
-            if not in_heading and token.content:
-                analysis.body_word_count += len(WORD_RE.findall(token.content))
-        elif token.type == "inline":
-            if blockquote_depth > 0 and token.content.strip():
-                analysis.has_blockquote_summary = True
-            if not in_heading and token.content:
-                words = len(WORD_RE.findall(token.content))
-                if words > 0:
-                    analysis.body_word_count += words
-                    if in_paragraph:
-                        paragraph_has_words = True
-            if token.children:
-                children = token.children
-                open_link_stack: list[_ParsedLLMsLink] = []
-                for idx, child in enumerate(children):
-                    if child.type == "link_open":
-                        raw_href = child.attrGet("href")
-                        analysis.link_count += 1
-                        normalized, syntax_error = _normalize_llms_link_with_error(raw_href, base_url)
-                        if normalized is None:
-                            analysis.invalid_link_count += 1
-                            display_url = (raw_href or "").strip() or "(empty)"
-                            entry = _ParsedLLMsLink(
-                                url=display_url,
-                                valid_syntax=False,
-                                error=syntax_error,
-                            )
-                        else:
-                            entry = _ParsedLLMsLink(
-                                url=normalized,
-                                valid_syntax=True,
-                            )
-                            if normalized not in seen_valid_links:
-                                seen_valid_links.add(normalized)
-                                analysis.valid_links.append(normalized)
-                        analysis.parsed_links.append(entry)
-                        open_link_stack.append(entry)
-                    elif child.type == "link_close":
-                        entry = open_link_stack.pop() if open_link_stack else None
-                        if list_item_depth > 0 and _has_list_link_description(children, idx):
-                            analysis.described_link_count += 1
-                            if entry is not None:
-                                entry.has_description = True
-
-    return analysis
-
-
-async def _probe_llms_link(
-    client: httpx.AsyncClient,
-    url: str,
-    *,
-    timeout: float,
-    max_redirects: int,
-) -> _LinkProbeResult:
-    """Probe a single link URL with SSRF-safe manual redirect validation."""
-    deadline = time.monotonic() + timeout
-
-    def _remaining_timeout() -> float:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise asyncio.TimeoutError()
-        return remaining
-
-    async def _request_with_redirects(method: Literal["HEAD", "GET"], start_url: str) -> tuple[int, str, str | None]:
-        current_url = start_url
-        hops = 0
-        while True:
-            await validate_public_url(current_url)
-            step_timeout = _remaining_timeout()
-            if method == "HEAD":
-                response = await client.head(current_url, follow_redirects=False, timeout=step_timeout)
-                status_code = int(response.status_code)
-                is_redirect = response.is_redirect
-                location = response.headers.get("location")
-                response_url = str(response.url)
-            else:
-                async with client.stream(
-                    "GET",
-                    current_url,
-                    follow_redirects=False,
-                    timeout=step_timeout,
-                ) as response:
-                    status_code = int(response.status_code)
-                    is_redirect = response.is_redirect
-                    location = response.headers.get("location")
-                    response_url = str(response.url)
-
-            if is_redirect:
-                if not location:
-                    return status_code, current_url, "Redirect response missing Location header"
-                hops += 1
-                if hops > max_redirects:
-                    raise httpx.TooManyRedirects(
-                        "Exceeded maximum link probe redirects",
-                        request=response.request,
-                    )
-                current_url = urljoin(response_url, location)
-                continue
-
-            return status_code, current_url, None
-
-    try:
-        status_code, final_url, redirect_error = await asyncio.wait_for(
-            _request_with_redirects("HEAD", url),
-            timeout=_remaining_timeout(),
-        )
-        if redirect_error is None and status_code in {405, 501}:
-            status_code, _, redirect_error = await asyncio.wait_for(
-                _request_with_redirects("GET", final_url),
-                timeout=_remaining_timeout(),
-            )
-    except ValueError as exc:
-        return _LinkProbeResult(reachable=False, status_code=None, error=str(exc), ssrf_blocked=True)
-    except httpx.TooManyRedirects as exc:
-        return _LinkProbeResult(
-            reachable=False,
-            status_code=None,
-            error=str(exc) or "Exceeded maximum link probe redirects",
-        )
-    except (asyncio.TimeoutError, httpx.TimeoutException):
-        return _LinkProbeResult(reachable=False, status_code=None, error="Request timed out")
-    except httpx.HTTPError as exc:
-        return _LinkProbeResult(
-            reachable=False,
-            status_code=None,
-            error=str(exc) or exc.__class__.__name__,
-        )
-
-    if redirect_error is not None:
-        return _LinkProbeResult(reachable=False, status_code=status_code, error=redirect_error)
-
-    if 200 <= status_code < 400:
-        return _LinkProbeResult(reachable=True, status_code=status_code)
-    return _LinkProbeResult(reachable=False, status_code=status_code, error=f"HTTP {status_code}")
-
-
-async def _probe_llms_links(
-    client: httpx.AsyncClient,
-    urls: Sequence[str],
-    *,
-    mode: LLMsLinkCheckMode = "sampled",
-) -> tuple[dict[str, _LinkProbeResult], int, bool]:
-    """Probe deduplicated HTTP(S) links honoring mode-specific caps and overall timeout budgets.
-
-    Returns (probe_results_by_url, ssrf_blocked_count, was_capped_or_timed_out).
-    """
-    if mode == "syntax":
-        return {}, 0, False
-
-    if mode == "full":
-        max_links = max(0, settings.llms_full_max_links_to_check)
-        overall_budget = max(0.0, settings.llms_full_probe_budget_seconds)
-    else:
-        max_links = max(0, settings.llms_max_links_to_check)
-        overall_budget = max(0.0, settings.llms_sampled_probe_budget_seconds)
-
-    targets = list(urls[:max_links])
-    was_capped = len(urls) > len(targets)
-    if not targets:
-        return {}, 0, was_capped
-    if overall_budget <= 0:
-        return {}, 0, True
-
-    semaphore = asyncio.Semaphore(max(1, settings.llms_link_check_concurrency))
-    probe_timeout = settings.llms_link_probe_timeout_seconds
-    max_redirects = settings.llms_link_max_redirect_hops
-    overall_deadline = time.monotonic() + overall_budget
-
-    async def _bounded_probe(target_url: str) -> tuple[str, _LinkProbeResult | None]:
-        async with semaphore:
-            remaining = overall_deadline - time.monotonic()
-            if remaining <= 0:
-                return target_url, None
-            step_timeout = min(probe_timeout, remaining)
-            result = await _probe_llms_link(
-                client,
-                target_url,
-                timeout=step_timeout,
-                max_redirects=max_redirects,
-            )
-            return target_url, result
-
-    raw_results = await asyncio.gather(*(_bounded_probe(target) for target in targets))
-    probe_results: dict[str, _LinkProbeResult] = {}
-    for target_url, result in raw_results:
-        if result is None:
-            was_capped = True
-            continue
-        probe_results[target_url] = result
-
-    ssrf_blocked_count = sum(1 for result in probe_results.values() if result.ssrf_blocked)
-    return probe_results, ssrf_blocked_count, was_capped
-
-
-def _build_llms_link_checks(
-    parsed_links: Sequence[_ParsedLLMsLink],
-    probe_results: Mapping[str, _LinkProbeResult],
-) -> tuple[list[LLMsLinkCheck], bool]:
-    """Build bounded per-link diagnostic records deduplicating valid URLs in first-seen order."""
-    entries: list[LLMsLinkCheck] = []
-    valid_by_url: dict[str, LLMsLinkCheck] = {}
-
-    for parsed in parsed_links:
-        if parsed.valid_syntax:
-            existing = valid_by_url.get(parsed.url)
-            if existing is not None:
-                if parsed.has_description and not existing.has_description:
-                    existing.has_description = True
-                continue
-            probe = probe_results.get(parsed.url)
-            record = LLMsLinkCheck(
-                url=parsed.url,
-                valid_syntax=True,
-                has_description=parsed.has_description,
-                reachable=probe.reachable if probe is not None else None,
-                status_code=probe.status_code if probe is not None else None,
-                error=probe.error if probe is not None else None,
-            )
-            valid_by_url[parsed.url] = record
-            entries.append(record)
-        else:
-            entries.append(
-                LLMsLinkCheck(
-                    url=parsed.url,
-                    valid_syntax=False,
-                    has_description=parsed.has_description,
-                    reachable=None,
-                    status_code=None,
-                    error=parsed.error,
-                )
-            )
-
-    max_reported = max(0, settings.llms_max_link_checks_reported)
-    truncated = len(entries) > max_reported
-    return entries[:max_reported], truncated
-
-
-def _evaluate_llms_report_passed(llms_files: Sequence[LLMsFileReport]) -> bool:
-    found_files = [item for item in llms_files if item.found]
-    if not found_files:
-        return False
-    has_valid_file = any(
-        item.valid_markdown and item.invalid_link_count == 0 and item.broken_link_count == 0
-        for item in found_files
-    )
-    has_critical_failure = any(
-        not item.valid_markdown or item.invalid_link_count > 0 or item.broken_link_count > 0
-        for item in found_files
-    )
-    return has_valid_file and not has_critical_failure
-
-
 async def check_llms_file(
     client: httpx.AsyncClient,
     url: str,
     *,
     link_check_mode: LLMsLinkCheckMode = "sampled",
 ) -> LLMsFileReport:
-    try:
-        response, text, byte_length, truncated = await _get_text(client, url, validate_redirects=True)
-        media_type = _normalize_media_type(response.headers.get("content-type"))
-        is_full = _is_llms_full_url(url)
-        estimated_tokens = _estimate_tokens(text)
-        token_budget = (
-            settings.llms_full_txt_token_budget if is_full else settings.llms_txt_token_budget
-        )
-        token_budget_tier = classify_token_budget_tier(estimated_tokens, token_budget)
-        exceeds_token_budget = estimated_tokens > token_budget
-        issues: list[str] = []
-
-        if media_type in HTML_MEDIA_TYPES:
-            issues.append(f"Returned {media_type} instead of Markdown or plain text")
-        elif media_type is not None and media_type not in ALLOWED_LLMS_MEDIA_TYPES:
-            issues.append(f"Unsupported Content-Type '{media_type}'; expected Markdown or plain text")
-        elif _looks_like_html(text):
-            issues.append("Returned HTML document instead of Markdown or plain text")
-
-        if issues:
-            if exceeds_token_budget:
-                issues.append(
-                    f"Exact token count ({estimated_tokens:,}, {BPE_ENCODING_NAME}) exceeds recommended budget "
-                    f"({token_budget:,} tokens)"
-                )
-            return LLMsFileReport(
-                url=url,
-                found=True,
-                valid_markdown=False,
-                has_h1=False,
-                content_type=media_type,
-                byte_length=byte_length,
-                truncated=truncated,
-                link_check_mode=link_check_mode,
-                estimated_tokens=estimated_tokens,
-                token_encoding=BPE_ENCODING_NAME,
-                token_budget_tier=token_budget_tier,
-                exceeds_token_budget=exceeds_token_budget,
-                issues=issues,
-            )
-
-        base_url = str(getattr(response, "url", "") or url)
-        analysis = _analyze_llms_markdown(text, base_url=base_url)
-
-        if not analysis.has_h1:
-            issues.append("Missing H1 title heading")
-
-        if is_full:
-            has_substantive_body = (
-                analysis.body_word_count >= settings.llms_full_min_body_words
-                and (analysis.section_count > 0 or analysis.body_paragraph_count >= 2)
-            ) or (truncated and analysis.body_word_count > 0)
-            if not has_substantive_body:
-                issues.append(
-                    "llms-full.txt appears to be a stub; expected substantive body content "
-                    f"(at least {settings.llms_full_min_body_words} non-heading words with an H2 "
-                    "section or multiple paragraphs)"
-                )
-            valid_markdown = analysis.has_h1 and has_substantive_body
-        else:
-            if not analysis.has_blockquote_summary and analysis.section_count == 0:
-                issues.append("Missing blockquote summary or H2 section headings")
-            if analysis.link_count == 0:
-                issues.append("Missing Markdown links")
-            valid_link_count = analysis.link_count - analysis.invalid_link_count
-            valid_markdown = (
-                analysis.has_h1
-                and (analysis.has_blockquote_summary or analysis.section_count > 0)
-                and valid_link_count > 0
-            )
-
-        if analysis.invalid_link_count > 0:
-            issues.append(
-                f"Found {analysis.invalid_link_count} invalid Markdown link(s) "
-                "(unsupported scheme or malformed URL)"
-            )
-
-        probe_results, ssrf_blocked_count, probed_truncated = await _probe_llms_links(
-            client,
-            analysis.valid_links,
-            mode=link_check_mode,
-        )
-        checked_link_count = len(probe_results)
-        broken_link_count = sum(1 for result in probe_results.values() if not result.reachable)
-        link_checks, reported_truncated = _build_llms_link_checks(analysis.parsed_links, probe_results)
-        link_checks_truncated = probed_truncated or reported_truncated
-
-        if broken_link_count > 0:
-            ssrf_note = (
-                f" ({ssrf_blocked_count} blocked by SSRF protection)"
-                if ssrf_blocked_count > 0
-                else ""
-            )
-            issues.append(
-                f"Found {broken_link_count} broken or unreachable link(s) out of "
-                f"{checked_link_count} checked{ssrf_note}"
-            )
-
-        if exceeds_token_budget:
-            issues.append(
-                f"Exact token count ({estimated_tokens:,}, {BPE_ENCODING_NAME}) exceeds recommended budget "
-                f"({token_budget:,} tokens)"
-            )
-
-        return LLMsFileReport(
-            url=url,
-            found=True,
-            valid_markdown=valid_markdown,
-            has_h1=analysis.has_h1,
-            content_type=media_type,
-            byte_length=byte_length,
-            truncated=truncated,
-            has_blockquote_summary=analysis.has_blockquote_summary,
-            section_count=analysis.section_count,
-            link_count=analysis.link_count,
-            invalid_link_count=analysis.invalid_link_count,
-            checked_link_count=checked_link_count,
-            broken_link_count=broken_link_count,
-            described_link_count=analysis.described_link_count,
-            link_check_mode=link_check_mode,
-            link_checks=link_checks,
-            link_checks_truncated=link_checks_truncated,
-            estimated_tokens=estimated_tokens,
-            token_encoding=BPE_ENCODING_NAME,
-            token_budget_tier=token_budget_tier,
-            exceeds_token_budget=exceeds_token_budget,
-            issues=issues,
-        )
-    except ValueError as exc:
-        return LLMsFileReport(
-            url=url,
-            found=False,
-            valid_markdown=False,
-            has_h1=False,
-            link_check_mode=link_check_mode,
-            error=str(exc),
-        )
-    except httpx.HTTPStatusError as exc:
-        return LLMsFileReport(
-            url=url,
-            found=False,
-            valid_markdown=False,
-            has_h1=False,
-            link_check_mode=link_check_mode,
-            error=f"HTTP {exc.response.status_code}",
-        )
-    except httpx.HTTPError as exc:
-        return LLMsFileReport(
-            url=url,
-            found=False,
-            valid_markdown=False,
-            has_h1=False,
-            link_check_mode=link_check_mode,
-            error=str(exc),
-        )
+    return await _check_llms_file_impl(
+        client,
+        url,
+        link_check_mode=link_check_mode,
+        validate_url=validate_public_url,
+        fetch_text=_get_text,
+    )
 
 
 _DEFAULT_CHECK_LLMS_FILE = check_llms_file
@@ -2394,7 +1850,29 @@ async def run_audit(
         is_html = crawl_access.is_html
         html_for_parsing = raw_html if is_html else ""
 
-        async def _robots_and_discovery() -> tuple[RobotsReport, DiscoveryReport, str | None]:
+        async def _run_llms_audit(robots_text: str | None) -> LLMsReport:
+            if check_llms_file is _DEFAULT_CHECK_LLMS_FILE:
+                return await audit_llms(
+                    client,
+                    final_url,
+                    link_check_mode=llms_link_check_mode,
+                    response_headers=raw_response.headers,
+                    html=html_for_parsing,
+                    robots_text=robots_text,
+                    validate_url=validate_public_url,
+                    fetch_text=_get_text,
+                )
+            fallback_files = list(
+                await asyncio.gather(
+                    *(check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt"))
+                )
+            )
+            return LLMsReport(
+                passed=_evaluate_llms_report_passed(fallback_files),
+                files=fallback_files,
+            )
+
+        async def _robots_discovery_and_llms() -> tuple[RobotsReport, DiscoveryReport, str | None, LLMsReport]:
             robots_kwargs: dict[str, object] = {}
             if response_history:
                 robots_kwargs["response_history"] = response_history
@@ -2417,17 +1895,20 @@ async def run_audit(
                     **robots_kwargs,
                 )
                 robots_text = None
-            discovery_report = await check_discovery(
-                client,
-                root,
-                final_url,
-                html_for_parsing,
-                robots_report.sitemaps,
-                response_headers=raw_response.headers,
-                depth=depth,
-                deadline=deep_deadline,
+            discovery_report, llms_report = await asyncio.gather(
+                check_discovery(
+                    client,
+                    root,
+                    final_url,
+                    html_for_parsing,
+                    robots_report.sitemaps,
+                    response_headers=raw_response.headers,
+                    depth=depth,
+                    deadline=deep_deadline,
+                ),
+                _run_llms_audit(robots_text),
             )
-            return robots_report, discovery_report, robots_text
+            return robots_report, discovery_report, robots_text, llms_report
 
         if not is_html:
             media_label = media_type or "unknown"
@@ -2513,8 +1994,7 @@ async def run_audit(
                 ],
             )
 
-            robots_discovery_task = _robots_and_discovery()
-            llms_tasks = [check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt")]
+            robots_discovery_llms_task = _robots_discovery_and_llms()
             tdmrep_task = fetch_tdmrep_file(client, root, final_url)
             ai_txt_task = fetch_ai_txt_file(client, root, final_url)
             agent_discovery_task = check_agent_discovery(
@@ -2535,16 +2015,13 @@ async def run_audit(
                 deadline=probe_deadline,
             )
             (
-                (robots, discovery, robots_text),
-                llms_txt,
-                llms_full_txt,
+                (robots, discovery, robots_text, llms_report),
                 tdmrep_file,
                 ai_txt_file,
                 agent_discovery,
                 (crawler_probes, probe_parity_passed),
             ) = await asyncio.gather(
-                robots_discovery_task,
-                *llms_tasks,
+                robots_discovery_llms_task,
                 tdmrep_task,
                 ai_txt_task,
                 agent_discovery_task,
@@ -2598,13 +2075,12 @@ async def run_audit(
                     }
                 )
 
-            llms_files = [llms_txt, llms_full_txt]
             return AuditResponse(
                 requested_url=url,
                 final_url=final_url,
                 robots=robots,
                 crawl_access=crawl_access,
-                llms=LLMsReport(passed=_evaluate_llms_report_passed(llms_files), files=llms_files),
+                llms=llms_report,
                 javascript=javascript,
                 schema=schema_report,
                 content_structure=content_structure,
@@ -2635,8 +2111,7 @@ async def run_audit(
             is_gated=crawl_access.access_gate_detected,
             page_url=final_url,
         )
-        robots_discovery_task = _robots_and_discovery()
-        llms_tasks = [check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt")]
+        robots_discovery_llms_task = _robots_discovery_and_llms()
         javascript_task = _javascript_with_snapshot()
         tdmrep_task = fetch_tdmrep_file(client, root, final_url)
         ai_txt_task = fetch_ai_txt_file(client, root, final_url)
@@ -2683,9 +2158,7 @@ async def run_audit(
             deadline=probe_deadline,
         )
         (
-            (robots, discovery, robots_text),
-            llms_txt,
-            llms_full_txt,
+            (robots, discovery, robots_text, llms_report),
             (javascript, rendered_html, rendered_snapshot),
             tdmrep_file,
             ai_txt_file,
@@ -2693,8 +2166,7 @@ async def run_audit(
             (markdown_delivery, markdown_probe),
             (crawler_probes, probe_parity_passed),
         ) = await asyncio.gather(
-            robots_discovery_task,
-            *llms_tasks,
+            robots_discovery_llms_task,
             javascript_task,
             tdmrep_task,
             ai_txt_task,
@@ -2885,13 +2357,12 @@ async def run_audit(
                 }
             )
 
-    llms_files = [llms_txt, llms_full_txt]
     return AuditResponse(
         requested_url=url,
         final_url=final_url,
         robots=robots,
         crawl_access=crawl_access,
-        llms=LLMsReport(passed=_evaluate_llms_report_passed(llms_files), files=llms_files),
+        llms=llms_report,
         javascript=javascript,
         schema=schema_report,
         content_structure=content_structure,
