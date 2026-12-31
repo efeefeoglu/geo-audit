@@ -3012,14 +3012,16 @@ def test_api_audit_populates_passive_signals_on_robots_and_discovery_without_ext
         }
     ]
 
-    # Exact outbound requests including /ai.txt, well-known agent/API probes, bounded feed probe, and crawler probes
+    # Exact outbound requests including /ai.txt, well-known agent/API probes, bounded feed probe, subpath llms probes, and crawler probes
     probe_count = len(auditor.settings.crawler_probe_agents)
     requested_urls = [url for url, _ in requests_made]
-    assert len(requests_made) == 14 + probe_count
+    assert len(requests_made) == 16 + probe_count
     assert requested_urls.count("https://example.com/robots.txt") == 1
     assert requested_urls.count("https://example.com/sitemap.xml") == 1
     assert requested_urls.count("https://example.com/llms.txt") == 1
     assert requested_urls.count("https://example.com/llms-full.txt") == 1
+    assert requested_urls.count("https://example.com/docs/llms.txt") == 1
+    assert requested_urls.count("https://example.com/docs/llms-full.txt") == 1
     assert requested_urls.count("https://example.com/.well-known/tdmrep.json") == 1
     assert requested_urls.count("https://example.com/ai.txt") == 1
     assert requested_urls.count("https://example.com/.well-known/agent-card.json") == 1

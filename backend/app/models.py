@@ -189,6 +189,9 @@ class RobotsReport(BaseModel):
     error: str | None = None
 
 
+LLMsDiscoverySource = Literal["root", "subpath", "http_link_header", "html_link"]
+
+
 class LLMsLinkCheck(BaseModel):
     url: str
     valid_syntax: bool = True
@@ -196,6 +199,7 @@ class LLMsLinkCheck(BaseModel):
     reachable: bool | None = None
     status_code: int | None = None
     error: str | None = None
+    robots_blocked_agents: list[str] = Field(default_factory=list)
 
 
 class LLMsFileReport(BaseModel):
@@ -217,16 +221,40 @@ class LLMsFileReport(BaseModel):
     link_checks: list[LLMsLinkCheck] = Field(default_factory=list)
     link_checks_truncated: bool = False
     estimated_tokens: int = 0
+    required_tokens: int | None = None
+    optional_tokens: int | None = None
+    token_count_truncated: bool = False
     token_encoding: str | None = None
     token_budget_tier: Literal["compact", "standard", "large", "oversized"] | None = None
     exceeds_token_budget: bool = False
+    discovery_source: LLMsDiscoverySource | None = None
+    robots_blocked_agents: list[str] = Field(default_factory=list)
     issues: list[str] = Field(default_factory=list)
     error: str | None = None
+
+
+class LLMsParityReport(BaseModel):
+    llms_url: str
+    llms_full_url: str
+    h1_title_match: bool | None = None
+    llms_h1_title: str | None = None
+    llms_full_h1_title: str | None = None
+    h2_overlap_ratio: float | None = None
+    missing_h2_headings: list[str] = Field(default_factory=list)
+    word_count_ratio: float | None = None
+    token_count_ratio: float | None = None
+    full_smaller_than_index: bool = False
+    md_link_count: int = 0
+    covered_md_link_count: int = 0
+    md_link_coverage_ratio: float | None = None
+    passed: bool = True
+    issues: list[str] = Field(default_factory=list)
 
 
 class LLMsReport(BaseModel):
     passed: bool
     files: list[LLMsFileReport]
+    parity: LLMsParityReport | None = None
 
 
 class JavaScriptReport(BaseModel):
