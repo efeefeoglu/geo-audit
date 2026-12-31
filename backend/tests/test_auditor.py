@@ -1739,6 +1739,7 @@ def test_run_audit_and_api_endpoint_serialize_provenance_without_extra_requests(
         "https://example.com/.well-known/agent-card.json",
         "https://example.com/.well-known/agent.json",
         "https://example.com/.well-known/api-catalog",
+        "https://example.com/.well-known/oauth-protected-resource/article",
         "https://example.com/.well-known/oauth-protected-resource",
         "https://example.com/.well-known/mcp/server-card.json",
     }
@@ -3107,7 +3108,7 @@ def test_api_audit_populates_passive_signals_on_robots_and_discovery_without_ext
     # Exact outbound requests including /ai.txt, well-known agent/API probes, bounded feed probe, subpath llms probes, and crawler probes
     probe_count = len(auditor.settings.crawler_probe_agents)
     requested_urls = [url for url, _ in requests_made]
-    assert len(requests_made) == 16 + probe_count
+    assert len(requests_made) == 17 + probe_count
     assert requested_urls.count("https://example.com/robots.txt") == 1
     assert requested_urls.count("https://example.com/sitemap.xml") == 1
     assert requested_urls.count("https://example.com/llms.txt") == 1
@@ -3119,6 +3120,7 @@ def test_api_audit_populates_passive_signals_on_robots_and_discovery_without_ext
     assert requested_urls.count("https://example.com/.well-known/agent-card.json") == 1
     assert requested_urls.count("https://example.com/.well-known/agent.json") == 1
     assert requested_urls.count("https://example.com/.well-known/api-catalog") == 1
+    assert requested_urls.count("https://example.com/.well-known/oauth-protected-resource/docs/page") == 1
     assert requested_urls.count("https://example.com/.well-known/oauth-protected-resource") == 1
     assert requested_urls.count("https://example.com/.well-known/mcp/server-card.json") == 1
     assert requested_urls.count("https://example.com/feed.xml") == 1

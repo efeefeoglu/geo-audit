@@ -15,13 +15,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit
 
+from bs4 import BeautifulSoup
 import httpx
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover - optional fallback if PyYAML unavailable
+    yaml = None  # type: ignore[assignment]
 
 from .config import Settings, settings
 from .http_links import parse_link_headers
@@ -30,7 +37,9 @@ from .models import (
     AgentDiscoveryReport,
     AgentLinkRelation,
     ApiCatalogReport,
+    EndpointReachabilityCheck,
     MCPServerCardReport,
+    OAuthAuthorizationServerCheck,
     OAuthProtectedResourceReport,
     ValidationFinding,
 )
@@ -42,13 +51,34 @@ AGENT_CARD_PATH = ".well-known/agent-card.json"
 LEGACY_AGENT_CARD_PATH = ".well-known/agent.json"
 API_CATALOG_PATH = ".well-known/api-catalog"
 OAUTH_PROTECTED_RESOURCE_PATH = ".well-known/oauth-protected-resource"
+OAUTH_AUTHORIZATION_SERVER_PATH = ".well-known/oauth-authorization-server"
+OPENID_CONFIGURATION_PATH = ".well-known/openid-configuration"
 MCP_SERVER_CARD_PATH = ".well-known/mcp/server-card.json"
 
-API_LINK_RELATIONS = ("api-catalog", "service-desc", "service-doc", "status")
+API_LINK_RELATIONS = ("api-catalog", "service-desc", "service-doc", "status", "describedby")
 API_CATALOG_RELATIONS = ("service-desc", "service-doc", "status")
-DEEP_VERIFIABLE_RELATIONS = frozenset({"api-catalog", "service-desc"})
+DEEP_VERIFIABLE_RELATIONS = frozenset({"api-catalog", "service-desc", "describedby"})
 ABSENT_STATUS_CODES = frozenset({404, 410})
 ACCESS_DENIED_STATUS_CODES = frozenset({401, 403})
+ENDPOINT_CONSTRAINED_STATUS_CODES = frozenset({401, 403, 405})
+
+HTML_MEDIA_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+YAML_MEDIA_TYPES = frozenset(
+    {
+        "application/yaml",
+        "application/x-yaml",
+        "text/yaml",
+        "text/x-yaml",
+        "application/openapi+yaml",
+        "application/vnd.oai.openapi",
+        "application/vnd.oai.openapi+yaml",
+    }
+)
+_WWW_AUTH_RESOURCE_METADATA_RE = re.compile(
+    r'(?:^|[\s,])resource_metadata\s*=\s*(?:"([^"]+)"|([^\s,;]+))',
+    re.IGNORECASE,
+)
+_HTML_SNIFF_RE = re.compile(r"^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)", re.IGNORECASE)
 
 
 @dataclass
@@ -112,6 +142,710 @@ def _parse_json_object(text: str) -> tuple[dict[str, Any] | None, str | None]:
     if not isinstance(parsed, dict):
         return None, "Manifest JSON root must be a JSON object."
     return parsed, None
+
+
+def _normalized_origin(url: str | None) -> tuple[str, str, int | None] | None:
+    if not isinstance(url, str) or not url.strip():
+        return None
+    try:
+        parsed = urlsplit(url.strip())
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in {"http", "https"} or not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
+def _iter_header_values(
+    headers: httpx.Headers | Mapping[str, str] | None,
+    header_name: str,
+) -> list[str]:
+    if not headers:
+        return []
+    target = header_name.lower()
+    if hasattr(headers, "get_list"):
+        raw_values = headers.get_list(target)  # type: ignore[union-attr]
+        return [v for v in raw_values if isinstance(v, str) and v.strip()]
+    values: list[str] = []
+    for key, val in headers.items():
+        if isinstance(key, str) and key.lower() == target and isinstance(val, str) and val.strip():
+            values.append(val)
+    return values
+
+
+def _extract_www_authenticate_resource_metadata(
+    response_headers: httpx.Headers | Mapping[str, str] | None,
+    base_url: str,
+) -> str | None:
+    for header_val in _iter_header_values(response_headers, "www-authenticate"):
+        match = _WWW_AUTH_RESOURCE_METADATA_RE.search(header_val)
+        if not match:
+            continue
+        raw_url = match.group(1) or match.group(2)
+        resolved = _resolve_href(raw_url, base_url)
+        if resolved:
+            return resolved
+    return None
+
+
+def _build_oauth_protected_resource_candidates(
+    root: str,
+    final_url: str,
+    response_headers: httpx.Headers | Mapping[str, str] | None,
+) -> list[tuple[str, Literal["www_authenticate", "path_well_known", "root_well_known"]]]:
+    candidates: list[tuple[str, Literal["www_authenticate", "path_well_known", "root_well_known"]]] = []
+    seen: set[str] = set()
+
+    www_auth_url = _extract_www_authenticate_resource_metadata(response_headers, final_url)
+    if www_auth_url and www_auth_url not in seen:
+        seen.add(www_auth_url)
+        candidates.append((www_auth_url, "www_authenticate"))
+
+    parsed_final = urlsplit(final_url)
+    suffix_path = parsed_final.path.rstrip("/")
+    if suffix_path and suffix_path != "/":
+        path_url = urljoin(root, f"{OAUTH_PROTECTED_RESOURCE_PATH}{suffix_path}")
+        if path_url not in seen:
+            seen.add(path_url)
+            candidates.append((path_url, "path_well_known"))
+
+    root_url = urljoin(root, OAUTH_PROTECTED_RESOURCE_PATH)
+    if root_url not in seen:
+        seen.add(root_url)
+        candidates.append((root_url, "root_well_known"))
+
+    return candidates
+
+
+def _build_auth_server_metadata_urls(issuer: str) -> tuple[str, str]:
+    parsed = urlsplit(issuer.strip())
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    path = parsed.path.rstrip("/")
+    if path and path != "/":
+        rfc8414_url = f"{origin}/{OAUTH_AUTHORIZATION_SERVER_PATH}{path}"
+        oidc_url = f"{origin}{path}/{OPENID_CONFIGURATION_PATH}"
+    else:
+        rfc8414_url = f"{origin}/{OAUTH_AUTHORIZATION_SERVER_PATH}"
+        oidc_url = f"{origin}/{OPENID_CONFIGURATION_PATH}"
+    return rfc8414_url, oidc_url
+
+
+def _is_json_media_type(media_type: str | None) -> bool:
+    if not media_type:
+        return False
+    return media_type == "application/json" or media_type.endswith("+json")
+
+
+def _is_yaml_media_type(media_type: str | None) -> bool:
+    if not media_type:
+        return False
+    return media_type in YAML_MEDIA_TYPES or media_type.endswith("+yaml")
+
+
+def _looks_like_html(text: str) -> bool:
+    stripped = text.lstrip("\ufeff").strip()
+    if not stripped:
+        return False
+    return bool(_HTML_SNIFF_RE.match(stripped))
+
+
+def _parse_spec_document(
+    text: str,
+    *,
+    content_type: str | None,
+    url: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    stripped = text.lstrip("\ufeff").strip()
+    if not stripped:
+        return None, "Specification body is empty."
+    if _looks_like_html(stripped):
+        return None, "Response body appears to be HTML instead of a machine-readable API specification."
+
+    path_lower = urlsplit(url).path.lower()
+    prefer_yaml = _is_yaml_media_type(content_type) or (
+        not _is_json_media_type(content_type) and path_lower.endswith((".yaml", ".yml"))
+    )
+
+    if not prefer_yaml:
+        try:
+            parsed = json.loads(stripped)
+            if not isinstance(parsed, dict):
+                return None, "Specification JSON root must be a JSON object."
+            return parsed, None
+        except (json.JSONDecodeError, TypeError, ValueError) as json_exc:
+            if _is_json_media_type(content_type):
+                return None, f"Invalid JSON syntax: {json_exc}"
+            if yaml is None:
+                return None, f"Invalid JSON syntax: {json_exc}"
+            try:
+                parsed_yaml = yaml.safe_load(stripped)
+            except yaml.YAMLError as yaml_exc:
+                return None, f"Invalid JSON/YAML syntax: {yaml_exc}"
+            if not isinstance(parsed_yaml, dict):
+                return None, "Specification root must be a mapping/object."
+            return parsed_yaml, None
+
+    if yaml is None:
+        try:
+            parsed = json.loads(stripped)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            return None, f"YAML parser unavailable and body is not valid JSON: {exc}"
+        if not isinstance(parsed, dict):
+            return None, "Specification root must be an object."
+        return parsed, None
+
+    try:
+        parsed_yaml = yaml.safe_load(stripped)
+    except yaml.YAMLError as exc:
+        return None, f"Invalid YAML syntax: {exc}"
+    if not isinstance(parsed_yaml, dict):
+        return None, "Specification YAML root must be a mapping/object."
+    return parsed_yaml, None
+
+
+def _validate_deep_api_link_target(
+    url: str,
+    rels: set[str],
+    fetch: _ManifestFetchResult,
+) -> tuple[dict[str, Any], list[ValidationFinding]]:
+    """Validate a deep-fetched api-catalog, service-desc, or describedby target."""
+    target = fetch.final_url or url
+    findings: list[ValidationFinding] = []
+
+    if fetch.ssrf_blocked:
+        findings.append(
+            ValidationFinding(
+                code="agent_link_ssrf_blocked",
+                severity="error",
+                message=f"Advertised API link '{url}' blocked by SSRF policy: {fetch.error}",
+                target=url,
+            )
+        )
+        return (
+            {
+                "reachable": False,
+                "status_code": fetch.status_code,
+                "content_type": fetch.content_type,
+                "valid_media_type": None,
+                "valid_spec": False,
+                "spec_format": None,
+                "byte_length": fetch.byte_length,
+                "truncated": False,
+                "error": fetch.error,
+            },
+            findings,
+        )
+
+    if (
+        fetch.redirect_error
+        or fetch.error
+        or fetch.status_code is None
+        or not (200 <= fetch.status_code < 300)
+    ):
+        detail = fetch.redirect_error or fetch.error or (
+            f"HTTP {fetch.status_code}" if fetch.status_code is not None else "unreachable"
+        )
+        findings.append(
+            ValidationFinding(
+                code="agent_link_unreachable",
+                severity="warning",
+                message=f"Advertised API link '{url}' is unreachable: {detail}",
+                target=url,
+            )
+        )
+        return (
+            {
+                "reachable": False,
+                "status_code": fetch.status_code,
+                "content_type": fetch.content_type,
+                "valid_media_type": None,
+                "valid_spec": False,
+                "spec_format": None,
+                "byte_length": fetch.byte_length,
+                "truncated": False,
+                "error": detail,
+            },
+            findings,
+        )
+
+    is_catalog_only = rels == {"api-catalog"}
+    if is_catalog_only:
+        valid_media_type = fetch.content_type == "application/linkset+json"
+    else:
+        valid_media_type = _is_json_media_type(fetch.content_type) or _is_yaml_media_type(fetch.content_type)
+
+    if not valid_media_type:
+        expected_desc = (
+            "'application/linkset+json'"
+            if is_catalog_only
+            else "a JSON or YAML API specification media type"
+        )
+        findings.append(
+            ValidationFinding(
+                code="agent_link_invalid_media_type",
+                severity="error",
+                message=(
+                    f"Advertised API link '{url}' returned Content-Type "
+                    f"'{fetch.content_type or 'unknown'}' instead of {expected_desc}."
+                ),
+                target=target,
+            )
+        )
+
+    if fetch.truncated:
+        msg = f"Advertised API link '{url}' exceeded max_agent_manifest_bytes and was truncated."
+        findings.append(
+            ValidationFinding(
+                code="agent_link_truncated",
+                severity="error",
+                message=msg,
+                target=target,
+            )
+        )
+        return (
+            {
+                "reachable": True,
+                "status_code": fetch.status_code,
+                "content_type": fetch.content_type,
+                "valid_media_type": valid_media_type,
+                "valid_spec": False,
+                "spec_format": None,
+                "byte_length": fetch.byte_length,
+                "truncated": True,
+                "error": msg,
+            },
+            findings,
+        )
+
+    if fetch.content_type in HTML_MEDIA_TYPES or _looks_like_html(fetch.text):
+        msg = (
+            f"Advertised API link '{url}' returned an HTML document instead of a "
+            "machine-readable API specification."
+        )
+        findings.append(
+            ValidationFinding(
+                code="agent_link_invalid_spec",
+                severity="error",
+                message=msg,
+                target=target,
+            )
+        )
+        return (
+            {
+                "reachable": True,
+                "status_code": fetch.status_code,
+                "content_type": fetch.content_type,
+                "valid_media_type": valid_media_type,
+                "valid_spec": False,
+                "spec_format": None,
+                "byte_length": fetch.byte_length,
+                "truncated": False,
+                "error": msg,
+            },
+            findings,
+        )
+
+    data, parse_error = _parse_spec_document(
+        fetch.text,
+        content_type=fetch.content_type,
+        url=target,
+    )
+    if data is None:
+        msg = f"Advertised API link '{url}' failed specification parsing: {parse_error}"
+        findings.append(
+            ValidationFinding(
+                code="agent_link_invalid_spec",
+                severity="error",
+                message=msg,
+                target=target,
+            )
+        )
+        return (
+            {
+                "reachable": True,
+                "status_code": fetch.status_code,
+                "content_type": fetch.content_type,
+                "valid_media_type": valid_media_type,
+                "valid_spec": False,
+                "spec_format": None,
+                "byte_length": fetch.byte_length,
+                "truncated": False,
+                "error": parse_error,
+            },
+            findings,
+        )
+
+    spec_format: str | None = None
+    linkset = data.get("linkset")
+    has_valid_linkset = (
+        isinstance(linkset, list)
+        and len(linkset) > 0
+        and all(isinstance(entry, dict) for entry in linkset)
+    )
+    raw_openapi = data.get("openapi")
+    has_openapi_3 = isinstance(raw_openapi, str) and raw_openapi.strip().startswith("3.")
+    raw_swagger = data.get("swagger")
+    has_swagger_2 = isinstance(raw_swagger, str) and raw_swagger.strip().startswith("2.")
+
+    if is_catalog_only:
+        if has_valid_linkset:
+            spec_format = "linkset"
+    else:
+        if has_openapi_3:
+            spec_format = "openapi_3"
+        elif has_swagger_2:
+            spec_format = "swagger_2"
+        elif has_valid_linkset:
+            spec_format = "linkset"
+
+    if spec_format is None:
+        expected_struct = (
+            "a valid RFC 9727 linkset object"
+            if is_catalog_only
+            else "an OpenAPI 3.x, Swagger 2.0, or RFC 9727 linkset document"
+        )
+        msg = f"Advertised API link '{url}' does not match {expected_struct}."
+        findings.append(
+            ValidationFinding(
+                code="agent_link_invalid_spec",
+                severity="error",
+                message=msg,
+                target=target,
+            )
+        )
+        return (
+            {
+                "reachable": True,
+                "status_code": fetch.status_code,
+                "content_type": fetch.content_type,
+                "valid_media_type": valid_media_type,
+                "valid_spec": False,
+                "spec_format": None,
+                "byte_length": fetch.byte_length,
+                "truncated": False,
+                "error": msg,
+            },
+            findings,
+        )
+
+    return (
+        {
+            "reachable": True,
+            "status_code": fetch.status_code,
+            "content_type": fetch.content_type,
+            "valid_media_type": valid_media_type,
+            "valid_spec": True,
+            "spec_format": spec_format,
+            "byte_length": fetch.byte_length,
+            "truncated": False,
+            "error": None,
+        },
+        findings,
+    )
+
+
+def _validate_auth_server_metadata(
+    auth_server: str,
+    metadata_url: str,
+    metadata_type: Literal["oauth_authorization_server", "openid_configuration"],
+    fetch: _ManifestFetchResult,
+) -> tuple[OAuthAuthorizationServerCheck, list[ValidationFinding]]:
+    """Validate an RFC 8414 or OpenID Connect authorization server metadata document."""
+    target = fetch.final_url or metadata_url
+    findings: list[ValidationFinding] = []
+
+    if fetch.ssrf_blocked:
+        msg = f"OAuth authorization server metadata probe for '{auth_server}' blocked by SSRF policy: {fetch.error}"
+        findings.append(
+            ValidationFinding(
+                code="oauth_auth_server_ssrf_blocked",
+                severity="error",
+                message=msg,
+                target=target,
+            )
+        )
+        return (
+            OAuthAuthorizationServerCheck(
+                authorization_server=auth_server,
+                metadata_url=metadata_url,
+                final_url=fetch.final_url,
+                metadata_type=metadata_type,
+                reachable=False,
+                status_code=fetch.status_code,
+                content_type=fetch.content_type,
+                passed=False,
+                error=fetch.error,
+            ),
+            findings,
+        )
+
+    if (
+        fetch.redirect_error
+        or fetch.error
+        or fetch.status_code is None
+        or not (200 <= fetch.status_code < 300)
+    ):
+        detail = fetch.redirect_error or fetch.error or (
+            f"HTTP {fetch.status_code}" if fetch.status_code is not None else "unreachable"
+        )
+        msg = f"OAuth authorization server metadata for '{auth_server}' at '{metadata_url}' is unreachable: {detail}"
+        findings.append(
+            ValidationFinding(
+                code="oauth_auth_server_unreachable",
+                severity="error",
+                message=msg,
+                target=target,
+            )
+        )
+        return (
+            OAuthAuthorizationServerCheck(
+                authorization_server=auth_server,
+                metadata_url=metadata_url,
+                final_url=fetch.final_url,
+                metadata_type=metadata_type,
+                reachable=False,
+                status_code=fetch.status_code,
+                content_type=fetch.content_type,
+                passed=False,
+                error=detail,
+            ),
+            findings,
+        )
+
+    valid_media_type = _is_json_media_type(fetch.content_type)
+    if not valid_media_type:
+        findings.append(
+            ValidationFinding(
+                code="oauth_auth_server_invalid_media_type",
+                severity="error",
+                message=(
+                    f"OAuth authorization server metadata at '{target}' returned Content-Type "
+                    f"'{fetch.content_type or 'unknown'}' instead of 'application/json'."
+                ),
+                target=target,
+            )
+        )
+
+    if fetch.truncated:
+        msg = f"OAuth authorization server metadata at '{target}' exceeded max_agent_manifest_bytes and was truncated."
+        findings.append(
+            ValidationFinding(
+                code="oauth_auth_server_truncated",
+                severity="error",
+                message=msg,
+                target=target,
+            )
+        )
+        return (
+            OAuthAuthorizationServerCheck(
+                authorization_server=auth_server,
+                metadata_url=metadata_url,
+                final_url=fetch.final_url,
+                metadata_type=metadata_type,
+                reachable=True,
+                status_code=fetch.status_code,
+                content_type=fetch.content_type,
+                valid_media_type=valid_media_type,
+                valid_json=False,
+                passed=False,
+                error=msg,
+            ),
+            findings,
+        )
+
+    data, json_error = _parse_json_object(fetch.text)
+    if data is None:
+        findings.append(
+            ValidationFinding(
+                code="oauth_auth_server_invalid_json",
+                severity="error",
+                message=f"OAuth authorization server metadata at '{target}' is not valid JSON: {json_error}",
+                target=target,
+            )
+        )
+        return (
+            OAuthAuthorizationServerCheck(
+                authorization_server=auth_server,
+                metadata_url=metadata_url,
+                final_url=fetch.final_url,
+                metadata_type=metadata_type,
+                reachable=True,
+                status_code=fetch.status_code,
+                content_type=fetch.content_type,
+                valid_media_type=valid_media_type,
+                valid_json=False,
+                passed=False,
+                error=json_error,
+            ),
+            findings,
+        )
+
+    raw_issuer = data.get("issuer")
+    issuer = raw_issuer.strip() if isinstance(raw_issuer, str) and raw_issuer.strip() else None
+    issuer_matches = bool(issuer) and issuer.rstrip("/") == auth_server.strip().rstrip("/")
+    error_msg: str | None = None
+    if not issuer_matches:
+        error_msg = (
+            f"OAuth authorization server metadata 'issuer' ('{issuer or 'missing'}') "
+            f"does not match declared authorization server '{auth_server}'."
+        )
+        findings.append(
+            ValidationFinding(
+                code="oauth_auth_server_issuer_mismatch",
+                severity="error",
+                message=error_msg,
+                target=target,
+            )
+        )
+
+    passed = valid_media_type and issuer_matches
+    return (
+        OAuthAuthorizationServerCheck(
+            authorization_server=auth_server,
+            metadata_url=metadata_url,
+            final_url=fetch.final_url,
+            metadata_type=metadata_type,
+            reachable=True,
+            status_code=fetch.status_code,
+            content_type=fetch.content_type,
+            valid_media_type=valid_media_type,
+            valid_json=True,
+            issuer=issuer,
+            issuer_matches=issuer_matches,
+            passed=passed,
+            error=error_msg,
+        ),
+        findings,
+    )
+
+
+def _validate_endpoint_reachability(
+    endpoint_url: str,
+    fetch: _ManifestFetchResult,
+    *,
+    code_prefix: str,
+    label: str,
+) -> tuple[EndpointReachabilityCheck, list[ValidationFinding]]:
+    """Classify HTTP reachability of a declared agent or MCP endpoint."""
+    target = fetch.final_url or endpoint_url
+    findings: list[ValidationFinding] = []
+
+    if fetch.ssrf_blocked:
+        msg = f"{label} endpoint '{endpoint_url}' blocked by SSRF policy: {fetch.error}"
+        findings.append(
+            ValidationFinding(
+                code=f"{code_prefix}_endpoint_ssrf_blocked",
+                severity="error",
+                message=msg,
+                target=target,
+            )
+        )
+        return (
+            EndpointReachabilityCheck(
+                url=endpoint_url,
+                final_url=fetch.final_url,
+                reachable=False,
+                status_code=fetch.status_code,
+                content_type=fetch.content_type,
+                auth_or_method_constrained=False,
+                error=fetch.error,
+            ),
+            findings,
+        )
+
+    if fetch.redirect_error or fetch.error or fetch.status_code is None:
+        detail = fetch.redirect_error or fetch.error or "unreachable"
+        msg = f"{label} endpoint '{endpoint_url}' is unreachable: {detail}"
+        findings.append(
+            ValidationFinding(
+                code=f"{code_prefix}_endpoint_unreachable",
+                severity="error",
+                message=msg,
+                target=target,
+            )
+        )
+        return (
+            EndpointReachabilityCheck(
+                url=endpoint_url,
+                final_url=fetch.final_url,
+                reachable=False,
+                status_code=fetch.status_code,
+                content_type=fetch.content_type,
+                auth_or_method_constrained=False,
+                error=detail,
+            ),
+            findings,
+        )
+
+    if 200 <= fetch.status_code < 300:
+        return (
+            EndpointReachabilityCheck(
+                url=endpoint_url,
+                final_url=fetch.final_url,
+                reachable=True,
+                status_code=fetch.status_code,
+                content_type=fetch.content_type,
+                auth_or_method_constrained=False,
+                error=None,
+            ),
+            findings,
+        )
+
+    if fetch.status_code in ENDPOINT_CONSTRAINED_STATUS_CODES:
+        findings.append(
+            ValidationFinding(
+                code=f"{code_prefix}_endpoint_constrained",
+                severity="info",
+                message=(
+                    f"{label} endpoint '{endpoint_url}' returned HTTP {fetch.status_code} "
+                    "(endpoint reachable; requires authentication or a different HTTP method)."
+                ),
+                target=target,
+            )
+        )
+        return (
+            EndpointReachabilityCheck(
+                url=endpoint_url,
+                final_url=fetch.final_url,
+                reachable=True,
+                status_code=fetch.status_code,
+                content_type=fetch.content_type,
+                auth_or_method_constrained=True,
+                error=None,
+            ),
+            findings,
+        )
+
+    detail = f"HTTP {fetch.status_code}"
+    msg = f"{label} endpoint '{endpoint_url}' is unreachable ({detail})."
+    findings.append(
+        ValidationFinding(
+            code=f"{code_prefix}_endpoint_unreachable",
+            severity="error",
+            message=msg,
+            target=target,
+        )
+    )
+    return (
+        EndpointReachabilityCheck(
+            url=endpoint_url,
+            final_url=fetch.final_url,
+            reachable=False,
+            status_code=fetch.status_code,
+            content_type=fetch.content_type,
+            auth_or_method_constrained=False,
+            error=detail,
+        ),
+        findings,
+    )
 
 
 async def _fetch_bounded_manifest(
@@ -693,6 +1427,8 @@ def validate_oauth_protected_resource(
     fetch: _ManifestFetchResult,
     *,
     canonical_url: str,
+    expected_origin: str | None = None,
+    discovery_source: Literal["root_well_known", "path_well_known", "www_authenticate"] | None = None,
 ) -> OAuthProtectedResourceReport:
     """Validate an RFC 9728 OAuth 2.0 Protected Resource Metadata document."""
     if (
@@ -714,6 +1450,7 @@ def validate_oauth_protected_resource(
             found=False,
             status_code=fetch.status_code,
             content_type=fetch.content_type,
+            discovery_source=discovery_source,
             passed=passed,
             findings=findings,
             error=error,
@@ -757,6 +1494,7 @@ def validate_oauth_protected_resource(
             valid_schema=False,
             byte_length=fetch.byte_length,
             truncated=True,
+            discovery_source=discovery_source,
             passed=False,
             findings=findings,
             error=msg,
@@ -783,6 +1521,7 @@ def validate_oauth_protected_resource(
             valid_schema=False,
             byte_length=fetch.byte_length,
             truncated=False,
+            discovery_source=discovery_source,
             passed=False,
             findings=findings,
             error=json_error,
@@ -794,6 +1533,27 @@ def validate_oauth_protected_resource(
     resource = raw_resource.strip() if _is_valid_http_url(raw_resource) else None
     if not resource:
         schema_errors.append("Missing or invalid required HTTP(S) URI field 'resource'.")
+
+    resource_origin_aligned: bool | None = None
+    origin_mismatch_msg: str | None = None
+    if resource and expected_origin:
+        res_origin = _normalized_origin(resource)
+        exp_origin = _normalized_origin(expected_origin)
+        if res_origin is not None and exp_origin is not None:
+            resource_origin_aligned = res_origin == exp_origin
+            if not resource_origin_aligned:
+                origin_mismatch_msg = (
+                    f"RFC 9728 OAuth Protected Resource 'resource' ('{resource}') "
+                    f"does not match audited origin '{expected_origin}'."
+                )
+                findings.append(
+                    ValidationFinding(
+                        code="oauth_protected_resource_origin_mismatch",
+                        severity="error",
+                        message=origin_mismatch_msg,
+                        target=target,
+                    )
+                )
 
     raw_auth_servers = data.get("authorization_servers")
     authorization_servers: list[str] = []
@@ -830,7 +1590,7 @@ def validate_oauth_protected_resource(
         )
 
     valid_schema = not schema_errors
-    passed = valid_media_type and valid_schema
+    passed = valid_media_type and valid_schema and (resource_origin_aligned is not False)
     return OAuthProtectedResourceReport(
         url=canonical_url,
         final_url=fetch.final_url,
@@ -842,13 +1602,15 @@ def validate_oauth_protected_resource(
         valid_schema=valid_schema,
         byte_length=fetch.byte_length,
         truncated=False,
+        discovery_source=discovery_source,
         resource=resource,
+        resource_origin_aligned=resource_origin_aligned,
         authorization_servers=authorization_servers,
         scopes_supported=scopes_supported,
         bearer_methods_supported=bearer_methods_supported,
         passed=passed,
         findings=findings,
-        error=schema_errors[0] if schema_errors else None,
+        error=schema_errors[0] if schema_errors else origin_mismatch_msg,
     )
 
 
@@ -977,10 +1739,27 @@ def validate_mcp_server_card(
         elif isinstance(first, dict) and isinstance(first.get("type"), str) and first["type"].strip():
             transport = first["type"].strip()
 
-    raw_endpoint = data.get("endpoint") or data.get("url")
-    if raw_endpoint is None and isinstance(raw_transport, dict):
-        raw_endpoint = raw_transport.get("endpoint") or raw_transport.get("url")
-    endpoint = raw_endpoint.strip() if isinstance(raw_endpoint, str) and raw_endpoint.strip() else None
+    endpoint_present = False
+    raw_endpoint: Any = None
+    if "endpoint" in data:
+        endpoint_present = True
+        raw_endpoint = data["endpoint"]
+    elif "url" in data:
+        endpoint_present = True
+        raw_endpoint = data["url"]
+    elif isinstance(raw_transport, dict) and "endpoint" in raw_transport:
+        endpoint_present = True
+        raw_endpoint = raw_transport["endpoint"]
+    elif isinstance(raw_transport, dict) and "url" in raw_transport:
+        endpoint_present = True
+        raw_endpoint = raw_transport["url"]
+
+    endpoint: str | None = None
+    if endpoint_present and raw_endpoint is not None:
+        if _is_valid_http_url(raw_endpoint):
+            endpoint = raw_endpoint.strip()
+        else:
+            schema_errors.append("Field 'endpoint' must be a valid HTTP(S) URL when present.")
 
     capabilities: list[str] = []
     raw_capabilities = data.get("capabilities")
@@ -1035,8 +1814,9 @@ def validate_mcp_server_card(
 def extract_api_link_relations(
     response_headers: httpx.Headers | Mapping[str, str] | None,
     base_url: str,
+    html: str | None = None,
 ) -> list[AgentLinkRelation]:
-    """Extract RFC 8288 HTTP Link headers for API discovery relations."""
+    """Extract RFC 8288 HTTP Link headers and HTML <link> elements for API discovery relations."""
     parsed_links = parse_link_headers(response_headers, base_url=base_url)
     relations: list[AgentLinkRelation] = []
     seen: set[tuple[str, str]] = set()
@@ -1056,6 +1836,53 @@ def extract_api_link_relations(
                         source="http_link_header",
                     )
                 )
+
+    if isinstance(html, str) and html.strip():
+        soup = BeautifulSoup(html, "html.parser")
+        for tag in soup.find_all("link"):
+            raw_rel = tag.get("rel")
+            if not raw_rel:
+                continue
+            if isinstance(raw_rel, str):
+                rel_tokens = {tok.strip().lower() for tok in raw_rel.split() if tok.strip()}
+            elif isinstance(raw_rel, list):
+                rel_tokens = {
+                    tok.strip().lower()
+                    for item in raw_rel
+                    if isinstance(item, str)
+                    for tok in item.split()
+                    if tok.strip()
+                }
+            else:
+                continue
+            if not rel_tokens:
+                continue
+
+            resolved_url = _resolve_href(tag.get("href"), base_url)
+            if not resolved_url:
+                continue
+
+            raw_type = tag.get("type")
+            link_type = raw_type.strip() if isinstance(raw_type, str) and raw_type.strip() else None
+            raw_title = tag.get("title")
+            link_title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+
+            for rel in API_LINK_RELATIONS:
+                if rel in rel_tokens:
+                    key = (rel, resolved_url)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    relations.append(
+                        AgentLinkRelation(
+                            rel=rel,
+                            url=resolved_url,
+                            type=link_type,
+                            title=link_title,
+                            source="html_link",
+                        )
+                    )
+
     return relations
 
 
@@ -1065,6 +1892,7 @@ async def check_agent_discovery(
     final_url: str,
     *,
     response_headers: httpx.Headers | Mapping[str, str] | None = None,
+    html: str | None = None,
     depth: Literal["standard", "deep"] = "standard",
     probe_deadline: float | None = None,
     deep_deadline: float | None = None,
@@ -1163,8 +1991,37 @@ async def check_agent_discovery(
         return validate_api_catalog(fetch, canonical_url=api_catalog_url)
 
     async def _probe_oauth_protected_resource() -> OAuthProtectedResourceReport:
-        fetch = await _bounded_fetch(oauth_url, accept="application/json")
-        return validate_oauth_protected_resource(fetch, canonical_url=oauth_url)
+        candidates = _build_oauth_protected_resource_candidates(root, final_url, response_headers)
+        last_fetch: _ManifestFetchResult | None = None
+        last_url = oauth_url
+        last_source: Literal["www_authenticate", "path_well_known", "root_well_known"] = "root_well_known"
+
+        for candidate_url, source in candidates:
+            fetch = await _bounded_fetch(candidate_url, accept="application/json")
+            last_fetch = fetch
+            last_url = candidate_url
+            last_source = source
+            is_absent = (
+                not fetch.ssrf_blocked
+                and not fetch.redirect_error
+                and not fetch.error
+                and fetch.status_code in ABSENT_STATUS_CODES
+            )
+            if not is_absent:
+                return validate_oauth_protected_resource(
+                    fetch,
+                    canonical_url=candidate_url,
+                    expected_origin=final_url,
+                    discovery_source=source,
+                )
+
+        assert last_fetch is not None
+        return validate_oauth_protected_resource(
+            last_fetch,
+            canonical_url=last_url,
+            expected_origin=final_url,
+            discovery_source=last_source,
+        )
 
     async def _probe_mcp_server_card() -> MCPServerCardReport:
         fetch = await _bounded_fetch(mcp_url, accept="application/json")
@@ -1177,76 +2034,68 @@ async def check_agent_discovery(
         _probe_mcp_server_card(),
     )
 
-    link_relations = extract_api_link_relations(response_headers, final_url)
+    link_relations = extract_api_link_relations(response_headers, final_url, html=html)
     extra_findings: list[ValidationFinding] = []
     deep_link_verification_performed = False
 
     if depth == "deep":
+        budget_exceeded = False
+
+        def _budget_expired() -> bool:
+            return deep_deadline is not None and (deep_deadline - time.monotonic()) <= 0
+
         candidate_urls: list[str] = []
-        seen_urls: set[str] = set()
+        rels_by_url: dict[str, set[str]] = {}
         for rel_item in (*link_relations, *api_catalog.relations):
-            if rel_item.rel in DEEP_VERIFIABLE_RELATIONS and rel_item.url not in seen_urls:
-                seen_urls.add(rel_item.url)
-                candidate_urls.append(rel_item.url)
+            if rel_item.rel not in DEEP_VERIFIABLE_RELATIONS:
+                continue
+            if rel_item.url not in rels_by_url:
                 if len(candidate_urls) >= cfg.deep_max_agent_link_checks:
-                    break
+                    continue
+                candidate_urls.append(rel_item.url)
+                rels_by_url[rel_item.url] = {rel_item.rel}
+            else:
+                rels_by_url[rel_item.url].add(rel_item.rel)
 
         if candidate_urls:
             deep_link_verification_performed = True
-            verification_by_url: dict[str, _ManifestFetchResult] = {}
-            budget_exceeded = False
+            verification_updates_by_url: dict[str, dict[str, Any]] = {}
 
             for candidate_url in candidate_urls:
-                if deep_deadline is not None and (deep_deadline - time.monotonic()) <= 0:
+                if _budget_expired():
                     budget_exceeded = True
                     break
+                rels = rels_by_url[candidate_url]
+                accept_header = (
+                    "application/linkset+json, application/json;q=0.8"
+                    if rels == {"api-catalog"}
+                    else "application/openapi+json, application/json, application/yaml, text/yaml;q=0.9, */*;q=0.1"
+                )
                 result = await _bounded_fetch(
                     candidate_url,
-                    read_body=False,
+                    accept=accept_header,
+                    read_body=True,
                     deadline=deep_deadline,
                 )
                 if result.error == "Audit time budget expired before probing endpoint.":
                     budget_exceeded = True
                     break
-                verification_by_url[candidate_url] = result
-
-            if budget_exceeded:
-                extra_findings.append(
-                    ValidationFinding(
-                        code="agent_discovery_budget_exceeded",
-                        severity="warning",
-                        message="Deep agent link verification stopped early because the wall-clock time budget expired.",
-                        target=final_url,
-                    )
+                update_fields, link_findings = _validate_deep_api_link_target(
+                    candidate_url,
+                    rels,
+                    result,
                 )
+                verification_updates_by_url[candidate_url] = update_fields
+                extra_findings.extend(link_findings)
 
             def _apply_verification(items: list[AgentLinkRelation]) -> list[AgentLinkRelation]:
                 updated: list[AgentLinkRelation] = []
                 for item in items:
-                    res = verification_by_url.get(item.url)
-                    if res is None:
+                    fields = verification_updates_by_url.get(item.url)
+                    if fields is None:
                         updated.append(item)
                         continue
-                    reachable = (
-                        not res.ssrf_blocked
-                        and not res.redirect_error
-                        and not res.error
-                        and res.status_code is not None
-                        and 200 <= res.status_code < 400
-                    )
-                    err = res.error or res.redirect_error
-                    if not err and res.status_code is not None and res.status_code >= 400:
-                        err = f"HTTP {res.status_code}"
-                    updated.append(
-                        item.model_copy(
-                            update={
-                                "reachable": reachable,
-                                "status_code": res.status_code,
-                                "content_type": res.content_type,
-                                "error": err,
-                            }
-                        )
-                    )
+                    updated.append(item.model_copy(update=fields))
                 return updated
 
             link_relations = _apply_verification(link_relations)
@@ -1254,28 +2103,145 @@ async def check_agent_discovery(
                 update={"relations": _apply_verification(api_catalog.relations)}
             )
 
-            for verified_url, res in verification_by_url.items():
-                if res.ssrf_blocked:
-                    extra_findings.append(
-                        ValidationFinding(
-                            code="agent_link_ssrf_blocked",
-                            severity="error",
-                            message=f"Advertised API link '{verified_url}' blocked by SSRF policy: {res.error}",
-                            target=verified_url,
-                        )
+        if (
+            not budget_exceeded
+            and oauth_protected_resource.found
+            and oauth_protected_resource.authorization_servers
+        ):
+            auth_server_checks: list[OAuthAuthorizationServerCheck] = []
+            auth_server_findings: list[ValidationFinding] = []
+            for auth_server in oauth_protected_resource.authorization_servers[: cfg.deep_max_agent_link_checks]:
+                if _budget_expired():
+                    budget_exceeded = True
+                    break
+                rfc8414_url, oidc_url = _build_auth_server_metadata_urls(auth_server)
+                meta_url = rfc8414_url
+                meta_type: Literal["oauth_authorization_server", "openid_configuration"] = (
+                    "oauth_authorization_server"
+                )
+                fetch = await _bounded_fetch(
+                    rfc8414_url,
+                    accept="application/json",
+                    read_body=True,
+                    deadline=deep_deadline,
+                )
+                if fetch.error == "Audit time budget expired before probing endpoint.":
+                    budget_exceeded = True
+                    break
+
+                is_absent = (
+                    not fetch.ssrf_blocked
+                    and not fetch.redirect_error
+                    and not fetch.error
+                    and fetch.status_code in ABSENT_STATUS_CODES
+                )
+                if is_absent:
+                    if _budget_expired():
+                        budget_exceeded = True
+                        break
+                    oidc_fetch = await _bounded_fetch(
+                        oidc_url,
+                        accept="application/json",
+                        read_body=True,
+                        deadline=deep_deadline,
                     )
-                elif res.redirect_error or res.error or res.status_code is None or res.status_code >= 400:
-                    detail = res.redirect_error or res.error or (
-                        f"HTTP {res.status_code}" if res.status_code is not None else "unreachable"
+                    if oidc_fetch.error == "Audit time budget expired before probing endpoint.":
+                        budget_exceeded = True
+                        break
+                    fetch = oidc_fetch
+                    meta_url = oidc_url
+                    meta_type = "openid_configuration"
+
+                check_result, check_findings = _validate_auth_server_metadata(
+                    auth_server,
+                    meta_url,
+                    meta_type,
+                    fetch,
+                )
+                auth_server_checks.append(check_result)
+                auth_server_findings.extend(check_findings)
+
+            if auth_server_checks:
+                updated_oauth_findings = [*oauth_protected_resource.findings, *auth_server_findings]
+                oauth_passed = oauth_protected_resource.passed and all(c.passed for c in auth_server_checks)
+                oauth_error = oauth_protected_resource.error or next(
+                    (c.error for c in auth_server_checks if not c.passed and c.error),
+                    None,
+                )
+                oauth_protected_resource = oauth_protected_resource.model_copy(
+                    update={
+                        "authorization_server_checks": auth_server_checks,
+                        "findings": updated_oauth_findings,
+                        "passed": oauth_passed,
+                        "error": oauth_error,
+                    }
+                )
+
+        if not budget_exceeded and agent_card.found and agent_card.agent_url:
+            if _budget_expired():
+                budget_exceeded = True
+            else:
+                ep_fetch = await _bounded_fetch(
+                    agent_card.agent_url,
+                    read_body=False,
+                    deadline=deep_deadline,
+                )
+                if ep_fetch.error == "Audit time budget expired before probing endpoint.":
+                    budget_exceeded = True
+                else:
+                    ep_check, ep_findings = _validate_endpoint_reachability(
+                        agent_card.agent_url,
+                        ep_fetch,
+                        code_prefix="agent_card",
+                        label="A2A Agent Card",
                     )
-                    extra_findings.append(
-                        ValidationFinding(
-                            code="agent_link_unreachable",
-                            severity="warning",
-                            message=f"Advertised API link '{verified_url}' is unreachable: {detail}",
-                            target=verified_url,
-                        )
+                    updated_findings = [*agent_card.findings, *ep_findings]
+                    agent_card = agent_card.model_copy(
+                        update={
+                            "endpoint_check": ep_check,
+                            "findings": updated_findings,
+                            "passed": agent_card.passed and ep_check.reachable,
+                            "error": agent_card.error or ep_check.error,
+                        }
                     )
+
+        if not budget_exceeded and mcp_server_card.found and mcp_server_card.endpoint:
+            if _budget_expired():
+                budget_exceeded = True
+            else:
+                ep_fetch = await _bounded_fetch(
+                    mcp_server_card.endpoint,
+                    read_body=False,
+                    deadline=deep_deadline,
+                )
+                if ep_fetch.error == "Audit time budget expired before probing endpoint.":
+                    budget_exceeded = True
+                else:
+                    ep_check, ep_findings = _validate_endpoint_reachability(
+                        mcp_server_card.endpoint,
+                        ep_fetch,
+                        code_prefix="mcp_server_card",
+                        label="MCP Server Card",
+                    )
+                    updated_findings = [*mcp_server_card.findings, *ep_findings]
+                    mcp_server_card = mcp_server_card.model_copy(
+                        update={
+                            "endpoint_check": ep_check,
+                            "findings": updated_findings,
+                            "passed": mcp_server_card.passed and ep_check.reachable,
+                            "error": mcp_server_card.error or ep_check.error,
+                        }
+                    )
+
+        if budget_exceeded:
+            extra_findings.append(
+                ValidationFinding(
+                    code="agent_discovery_budget_exceeded",
+                    severity="warning",
+                    message="Deep agent link verification stopped early because the wall-clock time budget expired.",
+                    target=final_url,
+                )
+            )
 
     all_findings: list[ValidationFinding] = [
         *agent_card.findings,
