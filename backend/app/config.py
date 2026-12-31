@@ -32,6 +32,14 @@ class Settings(BaseSettings):
     max_words_per_heading: int = 300
     min_words_for_heading_density: int = 300
     primary_js_word_ratio: float = 0.5
+    spa_shell_max_primary_words: int = 20
+    parity_internal_link_error_delta: int = 1
+    parity_nav_link_error_delta: int = 1
+    parity_table_row_error_delta: int = 1
+    parity_list_item_error_delta: int = 1
+    parity_citation_error_delta: int = 1
+    parity_code_block_error_delta: int = 1
+    parity_iframe_error_delta: int = 1
     min_content_structure_score: int = 75
     iframe_sparse_primary_word_threshold: int = 50
     data_nosnippet_error_ratio: float = 0.5
