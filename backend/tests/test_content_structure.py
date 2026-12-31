@@ -1252,6 +1252,93 @@ def test_env_overrides_for_section_bpe_tokens_and_heading_anchor_coverage(monkey
     assert not any(f.code == "missing_heading_anchors" for f in custom_report.findings)
 
 
+def test_hidden_primary_content_telemetry_and_threshold_warning():
+    visible_body = " ".join(f"visible{i}" for i in range(60))
+    hidden_tab = " ".join(f"tabword{i}" for i in range(55))
+    html = f"""
+    <html>
+      <head>
+        <title>Tabbed Docs</title>
+        <meta name="description" content="Documentation with CSS-hidden tab panels.">
+      </head>
+      <body>
+        <main>
+          <h1>Tabbed Documentation</h1>
+          <p>{visible_body}</p>
+          <div style="display: none;"><p>{hidden_tab}</p></div>
+        </main>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html)
+
+    assert report.hidden_element_count == 1
+    assert report.hidden_primary_element_count == 1
+    assert report.hidden_primary_word_count == 55
+    assert report.main_content_word_count == 62  # h1 (2) + visible_body (60)
+    hidden_findings = [f for f in report.findings if f.code == "hidden_primary_content"]
+    assert len(hidden_findings) == 1
+    assert hidden_findings[0].severity == "warning"
+    assert "55" in hidden_findings[0].message
+
+
+def test_collapsed_vs_open_details_disclosures_and_modal_overlay_pollution():
+    visible_body = " ".join(f"guide{i}" for i in range(55))
+    collapsed_answer = " ".join(f"answer{i}" for i in range(15))
+    html = f"""
+    <html>
+      <head>
+        <title>FAQ With Overlay</title>
+        <meta name="description" content="FAQ page with collapsed disclosures and cookie modal.">
+      </head>
+      <body>
+        <main>
+          <h1>Frequently Asked Questions</h1>
+          <p>{visible_body}</p>
+          <details open>
+            <summary>Open question?</summary>
+            <p>Immediately visible answer.</p>
+          </details>
+          <details>
+            <summary>Collapsed one?</summary>
+            <p>{collapsed_answer}</p>
+          </details>
+          <details>
+            <summary>Collapsed two?</summary>
+            <p>{collapsed_answer}</p>
+          </details>
+          <details>
+            <summary>Collapsed three?</summary>
+            <p>{collapsed_answer}</p>
+          </details>
+          <dialog open>
+            <h2>Cookie Consent</h2>
+            <p>We use cookies to personalize content and analyze traffic.</p>
+          </dialog>
+        </main>
+      </body>
+    </html>
+    """
+    report = analyze_content_structure(html)
+
+    assert report.faq_count == 4
+    assert report.open_details_count == 1
+    assert report.collapsed_details_count == 3
+    assert report.collapsed_details_word_count == 45
+    assert report.modal_overlay_count == 1
+    assert report.modal_overlay_word_count == 11
+    # Cookie Consent heading must not pollute primary headings
+    assert report.heading_counts["h2"] == 0
+    codes = {f.code: f for f in report.findings}
+    assert "collapsed_disclosures" in codes
+    assert codes["collapsed_disclosures"].severity == "warning"
+    assert "3 collapsed" in codes["collapsed_disclosures"].message
+    assert "modal_overlay_pollution" in codes
+    assert codes["modal_overlay_pollution"].severity == "warning"
+    assert "11 boilerplate word(s)" in codes["modal_overlay_pollution"].message
+
+
+
 
 
 

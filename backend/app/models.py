@@ -435,6 +435,14 @@ class ContentStructureReport(BaseModel):
     heading_anchor_coverage: float | None = None
     empty_heading_id_count: int = 0
     duplicate_heading_ids: list[str] = Field(default_factory=list)
+    hidden_element_count: int = 0
+    hidden_primary_element_count: int = 0
+    hidden_primary_word_count: int = 0
+    open_details_count: int = 0
+    collapsed_details_count: int = 0
+    collapsed_details_word_count: int = 0
+    modal_overlay_count: int = 0
+    modal_overlay_word_count: int = 0
 
 
 class HreflangLink(BaseModel):

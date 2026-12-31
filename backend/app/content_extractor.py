@@ -4,9 +4,11 @@ from bs4 import Tag
 
 from .dom_snapshot import (
     BOILERPLATE_TAGS,
+    COMPUTED_HIDDEN_ATTR,
     DOMSnapshot,
     HEADING_TAGS,
     LANDMARK_TAGS,
+    NESTED_BOILERPLATE_TAGS,
     NON_CONTENT_TAGS,
     PRIMARY_LANDMARK_TAGS,
     WORD_RE,
@@ -15,6 +17,7 @@ from .dom_snapshot import (
     get_visible_text,
     is_excluded_node,
     is_hidden_element,
+    is_modal_overlay,
 )
 
 # Backwards-compatible alias for callers importing ExtractedContent.
@@ -36,10 +39,12 @@ def iter_primary_elements(
 
 __all__ = [
     "BOILERPLATE_TAGS",
+    "COMPUTED_HIDDEN_ATTR",
     "DOMSnapshot",
     "ExtractedContent",
     "HEADING_TAGS",
     "LANDMARK_TAGS",
+    "NESTED_BOILERPLATE_TAGS",
     "NON_CONTENT_TAGS",
     "PRIMARY_LANDMARK_TAGS",
     "WORD_RE",
@@ -49,5 +54,6 @@ __all__ = [
     "get_visible_text",
     "is_excluded_node",
     "is_hidden_element",
+    "is_modal_overlay",
     "iter_primary_elements",
 ]

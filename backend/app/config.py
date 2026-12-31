@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     min_content_structure_score: int = 75
     iframe_sparse_primary_word_threshold: int = 50
     data_nosnippet_error_ratio: float = 0.5
+    hidden_primary_words_warning_threshold: int = 50
+    collapsed_details_warning_threshold: int = 3
+    collapsed_details_words_warning_threshold: int = 30
+    modal_overlay_warning_threshold: int = 1
     max_deep_verification_urls: int = 3
     min_markdown_word_ratio: float = 0.35
     max_markdown_word_ratio: float = 2.5

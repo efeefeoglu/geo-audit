@@ -1192,6 +1192,29 @@ _SERIALIZE_DOM_WITH_SHADOW_JS = """() => {
     return null;
   }
 
+  const HIDDEN_MARKER = "data-geo-audit-hidden";
+  const SKIP_STYLE_TAGS = new Set([
+    "html", "head", "title", "meta", "link", "base",
+    "script", "style", "noscript", "template",
+  ]);
+
+  const isComputedHidden = (el) => {
+    if (!el || el.nodeType !== 1 || typeof window.getComputedStyle !== "function") {
+      return false;
+    }
+    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+    if (SKIP_STYLE_TAGS.has(tag)) {
+      return false;
+    }
+    try {
+      const cs = window.getComputedStyle(el);
+      if (!cs) return false;
+      return cs.display === "none" || cs.visibility === "hidden";
+    } catch (_err) {
+      return false;
+    }
+  };
+
   const escapeAttr = (value) =>
     String(value)
       .replace(/&/g, "&amp;")
@@ -1205,11 +1228,18 @@ _SERIALIZE_DOM_WITH_SHADOW_JS = """() => {
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;");
 
-  const formatStartTag = (el) => {
+  const formatStartTag = (el, markHidden = false) => {
     const tag = el.tagName.toLowerCase();
     let attrs = "";
+    let hasMarker = false;
     for (const attr of Array.from(el.attributes || [])) {
+      if (attr.name === HIDDEN_MARKER) {
+        hasMarker = true;
+      }
       attrs += ` ${attr.name}="${escapeAttr(attr.value)}"`;
+    }
+    if (markHidden && !hasMarker) {
+      attrs += ` ${HIDDEN_MARKER}="true"`;
     }
     return `<${tag}${attrs}>`;
   };
@@ -1235,11 +1265,48 @@ _SERIALIZE_DOM_WITH_SHADOW_JS = """() => {
     }
   };
 
+  const collectComputedHiddenElements = (root, out) => {
+    if (!root) return;
+    if (root.nodeType === 1) {
+      const tag = root.tagName ? root.tagName.toLowerCase() : "";
+      if (SKIP_STYLE_TAGS.has(tag)) {
+        return;
+      }
+      if (!root.hasAttribute(HIDDEN_MARKER) && isComputedHidden(root)) {
+        out.push(root);
+        return;
+      }
+      if (root.shadowRoot && root.shadowRoot.mode === "open") {
+        for (const child of Array.from(root.shadowRoot.children || [])) {
+          collectComputedHiddenElements(child, out);
+        }
+      }
+    }
+    for (const child of Array.from(root.children || [])) {
+      collectComputedHiddenElements(child, out);
+    }
+  };
+
   if (typeof rootEl.getHTML === "function") {
     const shadowRoots = [];
     collectOpenShadowRoots(rootEl, shadowRoots);
-    const inner = rootEl.getHTML({ serializableShadowRoots: true, shadowRoots });
-    return `${doctypePrefix()}${formatStartTag(rootEl)}${inner}</html>`;
+    const hiddenToMark = [];
+    if (document.body) {
+      collectComputedHiddenElements(document.body, hiddenToMark);
+    }
+    const marked = [];
+    try {
+      for (const el of hiddenToMark) {
+        el.setAttribute(HIDDEN_MARKER, "true");
+        marked.push(el);
+      }
+      const inner = rootEl.getHTML({ serializableShadowRoots: true, shadowRoots });
+      return `${doctypePrefix()}${formatStartTag(rootEl)}${inner}</html>`;
+    } finally {
+      for (const el of marked) {
+        el.removeAttribute(HIDDEN_MARKER);
+      }
+    }
   }
 
   const VOID_TAGS = new Set([
@@ -1248,7 +1315,7 @@ _SERIALIZE_DOM_WITH_SHADOW_JS = """() => {
   ]);
   const RAW_TEXT_TAGS = new Set(["script", "style"]);
 
-  const serializeNode = (node) => {
+  const serializeNode = (node, inBody = false, ancestorHidden = false) => {
     if (!node) return "";
     if (node.nodeType === 3) {
       return escapeText(node.nodeValue || "");
@@ -1260,7 +1327,10 @@ _SERIALIZE_DOM_WITH_SHADOW_JS = """() => {
       return "";
     }
     const tag = node.tagName.toLowerCase();
-    const startTag = formatStartTag(node);
+    const nowInBody = inBody || tag === "body";
+    const markHidden = nowInBody && !ancestorHidden && isComputedHidden(node);
+    const nextAncestorHidden = ancestorHidden || markHidden;
+    const startTag = formatStartTag(node, markHidden);
     if (VOID_TAGS.has(tag)) {
       return startTag;
     }
@@ -1268,7 +1338,7 @@ _SERIALIZE_DOM_WITH_SHADOW_JS = """() => {
     if (node.shadowRoot && node.shadowRoot.mode === "open") {
       let shadowInner = "";
       for (const child of Array.from(node.shadowRoot.childNodes || [])) {
-        shadowInner += serializeNode(child);
+        shadowInner += serializeNode(child, nowInBody, nextAncestorHidden);
       }
       inner += `<template shadowrootmode="open">${shadowInner}</template>`;
     }
@@ -1276,17 +1346,17 @@ _SERIALIZE_DOM_WITH_SHADOW_JS = """() => {
       inner += node.textContent || "";
     } else if (tag === "template" && node.content) {
       for (const child of Array.from(node.content.childNodes || [])) {
-        inner += serializeNode(child);
+        inner += serializeNode(child, nowInBody, nextAncestorHidden);
       }
     } else {
       for (const child of Array.from(node.childNodes || [])) {
-        inner += serializeNode(child);
+        inner += serializeNode(child, nowInBody, nextAncestorHidden);
       }
     }
     return `${startTag}${inner}</${tag}>`;
   };
 
-  return `${doctypePrefix()}${serializeNode(rootEl)}`;
+  return `${doctypePrefix()}${serializeNode(rootEl, false, false)}`;
 }"""
 
 

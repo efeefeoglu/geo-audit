@@ -432,5 +432,163 @@ def test_dom_snapshot_partitions_primary_sections_without_double_counting_nested
     assert "Footer boilerplate" not in snapshot.primary_text
 
 
+def test_dom_snapshot_excludes_nested_nav_aside_footer_and_retains_article_header():
+    html = """
+    <html>
+      <body>
+        <main>
+          <article>
+            <header>
+              <h1>Article Title Inside Header</h1>
+              <p>Article byline summary.</p>
+            </header>
+            <nav aria-label="Breadcrumb">
+              <h2>Breadcrumb Heading</h2>
+              <a href="/">Home</a>
+              <a href="/docs">Docs</a>
+            </nav>
+            <p>Core article body text.</p>
+            <aside>
+              <h3>Sidebar Promo</h3>
+              <p>Related sidebar links.</p>
+              <img src="promo.png" alt="Promo">
+            </aside>
+            <footer>
+              <h4>Article Footer</h4>
+              <p>Share this post.</p>
+            </footer>
+          </article>
+        </main>
+      </body>
+    </html>
+    """
+    snapshot = build_dom_snapshot(html)
+
+    assert snapshot.uses_primary_landmarks is True
+    assert snapshot.primary_headings == ((1, "Article Title Inside Header"),)
+    # Article Title Inside Header (4) + Article byline summary (3) + Core article body text (4) = 11
+    assert snapshot.primary_word_count == 11
+    # Nested nav (4) + aside (5) + footer (5) = 14 boilerplate words
+    assert snapshot.boilerplate_word_count == 14
+    assert snapshot.total_word_count == 25
+    assert {node.name for node in snapshot.boilerplate_nodes} == {"nav", "aside", "footer"}
+    assert snapshot.iter_primary_elements("a") == []
+    assert snapshot.iter_primary_elements("img") == []
+    assert "Breadcrumb" not in snapshot.primary_text
+    assert "Sidebar Promo" not in snapshot.primary_text
+    assert "Article Footer" not in snapshot.primary_text
+    assert "Article Title Inside Header" in snapshot.primary_text
+
+
+def test_dom_snapshot_classifies_modal_overlays_as_boilerplate_not_primary():
+    html = """
+    <html>
+      <body>
+        <main>
+          <h1>Main Guide</h1>
+          <p>Visible guide words.</p>
+          <div role="dialog" aria-modal="true">
+            <h2>Cookie Preferences</h2>
+            <p>Accept all cookies now.</p>
+            <a href="/privacy">Privacy Policy</a>
+          </div>
+          <div role="alertdialog">
+            <p>Session expiring soon.</p>
+          </div>
+          <dialog open>
+            <h3>Newsletter Signup</h3>
+            <p>Subscribe for updates.</p>
+          </dialog>
+        </main>
+      </body>
+    </html>
+    """
+    snapshot = build_dom_snapshot(html)
+
+    assert snapshot.primary_headings == ((1, "Main Guide"),)
+    assert snapshot.primary_word_count == 5  # Main Guide + Visible guide words
+    assert snapshot.modal_overlay_count == 3
+    # Cookie Preferences (2) + Accept all cookies now (4) + Privacy Policy (2)
+    # + Session expiring soon (3) + Newsletter Signup (2) + Subscribe for updates (3) = 16
+    assert snapshot.modal_overlay_word_count == 16
+    assert snapshot.boilerplate_word_count == 16
+    assert snapshot.total_word_count == 21
+    assert len(snapshot.boilerplate_nodes) == 3
+    assert snapshot.iter_primary_elements("a") == []
+
+
+def test_is_hidden_element_detects_inline_css_closed_dialog_inert_and_computed_marker():
+    from bs4 import BeautifulSoup
+    from app.dom_snapshot import COMPUTED_HIDDEN_ATTR, is_hidden_element
+
+    soup = BeautifulSoup(
+        f"""
+        <div>
+          <p id="inline-display-none" style="color: red; DISPLAY: none !important;">a</p>
+          <p id="inline-vis-hidden" style="visibility: hidden;">b</p>
+          <p id="inline-comment-hide" style="/* hidden */ display: none;">c</p>
+          <p id="inline-override-visible" style="display: none; display: block;">d</p>
+          <p id="inline-important-hide" style="display: none !important; display: block;">e</p>
+          <p id="sr-only" style="position: absolute; clip: rect(0, 0, 0, 0); opacity: 0;">f</p>
+          <dialog id="closed-dialog"><p>closed</p></dialog>
+          <dialog id="open-dialog" open><p>open</p></dialog>
+          <section id="inert-section" inert><p>inert text</p></section>
+          <div id="computed-hidden" {COMPUTED_HIDDEN_ATTR}="true"><p>css hidden</p></div>
+          <div id="computed-visible" {COMPUTED_HIDDEN_ATTR}="false"><p>css visible</p></div>
+        </div>
+        """,
+        "html.parser",
+    )
+
+    assert is_hidden_element(soup.find(id="inline-display-none")) is True
+    assert is_hidden_element(soup.find(id="inline-vis-hidden")) is True
+    assert is_hidden_element(soup.find(id="inline-comment-hide")) is True
+    assert is_hidden_element(soup.find(id="inline-override-visible")) is False
+    assert is_hidden_element(soup.find(id="inline-important-hide")) is True
+    assert is_hidden_element(soup.find(id="sr-only")) is False
+    assert is_hidden_element(soup.find(id="closed-dialog")) is True
+    assert is_hidden_element(soup.find(id="open-dialog")) is False
+    assert is_hidden_element(soup.find(id="inert-section")) is True
+    assert is_hidden_element(soup.find(id="computed-hidden")) is True
+    assert is_hidden_element(soup.find(id="computed-visible")) is False
+
+
+def test_dom_snapshot_records_hidden_primary_words_and_elements_before_stripping():
+    from app.dom_snapshot import COMPUTED_HIDDEN_ATTR
+
+    html = f"""
+    <html>
+      <body>
+        <header><div hidden>Header hidden words</div></header>
+        <main>
+          <h1>Visible Documentation</h1>
+          <p>Active tab content.</p>
+          <svg aria-hidden="true"><title>Decorative Icon</title></svg>
+          <div style="display: none;">
+            <p>Inactive tab one words.</p>
+            <span aria-hidden="true">Nested hidden should not double count</span>
+          </div>
+          <div style="visibility: hidden;"><p>Visibility hidden panel.</p></div>
+          <dialog><p>Closed dialog text.</p></dialog>
+          <section inert><p>Inert subtree text.</p></section>
+          <div {COMPUTED_HIDDEN_ATTR}="true"><p>Computed hidden tab.</p></div>
+          <nav><div hidden>Nested nav hidden words</div></nav>
+        </main>
+      </body>
+    </html>
+    """
+    snapshot = build_dom_snapshot(html)
+
+    assert snapshot.primary_word_count == 5  # Visible Documentation + Active tab content
+    assert snapshot.total_word_count == 5
+    # 7 top-level non-SVG hidden elements: header div + 5 primary hidden + nested nav hidden
+    assert snapshot.hidden_element_count == 7
+    # 5 top-level hidden elements in primary scope (excludes header div, nav div, and decorative svg)
+    assert snapshot.hidden_primary_element_count == 5
+    # 4 + 6 + 3 + 3 + 3 + 3 = 22 hidden primary words (no double counting)
+    assert snapshot.hidden_primary_word_count == 22
+
+
+
 
 
