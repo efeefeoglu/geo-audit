@@ -95,6 +95,7 @@ from .models import (
     RedirectHop,
     RobotsReport,
     SchemaReport,
+    SiteSampleSummary,
     TDMPolicyVerification,
     TDMRepFileReport,
     TDMSignal,
@@ -109,6 +110,7 @@ from .provenance import (
 from .render_parity import analyze_render_parity
 from .robots_parser import MAX_ROBOTS_BYTES, RobotsTxtParser
 from .security import validate_public_url
+from .site_sampler import run_site_sample
 from .token_budget import BPE_ENCODING_NAME, classify_token_budget_tier, count_bpe_tokens
 from .waf import ACCESS_BLOCK_STATUS_CODES, detect_waf_barriers
 
@@ -1735,6 +1737,7 @@ async def check_discovery(
     depth: Literal["standard", "deep"] = "standard",
     deadline: float | None = None,
     config: Settings | None = None,
+    sample_candidates_out: list[str] | None = None,
 ) -> DiscoveryReport:
     return await _check_discovery_impl(
         client,
@@ -1747,6 +1750,7 @@ async def check_discovery(
         deadline=deadline,
         config=config,
         validate_url=validate_public_url,
+        sample_candidates_out=sample_candidates_out,
     )
 
 
@@ -2146,16 +2150,30 @@ async def _run_crawler_probes(
     return probes, probe_parity_passed
 
 
+def _extract_llms_sample_candidates(llms_report: LLMsReport) -> list[str]:
+    candidates: list[str] = []
+    for file_report in llms_report.files:
+        if not file_report.found:
+            continue
+        for link_check in file_report.link_checks:
+            if link_check.valid_syntax and link_check.url:
+                candidates.append(link_check.url)
+    return candidates
+
+
 async def run_audit(
     url: str,
     *,
     include_deep_verification: bool = False,
     depth: Literal["standard", "deep"] = "standard",
     llms_link_check_mode: LLMsLinkCheckMode = "sampled",
+    sample_pages: bool = False,
+    max_sample_pages: int | None = None,
 ) -> AuditResponse:
     audit_start = time.monotonic()
     probe_deadline = audit_start + settings.request_timeout_seconds
     deep_deadline = audit_start + settings.deep_audit_budget_seconds if depth == "deep" else None
+    sitemap_sample_candidates: list[str] = []
     await validate_public_url(url)
     timeout = httpx.Timeout(settings.request_timeout_seconds)
     async with httpx.AsyncClient(
@@ -2220,8 +2238,23 @@ async def run_audit(
                     **robots_kwargs,
                 )
                 robots_text = None
-            discovery_report, llms_report = await asyncio.gather(
-                check_discovery(
+            async def _run_discovery() -> DiscoveryReport:
+                if sample_pages:
+                    try:
+                        return await check_discovery(
+                            client,
+                            root,
+                            final_url,
+                            html_for_parsing,
+                            robots_report.sitemaps,
+                            response_headers=raw_response.headers,
+                            depth=depth,
+                            deadline=deep_deadline,
+                            sample_candidates_out=sitemap_sample_candidates,
+                        )
+                    except TypeError:
+                        pass
+                return await check_discovery(
                     client,
                     root,
                     final_url,
@@ -2230,7 +2263,10 @@ async def run_audit(
                     response_headers=raw_response.headers,
                     depth=depth,
                     deadline=deep_deadline,
-                ),
+                )
+
+            discovery_report, llms_report = await asyncio.gather(
+                _run_discovery(),
                 _run_llms_audit(robots_text),
             )
             return robots_report, discovery_report, robots_text, llms_report
@@ -2400,6 +2436,23 @@ async def run_audit(
                     }
                 )
 
+            site_sample: SiteSampleSummary | None = None
+            if sample_pages:
+                site_sample = await run_site_sample(
+                    client,
+                    primary_urls=[final_url, url],
+                    sitemap_urls=sitemap_sample_candidates,
+                    llms_urls=_extract_llms_sample_candidates(llms_report),
+                    robots_text=robots_text,
+                    max_pages=max_sample_pages,
+                    rendering_available=False,
+                    config=settings,
+                    validate_url=validate_public_url,
+                    parse_directives_fn=_parse_page_directives,
+                    has_blocking_directive_fn=_has_blocking_directive,
+                    check_javascript_fn=check_javascript,
+                )
+
             return AuditResponse(
                 requested_url=url,
                 final_url=final_url,
@@ -2414,6 +2467,7 @@ async def run_audit(
                 ai_policy=ai_policy,
                 markdown_delivery=markdown_delivery,
                 agent_discovery=agent_discovery,
+                site_sample=site_sample,
             )
 
         async def _javascript_with_snapshot() -> tuple[JavaScriptReport, str | None, DOMSnapshot | None]:
@@ -2695,6 +2749,23 @@ async def run_audit(
                 }
             )
 
+        site_sample: SiteSampleSummary | None = None
+        if sample_pages:
+            site_sample = await run_site_sample(
+                client,
+                primary_urls=[final_url, url],
+                sitemap_urls=sitemap_sample_candidates,
+                llms_urls=_extract_llms_sample_candidates(llms_report),
+                robots_text=robots_text,
+                max_pages=max_sample_pages,
+                rendering_available=bool(javascript.rendering_available),
+                config=settings,
+                validate_url=validate_public_url,
+                parse_directives_fn=_parse_page_directives,
+                has_blocking_directive_fn=_has_blocking_directive,
+                check_javascript_fn=check_javascript,
+            )
+
     return AuditResponse(
         requested_url=url,
         final_url=final_url,
@@ -2709,4 +2780,5 @@ async def run_audit(
         ai_policy=ai_policy,
         markdown_delivery=markdown_delivery,
         agent_discovery=agent_discovery,
+        site_sample=site_sample,
     )
