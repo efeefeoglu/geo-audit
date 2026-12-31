@@ -2445,6 +2445,7 @@ async def run_audit(
             root,
             final_url,
             response_headers=raw_response.headers,
+            html=raw_html,
             depth=depth,
             probe_deadline=probe_deadline,
             deep_deadline=deep_deadline,

@@ -657,15 +657,46 @@ class MarkdownDeliveryReport(BaseModel):
     error: str | None = None
 
 
+class EndpointReachabilityCheck(BaseModel):
+    url: str
+    final_url: str | None = None
+    reachable: bool = False
+    status_code: int | None = None
+    content_type: str | None = None
+    auth_or_method_constrained: bool = False
+    error: str | None = None
+
+
+class OAuthAuthorizationServerCheck(BaseModel):
+    authorization_server: str
+    metadata_url: str
+    final_url: str | None = None
+    metadata_type: Literal["oauth_authorization_server", "openid_configuration"] | None = None
+    reachable: bool = False
+    status_code: int | None = None
+    content_type: str | None = None
+    valid_media_type: bool = False
+    valid_json: bool = False
+    issuer: str | None = None
+    issuer_matches: bool = False
+    passed: bool = False
+    error: str | None = None
+
+
 class AgentLinkRelation(BaseModel):
     rel: str
     url: str
     type: str | None = None
     title: str | None = None
-    source: Literal["http_link_header", "api_catalog"] = "http_link_header"
+    source: Literal["http_link_header", "html_link", "api_catalog"] = "http_link_header"
     reachable: bool | None = None
     status_code: int | None = None
     content_type: str | None = None
+    valid_media_type: bool | None = None
+    valid_spec: bool | None = None
+    spec_format: str | None = None
+    byte_length: int | None = None
+    truncated: bool = False
     error: str | None = None
 
 
@@ -686,6 +717,7 @@ class AgentCardReport(BaseModel):
     version: str | None = None
     capabilities: list[str] = Field(default_factory=list)
     skills: list[str] = Field(default_factory=list)
+    endpoint_check: EndpointReachabilityCheck | None = None
     passed: bool = True
     findings: list[ValidationFinding] = Field(default_factory=list)
     error: str | None = None
@@ -721,8 +753,11 @@ class OAuthProtectedResourceReport(BaseModel):
     valid_schema: bool = False
     byte_length: int | None = None
     truncated: bool = False
+    discovery_source: Literal["root_well_known", "path_well_known", "www_authenticate"] | None = None
     resource: str | None = None
+    resource_origin_aligned: bool | None = None
     authorization_servers: list[str] = Field(default_factory=list)
+    authorization_server_checks: list[OAuthAuthorizationServerCheck] = Field(default_factory=list)
     scopes_supported: list[str] = Field(default_factory=list)
     bearer_methods_supported: list[str] = Field(default_factory=list)
     passed: bool = True
@@ -746,6 +781,7 @@ class MCPServerCardReport(BaseModel):
     transport: str | None = None
     endpoint: str | None = None
     capabilities: list[str] = Field(default_factory=list)
+    endpoint_check: EndpointReachabilityCheck | None = None
     passed: bool = True
     findings: list[ValidationFinding] = Field(default_factory=list)
     error: str | None = None
