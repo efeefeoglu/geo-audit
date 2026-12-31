@@ -1722,5 +1722,300 @@ def test_api_audit_dual_mode_both_passes_and_ssrf_blocks_http_link_header_target
     assert "Private, loopback, or reserved" in (by_url["http://127.0.0.1/internal.md"]["error"] or "")
 
 
+# ---------------------------------------------------------------------------
+# RFC 8941 Content-Usage parsing, RFC 9309 group selection, longest-path
+# specificity, and unified /ai.txt conflict detection
+# ---------------------------------------------------------------------------
+
+
+def test_parse_content_usage_value_rfc8941_quoted_parameters_and_errors():
+    from app.ai_policy import parse_content_usage_value
+
+    # Commas inside quoted-string parameters must not split dictionary members
+    prefs, malformed = parse_content_usage_value('train-ai=n;note="a,b", search=y')
+    assert prefs == {"train-ai": "n", "search": "y"}
+    assert malformed == []
+
+    # Escaped quotes and escaped backslashes inside quoted strings
+    prefs_esc, malformed_esc = parse_content_usage_value(
+        r'train-ai=n;note="a\"b,c", ai-output=y;path="dir\\"'
+    )
+    assert prefs_esc == {"train-ai": "n", "ai-output": "y"}
+    assert malformed_esc == []
+
+    # Multiple quoted parameters on a single member
+    prefs_multi, malformed_multi = parse_content_usage_value(
+        'train-ai=n;a="1,2";b="3,4", search=y'
+    )
+    assert prefs_multi == {"train-ai": "n", "search": "y"}
+    assert malformed_multi == []
+
+    # Unclosed quote reports malformed entry and does not accept broken member
+    prefs_unclosed, malformed_unclosed = parse_content_usage_value('train-ai=n;note="a,b')
+    assert prefs_unclosed == {}
+    assert len(malformed_unclosed) == 1
+
+    # Valid member before an unclosed-quote member still parses, broken member is malformed
+    prefs_partial, malformed_partial = parse_content_usage_value(
+        'search=y, train-ai=n;note="unclosed'
+    )
+    assert prefs_partial == {"search": "y"}
+    assert malformed_partial == ['train-ai=n;note="unclosed']
+
+    # Invalid tokens and quoted bare values still report malformed entries
+    prefs_bad, malformed_bad = parse_content_usage_value('train-ai="n", badtoken, search=maybe')
+    assert prefs_bad == {}
+    assert malformed_bad == ['train-ai="n"', "badtoken", "search=maybe"]
+
+    # End-to-end report with quoted parameter header passes without syntax errors
+    report = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={"Content-Usage": 'train-ai=n;note="a,b", search=y'},
+        html="",
+        robots_text=None,
+        robots_report=_make_robots_report(found=False),
+        tdmrep_file=_missing_tdmrep(),
+    )
+    assert report.malformed_content_usage == []
+    assert report.passed is True
+    by_agent = {p.agent: p for p in report.effective_policies}
+    assert by_agent["GPTBot"].ai_train == "blocked"
+    assert by_agent["OAI-SearchBot"].search == "allowed"
+
+
+def test_resolve_agent_content_usage_rfc9309_group_selection_no_wildcard_leakage():
+    from app.ai_policy import (
+        _resolve_agent_content_usage,
+        parse_content_usage_from_robots,
+    )
+
+    robots_txt = (
+        "User-agent: *\n"
+        "Allow: /\n"
+        "Content-Usage: train-ai=n\n"
+        "User-agent: GPTBot\n"
+        "Allow: /\n"
+        "Content-Usage: bots=y\n"
+    )
+    directives, malformed = parse_content_usage_from_robots(
+        robots_txt,
+        target_url="https://example.com/docs/guide",
+    )
+    assert malformed == []
+
+    gpt_resolved, gpt_conflicts = _resolve_agent_content_usage("GPTBot", directives)
+    assert gpt_conflicts == []
+    assert gpt_resolved["ai_train"] == ("y", "content_usage:robots.txt")
+    assert gpt_resolved["search"] == ("y", "content_usage:robots.txt")
+    assert gpt_resolved["ai_input"] == ("y", "content_usage:robots.txt")
+
+    claude_resolved, claude_conflicts = _resolve_agent_content_usage("ClaudeBot", directives)
+    assert claude_conflicts == []
+    assert claude_resolved == {"ai_train": ("n", "content_usage:robots.txt")}
+
+    report = build_ai_policy_report(
+        final_url="https://example.com/docs/guide",
+        response_headers={},
+        html="",
+        robots_text=robots_txt,
+        robots_report=_make_robots_report(found=True),
+        tdmrep_file=_missing_tdmrep(),
+    )
+    by_agent = {p.agent: p for p in report.effective_policies}
+    assert by_agent["GPTBot"].ai_train == "allowed"
+    assert by_agent["GPTBot"].search == "allowed"
+    assert by_agent["GPTBot"].ai_input == "allowed"
+    assert by_agent["ClaudeBot"].ai_train == "blocked"
+
+
+def test_resolve_agent_content_usage_longest_path_specificity():
+    from app.ai_policy import (
+        _resolve_agent_content_usage,
+        parse_content_usage_from_robots,
+    )
+
+    # Shorter path declared AFTER longer path: longer matching path must still win
+    robots_txt = (
+        "User-agent: *\n"
+        "Allow: /\n"
+        "Content-Usage: /docs/public train-ai=y\n"
+        "Content-Usage: /docs train-ai=n\n"
+    )
+    public_directives, malformed = parse_content_usage_from_robots(
+        robots_txt,
+        target_url="https://example.com/docs/public/page",
+    )
+    assert malformed == []
+    resolved_public, _ = _resolve_agent_content_usage("GPTBot", public_directives)
+    assert resolved_public["ai_train"] == ("y", "content_usage:robots.txt")
+
+    private_directives, _ = parse_content_usage_from_robots(
+        robots_txt,
+        target_url="https://example.com/docs/private/page",
+    )
+    resolved_private, _ = _resolve_agent_content_usage("GPTBot", private_directives)
+    assert resolved_private["ai_train"] == ("n", "content_usage:robots.txt")
+
+    # Longer path with broader 'bots=y' also overrides shorter path with 'train-ai=n'
+    robots_bots_txt = (
+        "User-agent: *\n"
+        "Allow: /\n"
+        "Content-Usage: /docs/public bots=y\n"
+        "Content-Usage: /docs train-ai=n\n"
+    )
+    report = build_ai_policy_report(
+        final_url="https://example.com/docs/public/page",
+        response_headers={},
+        html="",
+        robots_text=robots_bots_txt,
+        robots_report=_make_robots_report(found=True),
+        tdmrep_file=_missing_tdmrep(),
+    )
+    by_agent = {p.agent: p for p in report.effective_policies}
+    assert by_agent["GPTBot"].ai_train == "allowed"
+    assert report.conflicts == []
+    assert report.passed is True
+
+
+def test_resolve_agent_content_signals_rfc9309_group_selection_no_wildcard_leakage():
+    from app.ai_policy import _resolve_agent_content_signals
+
+    robots_txt = (
+        "User-agent: *\n"
+        "Content-Signal: ai-train=no, search=yes, ai-input=no\n"
+        "User-agent: GPTBot\n"
+        "Content-Signal: ai-train=yes\n"
+    )
+    directives, malformed = parse_content_signals_from_robots(robots_txt)
+    assert malformed == []
+
+    # Exact GPTBot group supersedes '*' without inheriting search=yes or ai-input=no
+    gpt_resolved, gpt_conflicts = _resolve_agent_content_signals("GPTBot", directives)
+    assert gpt_conflicts == []
+    assert gpt_resolved == {"ai-train": ("yes", "content_signal:robots.txt")}
+
+    # Agents without an exact group still inherit '*'
+    claude_resolved, claude_conflicts = _resolve_agent_content_signals("ClaudeBot", directives)
+    assert claude_conflicts == []
+    assert claude_resolved == {
+        "ai-train": ("no", "content_signal:robots.txt"),
+        "search": ("yes", "content_signal:robots.txt"),
+        "ai-input": ("no", "content_signal:robots.txt"),
+    }
+
+
+def test_ai_txt_contradictions_surface_report_conflicts_and_fail_passed():
+    from app.ai_policy import parse_ai_txt
+
+    # 1. Specific agent: robots.txt allows GPTBot, but /ai.txt blocks GPTBot
+    ai_txt_block_gpt = parse_ai_txt(
+        "User-agent: GPTBot\nDisallow: /\n",
+        target_url="https://example.com/docs",
+        url="https://example.com/ai.txt",
+    )
+    r1 = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={},
+        html="",
+        robots_text="User-agent: *\nAllow: /\n",
+        robots_report=_make_robots_report(found=True),
+        tdmrep_file=_missing_tdmrep(),
+        ai_txt_file=ai_txt_block_gpt,
+    )
+    assert r1.passed is False
+    assert any(tuple(c.layers) == ("robots.txt", "ai.txt") and "GPTBot" in c.message for c in r1.conflicts)
+    assert any("GPTBot" in issue for issue in r1.issues)
+    r1_by_agent = {p.agent: p for p in r1.effective_policies}
+    assert r1_by_agent["GPTBot"].conflicts
+
+    # 2. Wildcard /ai.txt blocks all while robots.txt allows all -> deduplicated conflicts, passed=False
+    ai_txt_block_all = parse_ai_txt(
+        "User-agent: *\nDisallow: /\n",
+        target_url="https://example.com/docs",
+        url="https://example.com/ai.txt",
+    )
+    r2 = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={},
+        html="",
+        robots_text="User-agent: *\nAllow: /\n",
+        robots_report=_make_robots_report(found=True),
+        tdmrep_file=_missing_tdmrep(),
+        ai_txt_file=ai_txt_block_all,
+    )
+    assert r2.passed is False
+    assert any(tuple(c.layers) == ("robots.txt", "ai.txt") for c in r2.conflicts)
+    # Deduplicated: should not flood issues with 22 per-agent copies
+    assert len(r2.conflicts) <= 2
+
+    # 3. /ai.txt contradicts Content-Signal and Content-Usage (wildcard)
+    ai_txt_no_train = parse_ai_txt(
+        "User-agent: *\nTraining: no\n",
+        target_url="https://example.com/docs",
+        url="https://example.com/ai.txt",
+    )
+    r3 = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={
+            "Content-Signal": "ai-train=yes",
+            "Content-Usage": "train-ai=y",
+        },
+        html="",
+        robots_text=None,
+        robots_report=_make_robots_report(found=False),
+        tdmrep_file=_missing_tdmrep(),
+        ai_txt_file=ai_txt_no_train,
+    )
+    assert r3.passed is False
+    r3_layers = [tuple(c.layers) for c in r3.conflicts]
+    assert ("content_signal:http_header", "ai.txt") in r3_layers
+    assert ("content_usage:http_header", "ai.txt") in r3_layers
+    assert len(r3.conflicts) == 2
+
+    # 4. /ai.txt specific agent usage contradicts W3C TDM reservation
+    ai_txt_gpt_allow_train = parse_ai_txt(
+        "User-agent: GPTBot\nTraining: yes\n",
+        target_url="https://example.com/docs",
+        url="https://example.com/ai.txt",
+    )
+    r4 = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={"TDM-Reservation": "1"},
+        html="",
+        robots_text=None,
+        robots_report=_make_robots_report(found=False),
+        tdmrep_file=_missing_tdmrep(),
+        ai_txt_file=ai_txt_gpt_allow_train,
+    )
+    assert r4.passed is False
+    assert any(tuple(c.layers) == ("ai.txt", "tdm") and "GPTBot" in c.message for c in r4.conflicts)
+
+    # 5. /ai.txt contradicts page directives (noindex)
+    ai_txt_allow_search = parse_ai_txt(
+        "User-agent: *\nSearch: yes\n",
+        target_url="https://example.com/docs",
+        url="https://example.com/ai.txt",
+    )
+    robots_with_noindex = _make_robots_report(found=False).model_copy(
+        update={
+            "page_directives": [
+                PageDirective(source="meta", directive="noindex", target=None),
+            ]
+        }
+    )
+    r5 = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={},
+        html="",
+        robots_text=None,
+        robots_report=robots_with_noindex,
+        tdmrep_file=_missing_tdmrep(),
+        ai_txt_file=ai_txt_allow_search,
+    )
+    assert r5.passed is False
+    assert any(tuple(c.layers) == ("page_directive:meta", "ai.txt") for c in r5.conflicts)
+
+
+
 
 
