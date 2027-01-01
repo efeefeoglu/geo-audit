@@ -43,6 +43,11 @@ from .discovery import (
     parse_sitemap_xml,
 )
 from .dom_snapshot import DOMSnapshot, HEADING_TAGS, LANDMARK_TAGS, WORD_RE, build_dom_snapshot
+from .http_freshness import (
+    build_http_freshness_report,
+    extract_backoff_headers,
+    probe_conditional_revalidation,
+)
 from .llms_audit import (
     ALLOWED_LLMS_MEDIA_TYPES,
     analyze_llms_markdown as _analyze_llms_markdown,
@@ -2016,6 +2021,10 @@ async def _fetch_with_redirect_control(
     access_gate_detected = access_gate_type is not None
     www_authenticate_schemes = _parse_www_authenticate_schemes(resp_headers)
     payment_headers = _extract_payment_headers(resp_headers)
+    retry_after_raw, retry_after_seconds, rate_limit_headers, rate_limit = extract_backoff_headers(
+        resp_headers,
+        status_code=final_status_code,
+    )
     crawl_access = CrawlAccessReport(
         initial_url=url,
         final_url=final_url,
@@ -2032,6 +2041,10 @@ async def _fetch_with_redirect_control(
         access_gate_type=access_gate_type,
         www_authenticate_schemes=www_authenticate_schemes,
         payment_headers=payment_headers,
+        retry_after_raw=retry_after_raw,
+        retry_after_seconds=retry_after_seconds,
+        rate_limit_headers=rate_limit_headers,
+        rate_limit=rate_limit,
         passed=(
             not redirect_loop
             and not max_hops_exceeded
@@ -2445,18 +2458,28 @@ async def run_audit(
                 baseline_body_bytes,
                 deadline=probe_deadline,
             )
+            conditional_probe_task = probe_conditional_revalidation(
+                client,
+                final_url,
+                initial_status_code=crawl_access.final_status_code,
+                response_headers=raw_response.headers,
+                validate_url=validate_public_url,
+                deadline=probe_deadline,
+            )
             (
                 (robots, discovery, robots_text, llms_report),
                 tdmrep_file,
                 ai_txt_file,
                 agent_discovery,
                 (crawler_probes, probe_parity_passed),
+                conditional_probe,
             ) = await asyncio.gather(
                 robots_discovery_llms_task,
                 tdmrep_task,
                 ai_txt_task,
                 agent_discovery_task,
                 crawler_probes_task,
+                conditional_probe_task,
             )
 
             crawl_access = crawl_access.model_copy(
@@ -2523,6 +2546,15 @@ async def run_audit(
                     check_javascript_fn=check_javascript,
                 )
 
+            http_freshness = build_http_freshness_report(
+                status_code=crawl_access.final_status_code,
+                response_headers=raw_response.headers,
+                conditional_probe=conditional_probe,
+                structured_modified_date=provenance_report.modified_date,
+                sitemap_lastmod=discovery.target_lastmod,
+                drift_threshold_hours=settings.freshness_drift_threshold_hours,
+            )
+
             return AuditResponse(
                 requested_url=url,
                 final_url=final_url,
@@ -2537,6 +2569,7 @@ async def run_audit(
                 ai_policy=ai_policy,
                 markdown_delivery=markdown_delivery,
                 agent_discovery=agent_discovery,
+                http_freshness=http_freshness,
                 site_sample=site_sample,
             )
 
@@ -2607,6 +2640,14 @@ async def run_audit(
             baseline_body_bytes,
             deadline=probe_deadline,
         )
+        conditional_probe_task = probe_conditional_revalidation(
+            client,
+            final_url,
+            initial_status_code=crawl_access.final_status_code,
+            response_headers=raw_response.headers,
+            validate_url=validate_public_url,
+            deadline=probe_deadline,
+        )
         (
             (robots, discovery, robots_text, llms_report),
             (javascript, rendered_html, rendered_snapshot),
@@ -2615,6 +2656,7 @@ async def run_audit(
             agent_discovery,
             (markdown_delivery, markdown_probe),
             (crawler_probes, probe_parity_passed),
+            conditional_probe,
         ) = await asyncio.gather(
             robots_discovery_llms_task,
             javascript_task,
@@ -2623,6 +2665,7 @@ async def run_audit(
             agent_discovery_task,
             markdown_task,
             crawler_probes_task,
+            conditional_probe_task,
         )
 
         crawl_access = crawl_access.model_copy(
@@ -2836,6 +2879,15 @@ async def run_audit(
                 check_javascript_fn=check_javascript,
             )
 
+        http_freshness = build_http_freshness_report(
+            status_code=crawl_access.final_status_code,
+            response_headers=raw_response.headers,
+            conditional_probe=conditional_probe,
+            structured_modified_date=provenance_report.modified_date,
+            sitemap_lastmod=discovery.target_lastmod,
+            drift_threshold_hours=settings.freshness_drift_threshold_hours,
+        )
+
     return AuditResponse(
         requested_url=url,
         final_url=final_url,
@@ -2850,5 +2902,6 @@ async def run_audit(
         ai_policy=ai_policy,
         markdown_delivery=markdown_delivery,
         agent_discovery=agent_discovery,
+        http_freshness=http_freshness,
         site_sample=site_sample,
     )
