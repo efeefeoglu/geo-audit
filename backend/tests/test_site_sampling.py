@@ -794,3 +794,158 @@ def test_sitemap_index_sampling_collects_sibling_child_sitemaps_and_intermediate
     assert redirected.directives_passed is False
     assert any(f.code == "sampled_page_directive_blocked" for f in redirected.findings)
 
+
+def test_sampled_page_and_pass_rates_gate_on_schema_passed():
+    async def _allow_public(_url: str) -> None:
+        return None
+
+    def _html_with_custom_scripts(*, title: str, canonical: str, scripts: list[str]) -> str:
+        body_words = " ".join(["Structured documentation content for AI crawlers and agents."] * 15)
+        script_tags = "".join(
+            f'<script type="application/ld+json">{script}</script>' for script in scripts
+        )
+        return (
+            f'<!doctype html><html lang="en"><head>'
+            f"<title>{title}</title>"
+            f'<meta name="description" content="Summary for {title}.">'
+            f'<link rel="canonical" href="{canonical}">'
+            f"{script_tags}"
+            f"</head><body><main><article>"
+            f"<h1>{title}</h1>"
+            f'<h2 id="overview">Overview</h2>'
+            f"<p>{body_words}</p>"
+            f"</article></main></body></html>"
+        )
+
+    incomplete_article = json.dumps(
+        {
+            "@context": "https://schema.org",
+            "@type": "Article",
+        }
+    )
+    invalid_context_article = json.dumps(
+        {
+            "@context": "https://invalid.example.com",
+            "@type": "Article",
+            "headline": "Bad Context",
+            "author": {"@type": "Person", "name": "Jane Doe"},
+            "publisher": {"@type": "Organization", "name": "Example Corp"},
+            "datePublished": "2026-01-15",
+            "dateModified": "2026-02-10",
+        }
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/docs/valid":
+            return httpx.Response(
+                200,
+                text=_healthy_html(title="Valid Docs", canonical="https://example.com/docs/valid"),
+                headers={"content-type": "text/html; charset=utf-8"},
+            )
+        if path == "/blog/incomplete-article":
+            return httpx.Response(
+                200,
+                text=_html_with_custom_scripts(
+                    title="Incomplete Article",
+                    canonical="https://example.com/blog/incomplete-article",
+                    scripts=[incomplete_article],
+                ),
+                headers={"content-type": "text/html; charset=utf-8"},
+            )
+        if path == "/guides/bad-context":
+            return httpx.Response(
+                200,
+                text=_html_with_custom_scripts(
+                    title="Bad Context",
+                    canonical="https://example.com/guides/bad-context",
+                    scripts=[invalid_context_article],
+                ),
+                headers={"content-type": "text/html; charset=utf-8"},
+            )
+        if path == "/news/syntax-error":
+            return httpx.Response(
+                200,
+                text=_html_with_custom_scripts(
+                    title="Broken JSON-LD",
+                    canonical="https://example.com/news/syntax-error",
+                    scripts=[incomplete_article, "{not valid json"],
+                ),
+                headers={"content-type": "text/html; charset=utf-8"},
+            )
+        return httpx.Response(404, text="Not Found")
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await run_site_sample(
+                client,
+                primary_urls=["https://example.com/"],
+                sitemap_urls=[
+                    "https://example.com/docs/valid",
+                    "https://example.com/blog/incomplete-article",
+                    "https://example.com/guides/bad-context",
+                    "https://example.com/news/syntax-error",
+                ],
+                llms_urls=[],
+                validate_url=_allow_public,
+            )
+
+    summary = asyncio.run(_run())
+    assert summary.sampled_count == 4
+    assert summary.passed is False
+
+    by_url = {p.url: p for p in summary.pages}
+
+    valid_page = by_url["https://example.com/docs/valid"]
+    assert valid_page.schema_present is True
+    assert valid_page.schema_passed is True
+    assert valid_page.passed is True
+
+    incomplete_page = by_url["https://example.com/blog/incomplete-article"]
+    assert incomplete_page.schema_present is True
+    assert incomplete_page.schema_passed is False
+    assert incomplete_page.passed is False
+    assert any(
+        f.code == "sampled_page_schema_incomplete" and f.severity == "warning"
+        for f in incomplete_page.findings
+    )
+
+    bad_context_page = by_url["https://example.com/guides/bad-context"]
+    assert bad_context_page.schema_present is True
+    assert bad_context_page.schema_passed is False
+    assert bad_context_page.passed is False
+    assert any(
+        f.code == "sampled_page_schema_incomplete" and f.severity == "warning"
+        for f in bad_context_page.findings
+    )
+
+    syntax_error_page = by_url["https://example.com/news/syntax-error"]
+    assert syntax_error_page.schema_present is True
+    assert syntax_error_page.schema_passed is False
+    assert syntax_error_page.passed is False
+    assert any(
+        f.code == "sampled_page_schema_invalid" and f.severity == "error"
+        for f in syntax_error_page.findings
+    )
+    assert not any(
+        f.code == "sampled_page_schema_incomplete" for f in syntax_error_page.findings
+    )
+
+    sections_by_name = {s.section: s for s in summary.sections}
+    assert sections_by_name["/docs"].pass_rates.schema_org == 1.0
+    assert sections_by_name["/blog"].pass_rates.schema_org == 0.0
+    assert "sampled_page_schema_incomplete" in sections_by_name["/blog"].top_issue_codes
+    assert sections_by_name["/guides"].pass_rates.schema_org == 0.0
+    assert "sampled_page_schema_incomplete" in sections_by_name["/guides"].top_issue_codes
+    assert sections_by_name["/news"].pass_rates.schema_org == 0.0
+    assert summary.pass_rates.schema_org == round(1 / 4, 3)
+
+    serialized = summary.model_dump(by_alias=True)
+    assert serialized["pass_rates"]["schema"] == round(1 / 4, 3)
+    serialized_sections = {s["section"]: s for s in serialized["sections"]}
+    assert serialized_sections["/docs"]["pass_rates"]["schema"] == 1.0
+    assert serialized_sections["/blog"]["pass_rates"]["schema"] == 0.0
+    assert serialized_sections["/guides"]["pass_rates"]["schema"] == 0.0
+    assert serialized_sections["/news"]["pass_rates"]["schema"] == 0.0
+
+

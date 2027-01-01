@@ -707,6 +707,18 @@ async def _evaluate_sampled_page(
                     target=effective_url,
                 )
             )
+        elif schema_present and not schema_passed:
+            findings.append(
+                ValidationFinding(
+                    code="sampled_page_schema_incomplete",
+                    severity="warning",
+                    message=(
+                        f"Sampled page {effective_url} has structured data that failed "
+                        f"Schema.org validation."
+                    ),
+                    target=effective_url,
+                )
+            )
 
         has_author = bool(provenance_report.authors)
         has_publisher = bool(provenance_report.publishers)
@@ -731,7 +743,7 @@ async def _evaluate_sampled_page(
         and directives_passed
         and not has_error_finding
         and (canonical_passed is not False)
-        and (schema_present is not False)
+        and (schema_passed is not False)
         and (render_parity_passed is not False)
     )
 
@@ -797,7 +809,7 @@ def _build_pass_rates(pages: Sequence[SampledPageResult]) -> SiteSamplePassRates
         robots=_compute_pass_rate([p.robots_allowed for p in pages]),
         directives=_compute_pass_rate([p.directives_passed for p in pages]),
         canonical=_compute_pass_rate([p.canonical_passed for p in pages]),
-        schema=_compute_pass_rate([p.schema_present for p in pages]),
+        schema=_compute_pass_rate([p.schema_passed for p in pages]),
         provenance=_compute_pass_rate([p.provenance_passed for p in pages]),
         content_structure=_compute_pass_rate([p.content_structure_passed for p in pages]),
         render_parity=_compute_pass_rate([p.render_parity_passed for p in pages]),
