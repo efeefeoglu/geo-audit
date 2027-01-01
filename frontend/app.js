@@ -2202,13 +2202,62 @@ function renderReport(data, doc = document, registry = AUDIT_CATEGORY_REGISTRY) 
     }
   });
 
-  const evaluatedResults = outcomes
-    .map((outcome) => outcome.evaluated)
-    .filter((value) => value !== null);
-  const passed = evaluatedResults.filter(Boolean).length;
-  const attention = evaluatedResults.length - passed;
-  const untested = outcomes.length - evaluatedResults.length;
-  const score = evaluatedResults.length ? Math.round((passed / evaluatedResults.length) * 100) : 0;
+  const backendSummary =
+    data.summary &&
+    typeof data.summary === "object" &&
+    typeof data.summary.score === "number"
+      ? data.summary
+      : null;
+
+  let passed;
+  let attention;
+  let untested;
+  let score;
+  let scoreTitle;
+  let scoreDescription;
+
+  if (backendSummary) {
+    score = Math.max(0, Math.min(100, Math.round(backendSummary.score)));
+    passed = Number.isFinite(backendSummary.passed_count) ? backendSummary.passed_count : 0;
+    attention = Number.isFinite(backendSummary.attention_count) ? backendSummary.attention_count : 0;
+    untested = Number.isFinite(backendSummary.untested_count) ? backendSummary.untested_count : 0;
+    scoreTitle =
+      typeof backendSummary.tier === "string" && backendSummary.tier.trim()
+        ? backendSummary.tier
+        : score >= 75
+          ? "AI-ready foundation"
+          : score >= 50
+            ? "A solid start"
+            : "There’s room to improve";
+    if (backendSummary.has_critical_blockers) {
+      scoreDescription =
+        "Critical crawl or access blockers were detected. Resolve the blocking errors below before optimizing optional AI signals.";
+    } else if (score >= 75) {
+      scoreDescription =
+        "Your site gives AI systems strong signals. Review the details below to fine-tune visibility.";
+    } else {
+      scoreDescription =
+        "Address the highlighted checks to make your content easier for AI systems to find and understand.";
+    }
+  } else {
+    const evaluatedResults = outcomes
+      .map((outcome) => outcome.evaluated)
+      .filter((value) => value !== null);
+    passed = evaluatedResults.filter(Boolean).length;
+    attention = evaluatedResults.length - passed;
+    untested = outcomes.length - evaluatedResults.length;
+    score = evaluatedResults.length ? Math.round((passed / evaluatedResults.length) * 100) : 0;
+    scoreTitle =
+      score >= 75
+        ? "AI-ready foundation"
+        : score >= 50
+          ? "A solid start"
+          : "There’s room to improve";
+    scoreDescription =
+      score >= 75
+        ? "Your site gives AI systems strong signals. Review the details below to fine-tune visibility."
+        : "Address the highlighted checks to make your content easier for AI systems to find and understand.";
+  }
 
   doc.querySelector("#score-value").textContent = score;
   const scoreRing = doc.querySelector("#score-ring");
@@ -2222,18 +2271,39 @@ function renderReport(data, doc = document, registry = AUDIT_CATEGORY_REGISTRY) 
   if (untestedCount) untestedCount.textContent = untested;
   if (untestedStat) untestedStat.hidden = untested === 0;
 
-  const scoreTitle =
-    score >= 75
-      ? "AI-ready foundation"
-      : score >= 50
-        ? "A solid start"
-        : "There’s room to improve";
-  const scoreDescription =
-    score >= 75
-      ? "Your site gives AI systems strong signals. Review the details below to fine-tune visibility."
-      : "Address the highlighted checks to make your content easier for AI systems to find and understand.";
   doc.querySelector("#score-title").textContent = scoreTitle;
   doc.querySelector("#score-description").textContent = scoreDescription;
+
+  const scoreMeta = doc.querySelector("#score-meta");
+  if (scoreMeta) {
+    if (backendSummary) {
+      const badges = [];
+      if (backendSummary.has_critical_blockers) {
+        badges.push('<span class="score-badge score-badge--blocker">Critical blockers</span>');
+      }
+      const counts = backendSummary.severity_counts || {};
+      if (counts.error > 0) {
+        badges.push(
+          `<span class="score-badge score-badge--error">${escapeHtml(pluralize(counts.error, "error"))}</span>`,
+        );
+      }
+      if (counts.warning > 0) {
+        badges.push(
+          `<span class="score-badge score-badge--warning">${escapeHtml(pluralize(counts.warning, "warning"))}</span>`,
+        );
+      }
+      if (counts.info > 0) {
+        badges.push(
+          `<span class="score-badge score-badge--info">${escapeHtml(pluralize(counts.info, "note"))}</span>`,
+        );
+      }
+      scoreMeta.innerHTML = badges.join("");
+      scoreMeta.hidden = badges.length === 0;
+    } else {
+      scoreMeta.innerHTML = "";
+      scoreMeta.hidden = true;
+    }
+  }
 
   const totalCards = outcomes.length;
   const passedCardsCount = outcomes.filter((o) => o.card.filterStatus === "passed").length;

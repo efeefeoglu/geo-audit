@@ -134,6 +134,7 @@ class CrawlAccessReport(BaseModel):
     rate_limit_headers: dict[str, str] = Field(default_factory=dict)
     rate_limit: RateLimitInfo | None = None
     passed: bool = True
+    findings: list[ValidationFinding] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -272,6 +273,7 @@ class LLMsReport(BaseModel):
     passed: bool
     files: list[LLMsFileReport]
     parity: LLMsParityReport | None = None
+    findings: list[ValidationFinding] = Field(default_factory=list)
 
 
 class JavaScriptReport(BaseModel):
@@ -369,12 +371,11 @@ class SchemaReport(BaseModel):
     paywall_selector_checks: list[PaywallSelectorCheck] = Field(default_factory=list)
     missing_paywall_selectors: list[str] = Field(default_factory=list)
     invalid_paywall_selectors: list[str] = Field(default_factory=list)
+    findings: list[ValidationFinding] = Field(default_factory=list)
 
 
-class ContentStructureFinding(BaseModel):
-    code: str
-    severity: Literal["error", "warning"]
-    message: str
+class ContentStructureFinding(ValidationFinding):
+    pass
 
 
 class OversizedSectionInfo(BaseModel):
@@ -605,6 +606,7 @@ class AIPolicyReport(BaseModel):
     has_policy_declarations: bool = False
     passed: bool = True
     issues: list[str] = Field(default_factory=list)
+    findings: list[ValidationFinding] = Field(default_factory=list)
 
 
 class MarkdownParityReport(BaseModel):
@@ -680,6 +682,7 @@ class MarkdownDeliveryReport(BaseModel):
     alternate_passed: bool = False
     passed: bool = False
     issues: list[str] = Field(default_factory=list)
+    findings: list[ValidationFinding] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -983,6 +986,41 @@ class HttpFreshnessReport(BaseModel):
     findings: list[ValidationFinding] = Field(default_factory=list)
 
 
+class AuditFinding(ValidationFinding):
+    category: str
+    pillar: Literal["crawl", "policy", "content"]
+
+
+class SeverityCounts(BaseModel):
+    error: int = 0
+    warning: int = 0
+    info: int = 0
+
+
+class PillarScore(BaseModel):
+    pillar: Literal["crawl", "policy", "content"]
+    title: str
+    score: int = Field(ge=0, le=100)
+    evaluated_count: int = 0
+    passed_count: int = 0
+    attention_count: int = 0
+    untested_count: int = 0
+    weight: float = 0.0
+
+
+class AuditSummary(BaseModel):
+    score: int = Field(ge=0, le=100)
+    tier: str
+    has_critical_blockers: bool = False
+    evaluated_count: int = 0
+    passed_count: int = 0
+    attention_count: int = 0
+    untested_count: int = 0
+    severity_counts: SeverityCounts = Field(default_factory=SeverityCounts)
+    pillar_scores: dict[str, PillarScore] = Field(default_factory=dict)
+    findings: list[AuditFinding] = Field(default_factory=list)
+
+
 class AuditResponse(BaseModel):
     requested_url: str
     final_url: str
@@ -1001,5 +1039,6 @@ class AuditResponse(BaseModel):
         default_factory=HttpFreshnessReport
     )
     site_sample: SiteSampleSummary | None = None
+    summary: AuditSummary | None = None
 
     model_config = {"populate_by_name": True}

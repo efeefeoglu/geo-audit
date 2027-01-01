@@ -24,7 +24,14 @@ from urllib.parse import urlsplit
 from bs4 import BeautifulSoup
 import soupsieve
 
-from .models import EntityCheck, PaywallSelectorCheck, SameAsLink, SchemaReport, TopicEntity
+from .models import (
+    EntityCheck,
+    PaywallSelectorCheck,
+    SameAsLink,
+    SchemaReport,
+    TopicEntity,
+    ValidationFinding,
+)
 from .provenance import (
     _build_merged_id_maps,
     _is_non_stub_node,
@@ -2335,6 +2342,154 @@ def _validate_paywall_markup(
     )
 
 
+def _build_schema_findings(
+    *,
+    base_url: str,
+    script_count: int,
+    invalid_script_count: int,
+    valid_context_count: int,
+    has_microdata_or_rdfa: bool,
+    entity_checks: list[EntityCheck],
+    rendered_only_types: list[str] | None,
+    same_as_links: list[SameAsLink],
+    missing_paywall_selectors: list[str],
+    invalid_paywall_selectors: list[str],
+    issues: list[str],
+) -> list[ValidationFinding]:
+    """Derive structured ValidationFinding entries for SchemaReport without altering legacy issues."""
+    findings: list[ValidationFinding] = []
+    target = base_url or None
+
+    if invalid_script_count > 0:
+        findings.append(
+            ValidationFinding(
+                code="schema_invalid_jsonld",
+                severity="error",
+                message=f"Found {invalid_script_count} malformed JSON-LD script block(s).",
+                target=target,
+            )
+        )
+
+    if script_count > 0 and valid_context_count < script_count:
+        missing_ctx = script_count - valid_context_count
+        findings.append(
+            ValidationFinding(
+                code="schema_invalid_context",
+                severity="error",
+                message=f"{missing_ctx} JSON-LD block(s) are missing a valid schema.org @context.",
+                target=target,
+            )
+        )
+
+    if script_count == 0 and not has_microdata_or_rdfa:
+        findings.append(
+            ValidationFinding(
+                code="schema_missing",
+                severity="warning",
+                message="No JSON-LD structured data blocks were found in raw HTML.",
+                target=target,
+            )
+        )
+    elif not entity_checks:
+        findings.append(
+            ValidationFinding(
+                code="schema_no_supported_entities",
+                severity="warning",
+                message="No supported Schema.org entity types were found in structured data markup.",
+                target=target,
+            )
+        )
+
+    for check in entity_checks:
+        if not check.complete:
+            scope = "Primary" if check.is_primary else "Nested"
+            severity: Literal["error", "warning"] = "warning"
+            missing_list = ", ".join(check.missing_properties) if check.missing_properties else "required properties"
+            findings.append(
+                ValidationFinding(
+                    code="schema_incomplete_entity",
+                    severity=severity,
+                    message=f"{scope} {check.entity_type} is missing required properties: {missing_list}.",
+                    target=check.entity_type,
+                )
+            )
+
+    if rendered_only_types:
+        findings.append(
+            ValidationFinding(
+                code="schema_rendered_only_types",
+                severity="warning",
+                message=(
+                    "Rendered-only JSON-LD types detected after JavaScript execution: "
+                    f"{', '.join(rendered_only_types)}."
+                ),
+                target=", ".join(rendered_only_types),
+            )
+        )
+
+    for selector in invalid_paywall_selectors:
+        findings.append(
+            ValidationFinding(
+                code="schema_invalid_paywall_selector",
+                severity="warning",
+                message=f"Invalid paywall cssSelector '{selector}'.",
+                target=selector or target,
+            )
+        )
+    for selector in missing_paywall_selectors:
+        findings.append(
+            ValidationFinding(
+                code="schema_missing_paywall_selector",
+                severity="warning",
+                message=f"Paywall cssSelector '{selector}' matched 0 DOM elements.",
+                target=selector,
+            )
+        )
+
+    for link in same_as_links:
+        if not link.valid:
+            findings.append(
+                ValidationFinding(
+                    code="schema_malformed_same_as",
+                    severity="warning",
+                    message=f"Malformed sameAs URL '{link.url}' is not a valid absolute HTTP(S) URL.",
+                    target=link.url,
+                )
+            )
+        elif link.is_self_referential:
+            findings.append(
+                ValidationFinding(
+                    code="schema_self_referential_same_as",
+                    severity="info",
+                    message=f"Self-referential sameAs URL '{link.url}' points to the current page.",
+                    target=link.url,
+                )
+            )
+
+    for issue in issues:
+        lower = issue.lower()
+        if "conflicts with" in lower:
+            findings.append(
+                ValidationFinding(
+                    code="schema_metadata_conflict",
+                    severity="warning",
+                    message=issue,
+                    target=target,
+                )
+            )
+        elif "unresolved @id" in lower or "cyclic @id" in lower or "empty @id" in lower:
+            findings.append(
+                ValidationFinding(
+                    code="schema_dangling_id_ref",
+                    severity="warning",
+                    message=issue,
+                    target=target,
+                )
+            )
+
+    return findings
+
+
 def validate_metadata_graph(
     graph: NormalizedMetadataGraph,
     *,
@@ -2733,6 +2888,20 @@ def validate_metadata_graph(
 
     detected_formats = [fmt for fmt in _FORMAT_ORDER if fmt in detected_format_set]
 
+    schema_findings = _build_schema_findings(
+        base_url=base_url,
+        script_count=script_count,
+        invalid_script_count=invalid_script_count,
+        valid_context_count=valid_context_count,
+        has_microdata_or_rdfa=has_microdata_or_rdfa,
+        entity_checks=entity_checks,
+        rendered_only_types=rendered_only_types,
+        same_as_links=same_as_links,
+        missing_paywall_selectors=missing_paywall_selectors,
+        invalid_paywall_selectors=invalid_paywall_selectors,
+        issues=issues,
+    )
+
     schema_report = SchemaReport(
         script_count=script_count,
         types=sorted(types),
@@ -2744,6 +2913,7 @@ def validate_metadata_graph(
         has_entity_links=has_entity_links,
         rendered_only_types=rendered_only_types,
         issues=issues,
+        findings=schema_findings,
         detected_formats=detected_formats,
         opengraph=graph.opengraph,
         twitter_cards=graph.twitter_cards,

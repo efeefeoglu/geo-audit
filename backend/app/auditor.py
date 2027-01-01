@@ -52,6 +52,7 @@ from .llms_audit import (
     ALLOWED_LLMS_MEDIA_TYPES,
     analyze_llms_markdown as _analyze_llms_markdown,
     audit_llms,
+    build_llms_findings,
     check_llms_file as _check_llms_file_impl,
     evaluate_llms_report_passed as _evaluate_llms_report_passed,
 )
@@ -114,6 +115,7 @@ from .provenance import (
 )
 from .render_parity import analyze_render_parity
 from .robots_parser import MAX_ROBOTS_BYTES, RobotsTxtParser
+from .scoring import build_audit_summary, build_crawl_access_findings
 from .security import validate_public_url
 from .site_sampler import run_site_sample
 from .token_budget import BPE_ENCODING_NAME, classify_token_budget_tier, count_bpe_tokens
@@ -2054,6 +2056,9 @@ async def _fetch_with_redirect_control(
         ),
         error=access_error,
     )
+    crawl_access = crawl_access.model_copy(
+        update={"findings": build_crawl_access_findings(crawl_access)}
+    )
     return response, raw_html, hop_responses, crawl_access
 
 
@@ -2293,9 +2298,11 @@ async def run_audit(
                     *(check_llms_file(client, urljoin(root, name)) for name in ("llms.txt", "llms-full.txt"))
                 )
             )
+            fallback_passed = _evaluate_llms_report_passed(fallback_files)
             return LLMsReport(
-                passed=_evaluate_llms_report_passed(fallback_files),
+                passed=fallback_passed,
                 files=fallback_files,
+                findings=build_llms_findings(fallback_files, None, fallback_passed),
             )
 
         async def _robots_discovery_and_llms() -> tuple[RobotsReport, DiscoveryReport, str | None, LLMsReport]:
@@ -2397,15 +2404,24 @@ async def run_audit(
                         )
                     ],
                 )
+                non_html_md_msg = (
+                    f"Target URL returned non-HTML Content-Type '{media_label}'; "
+                    "Markdown parity checks were skipped."
+                )
                 markdown_delivery = MarkdownDeliveryReport(
                     probed_url=final_url,
                     status_code=crawl_access.final_status_code,
                     content_type=media_type,
                     serves_markdown=False,
                     passed=False,
-                    issues=[
-                        f"Target URL returned non-HTML Content-Type '{media_label}'; "
-                        "Markdown parity checks were skipped."
+                    issues=[non_html_md_msg],
+                    findings=[
+                        ValidationFinding(
+                            code="non_html_content_type",
+                            severity="info",
+                            message=non_html_md_msg,
+                            target=final_url,
+                        )
                     ],
                 )
             javascript = JavaScriptReport(
@@ -2419,22 +2435,40 @@ async def run_audit(
                     "browser rendering and JavaScript checks were skipped."
                 ),
             )
+            non_html_schema_msg = (
+                f"Target URL returned non-HTML Content-Type '{media_label}'; "
+                "schema extraction was skipped."
+            )
             schema_report = SchemaReport(
                 script_count=0,
                 types=[],
                 key_entities={entity: False for entity in KEY_ENTITIES},
                 invalid_script_count=0,
                 passed=False,
-                issues=[
-                    f"Target URL returned non-HTML Content-Type '{media_label}'; "
-                    "schema extraction was skipped."
+                issues=[non_html_schema_msg],
+                findings=[
+                    ValidationFinding(
+                        code="non_html_content_type",
+                        severity="info",
+                        message=non_html_schema_msg,
+                        target=final_url,
+                    )
                 ],
+            )
+            non_html_provenance_msg = (
+                f"Target URL returned non-HTML Content-Type '{media_label}'; "
+                "HTML provenance extraction was skipped."
             )
             provenance_report = ProvenanceReport(
                 passed=False,
-                issues=[
-                    f"Target URL returned non-HTML Content-Type '{media_label}'; "
-                    "HTML provenance extraction was skipped."
+                issues=[non_html_provenance_msg],
+                findings=[
+                    ValidationFinding(
+                        code="non_html_content_type",
+                        severity="info",
+                        message=non_html_provenance_msg,
+                        target=final_url,
+                    )
                 ],
             )
 
@@ -2489,6 +2523,9 @@ async def run_audit(
                     "passed": crawl_access.passed and probe_parity_passed,
                 }
             )
+            crawl_access = crawl_access.model_copy(
+                update={"findings": build_crawl_access_findings(crawl_access)}
+            )
             if check_robots is _DEFAULT_CHECK_ROBOTS and crawler_probes:
                 robots = _apply_crawler_probes_to_robots(robots, crawler_probes)
 
@@ -2516,15 +2553,26 @@ async def run_audit(
                     timeout=remaining_budget,
                 )
                 ai_policy_issues = list(ai_policy.issues)
+                ai_policy_findings = list(ai_policy.findings)
                 for pv in policy_verifications:
                     if not pv.passed:
                         detail = pv.error or "; ".join(pv.issues) or "verification failed"
-                        ai_policy_issues.append(f"TDM-Policy URL '{pv.url}' failed verification: {detail}")
+                        msg = f"TDM-Policy URL '{pv.url}' failed verification: {detail}"
+                        ai_policy_issues.append(msg)
+                        ai_policy_findings.append(
+                            ValidationFinding(
+                                code="ai_policy_tdm_policy_verification_failed",
+                                severity="error",
+                                message=msg,
+                                target=pv.url,
+                            )
+                        )
                 ai_policy = ai_policy.model_copy(
                     update={
                         "policy_verifications": policy_verifications,
                         "deep_verification_performed": True,
                         "issues": ai_policy_issues,
+                        "findings": ai_policy_findings,
                         "passed": ai_policy.passed and all(pv.passed for pv in policy_verifications),
                     }
                 )
@@ -2555,6 +2603,22 @@ async def run_audit(
                 drift_threshold_hours=settings.freshness_drift_threshold_hours,
             )
 
+            summary = build_audit_summary(
+                robots=robots,
+                crawl_access=crawl_access,
+                llms=llms_report,
+                javascript=javascript,
+                schema_org=schema_report,
+                content_structure=content_structure,
+                provenance=provenance_report,
+                discovery=discovery,
+                ai_policy=ai_policy,
+                markdown_delivery=markdown_delivery,
+                agent_discovery=agent_discovery,
+                http_freshness=http_freshness,
+                site_sample=site_sample,
+            )
+
             return AuditResponse(
                 requested_url=url,
                 final_url=final_url,
@@ -2571,6 +2635,7 @@ async def run_audit(
                 agent_discovery=agent_discovery,
                 http_freshness=http_freshness,
                 site_sample=site_sample,
+                summary=summary,
             )
 
         async def _javascript_with_snapshot() -> tuple[JavaScriptReport, str | None, DOMSnapshot | None]:
@@ -2674,6 +2739,9 @@ async def run_audit(
                 "probe_parity_passed": probe_parity_passed,
                 "passed": crawl_access.passed and probe_parity_passed,
             }
+        )
+        crawl_access = crawl_access.model_copy(
+            update={"findings": build_crawl_access_findings(crawl_access)}
         )
         if check_robots is _DEFAULT_CHECK_ROBOTS and crawler_probes:
             robots = _apply_crawler_probes_to_robots(robots, crawler_probes)
@@ -2817,24 +2885,45 @@ async def run_audit(
             )
 
             ai_policy_issues = list(ai_policy.issues)
+            ai_policy_findings = list(ai_policy.findings)
             for pv in policy_verifications:
                 if not pv.passed:
                     detail = pv.error or "; ".join(pv.issues) or "verification failed"
-                    ai_policy_issues.append(f"TDM-Policy URL '{pv.url}' failed verification: {detail}")
+                    msg = f"TDM-Policy URL '{pv.url}' failed verification: {detail}"
+                    ai_policy_issues.append(msg)
+                    ai_policy_findings.append(
+                        ValidationFinding(
+                            code="ai_policy_tdm_policy_verification_failed",
+                            severity="error",
+                            message=msg,
+                            target=pv.url,
+                        )
+                    )
             ai_policy = ai_policy.model_copy(
                 update={
                     "policy_verifications": policy_verifications,
                     "deep_verification_performed": True,
                     "issues": ai_policy_issues,
+                    "findings": ai_policy_findings,
                     "passed": ai_policy.passed and all(pv.passed for pv in policy_verifications),
                 }
             )
 
             md_issues = list(markdown_delivery.issues)
+            md_findings = list(markdown_delivery.findings)
             for av in alternate_verifications:
                 if not av.passed:
                     detail = av.error or "; ".join(av.issues) or "verification failed"
-                    md_issues.append(f"Markdown alternate '{av.url}' failed verification: {detail}")
+                    msg = f"Markdown alternate '{av.url}' failed verification: {detail}"
+                    md_issues.append(msg)
+                    md_findings.append(
+                        ValidationFinding(
+                            code="markdown_alternate_verification_failed",
+                            severity="warning",
+                            message=msg,
+                            target=av.url,
+                        )
+                    )
             md_parity = markdown_delivery.parity
             if md_parity is None:
                 for av in alternate_verifications:
@@ -2859,6 +2948,7 @@ async def run_audit(
                     "alternate_passed": alternate_passed,
                     "passed": negotiated_passed or alternate_passed,
                     "issues": md_issues,
+                    "findings": md_findings,
                 }
             )
 
@@ -2888,6 +2978,22 @@ async def run_audit(
             drift_threshold_hours=settings.freshness_drift_threshold_hours,
         )
 
+    summary = build_audit_summary(
+        robots=robots,
+        crawl_access=crawl_access,
+        llms=llms_report,
+        javascript=javascript,
+        schema_org=schema_report,
+        content_structure=content_structure,
+        provenance=provenance_report,
+        discovery=discovery,
+        ai_policy=ai_policy,
+        markdown_delivery=markdown_delivery,
+        agent_discovery=agent_discovery,
+        http_freshness=http_freshness,
+        site_sample=site_sample,
+    )
+
     return AuditResponse(
         requested_url=url,
         final_url=final_url,
@@ -2904,4 +3010,5 @@ async def run_audit(
         agent_discovery=agent_discovery,
         http_freshness=http_freshness,
         site_sample=site_sample,
+        summary=summary,
     )

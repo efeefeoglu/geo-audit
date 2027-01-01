@@ -23,6 +23,7 @@ from .models import (
     RobotsReport,
     TDMRepFileReport,
     TDMSignal,
+    ValidationFinding,
 )
 from .provenance import parse_http_date, parse_iso_date
 from .robots_parser import (
@@ -1616,19 +1617,56 @@ def build_ai_policy_report(
     malformed_content_usage = [*header_cu_malformed, *robots_cu_malformed]
 
     issues: list[str] = []
+    findings: list[ValidationFinding] = []
     if malformed_content_signals:
-        issues.append(f"Malformed Content-Signal directive(s): {', '.join(malformed_content_signals)}")
+        msg = f"Malformed Content-Signal directive(s): {', '.join(malformed_content_signals)}"
+        issues.append(msg)
+        findings.append(
+            ValidationFinding(
+                code="ai_policy_malformed_content_signal",
+                severity="error",
+                message=msg,
+                target=final_url,
+            )
+        )
     if malformed_content_usage:
-        issues.append(f"Malformed Content-Usage directive(s): {', '.join(malformed_content_usage)}")
+        msg = f"Malformed Content-Usage directive(s): {', '.join(malformed_content_usage)}"
+        issues.append(msg)
+        findings.append(
+            ValidationFinding(
+                code="ai_policy_malformed_content_usage",
+                severity="error",
+                message=msg,
+                target=final_url,
+            )
+        )
 
     tdm_signals: list[TDMSignal] = []
     header_tdm, header_tdm_issues = parse_tdm_from_headers(response_headers, base_url=final_url)
     issues.extend(header_tdm_issues)
+    for msg in header_tdm_issues:
+        findings.append(
+            ValidationFinding(
+                code="ai_policy_tdm_header_invalid",
+                severity="warning",
+                message=msg,
+                target=final_url,
+            )
+        )
     if header_tdm is not None:
         tdm_signals.append(header_tdm)
 
     meta_tdm, meta_tdm_issues = parse_tdm_from_html(html, base_url=final_url)
     issues.extend(meta_tdm_issues)
+    for msg in meta_tdm_issues:
+        findings.append(
+            ValidationFinding(
+                code="ai_policy_tdm_meta_invalid",
+                severity="warning",
+                message=msg,
+                target=final_url,
+            )
+        )
     if meta_tdm is not None:
         tdm_signals.append(meta_tdm)
 
@@ -1644,10 +1682,28 @@ def build_ai_policy_report(
         )
 
     if tdmrep_file.found and not tdmrep_file.valid and tdmrep_file.error:
-        issues.append(f"Invalid /.well-known/tdmrep.json: {tdmrep_file.error}")
+        msg = f"Invalid /.well-known/tdmrep.json: {tdmrep_file.error}"
+        issues.append(msg)
+        findings.append(
+            ValidationFinding(
+                code="ai_policy_invalid_tdmrep",
+                severity="error",
+                message=msg,
+                target=tdmrep_file.url,
+            )
+        )
 
     if ai_txt_file is not None and ai_txt_file.found and not ai_txt_file.valid and ai_txt_file.error:
-        issues.append(f"Invalid /ai.txt: {ai_txt_file.error}")
+        msg = f"Invalid /ai.txt: {ai_txt_file.error}"
+        issues.append(msg)
+        findings.append(
+            ValidationFinding(
+                code="ai_policy_invalid_ai_txt",
+                severity="error",
+                message=msg,
+                target=ai_txt_file.url,
+            )
+        )
 
     # Resolve effective W3C TDM reservation using protocol precedence:
     # http_header > html_meta > tdmrep_json
@@ -1681,6 +1737,14 @@ def build_ai_policy_report(
     )
     for conflict in conflicts:
         issues.append(conflict.message)
+        findings.append(
+            ValidationFinding(
+                code="ai_policy_conflict",
+                severity="warning",
+                message=conflict.message,
+                target=", ".join(conflict.layers) if conflict.layers else final_url,
+            )
+        )
 
     has_policy_declarations = bool(
         content_signals
@@ -1712,4 +1776,5 @@ def build_ai_policy_report(
         has_policy_declarations=has_policy_declarations,
         passed=passed,
         issues=issues,
+        findings=findings,
     )

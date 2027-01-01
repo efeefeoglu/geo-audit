@@ -31,6 +31,7 @@ from .models import (
     LLMsLinkCheckMode,
     LLMsParityReport,
     LLMsReport,
+    ValidationFinding,
 )
 from .robots_parser import RobotsTxtParser
 from .security import validate_public_url
@@ -1184,6 +1185,142 @@ def evaluate_llms_parity(
     )
 
 
+def build_llms_findings(
+    files: Sequence[LLMsFileReport],
+    parity: LLMsParityReport | None,
+    passed: bool,
+) -> list[ValidationFinding]:
+    """Build structured ValidationFinding records from LLMsFileReport and LLMsParityReport results."""
+    findings: list[ValidationFinding] = []
+    found_files = [report for report in files if report.found]
+
+    if not found_files:
+        primary_target = files[0].url if files else None
+        findings.append(
+            ValidationFinding(
+                code="llms_not_found",
+                severity="warning",
+                message="No llms.txt or llms-full.txt file was found.",
+                target=primary_target,
+            )
+        )
+        for report in files:
+            if report.error and report.error != "HTTP 404":
+                findings.append(
+                    ValidationFinding(
+                        code="llms_fetch_error",
+                        severity="warning",
+                        message=f"Failed to fetch {report.url}: {report.error}.",
+                        target=report.url,
+                    )
+                )
+        return findings
+
+    for report in found_files:
+        if not report.valid_markdown:
+            findings.append(
+                ValidationFinding(
+                    code="llms_invalid_markdown",
+                    severity="error",
+                    message=f"{report.url} does not contain valid Markdown.",
+                    target=report.url,
+                )
+            )
+        if report.truncated:
+            findings.append(
+                ValidationFinding(
+                    code="llms_truncated",
+                    severity="warning",
+                    message=f"{report.url} exceeded the maximum response size and was truncated.",
+                    target=report.url,
+                )
+            )
+        if not report.has_h1:
+            findings.append(
+                ValidationFinding(
+                    code="llms_missing_h1",
+                    severity="warning",
+                    message=f"{report.url} is missing a top-level H1 heading.",
+                    target=report.url,
+                )
+            )
+        if report.invalid_link_count > 0:
+            findings.append(
+                ValidationFinding(
+                    code="llms_invalid_links",
+                    severity="warning",
+                    message=f"{report.url} contains {report.invalid_link_count} link(s) with invalid URL syntax.",
+                    target=report.url,
+                )
+            )
+        if report.broken_link_count > 0:
+            findings.append(
+                ValidationFinding(
+                    code="llms_broken_links",
+                    severity="warning",
+                    message=f"{report.url} contains {report.broken_link_count} unreachable link(s).",
+                    target=report.url,
+                )
+            )
+        if report.exceeds_token_budget:
+            findings.append(
+                ValidationFinding(
+                    code="llms_token_budget_exceeded",
+                    severity="warning",
+                    message=(
+                        f"{report.url} exceeds recommended token budget "
+                        f"({report.estimated_tokens} estimated tokens)."
+                    ),
+                    target=report.url,
+                )
+            )
+        if report.robots_blocked_agents:
+            findings.append(
+                ValidationFinding(
+                    code="llms_robots_blocked",
+                    severity="warning",
+                    message=(
+                        f"{report.url} is blocked by robots.txt for: "
+                        f"{', '.join(report.robots_blocked_agents)}."
+                    ),
+                    target=report.url,
+                )
+            )
+        if not any(f.target == report.url for f in findings) and report.issues:
+            for issue in report.issues:
+                findings.append(
+                    ValidationFinding(
+                        code="llms_validation_issue",
+                        severity="warning",
+                        message=issue,
+                        target=report.url,
+                    )
+                )
+
+    if parity is not None and not parity.passed:
+        for issue in parity.issues:
+            findings.append(
+                ValidationFinding(
+                    code="llms_parity_mismatch",
+                    severity="warning",
+                    message=issue,
+                    target=parity.llms_full_url,
+                )
+            )
+
+    if not findings and not passed:
+        findings.append(
+            ValidationFinding(
+                code="llms_validation_failed",
+                severity="warning",
+                message="llms.txt validation did not pass.",
+                target=found_files[0].url,
+            )
+        )
+
+    return findings
+
+
 async def audit_llms(
     client: httpx.AsyncClient,
     final_url: str,
@@ -1234,4 +1371,5 @@ async def audit_llms(
     files = [report for report, _, _ in kept_entries]
     parity = evaluate_llms_parity(kept_entries)
     passed = evaluate_llms_report_passed(files)
-    return LLMsReport(passed=passed, files=files, parity=parity)
+    findings = build_llms_findings(files, parity, passed)
+    return LLMsReport(passed=passed, files=files, parity=parity, findings=findings)
