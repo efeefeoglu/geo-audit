@@ -213,6 +213,7 @@ function createFakeDom(apiUrl = "/") {
     "#untested-count": createFakeElement("strong"),
     "#score-title": createFakeElement("h3"),
     "#score-description": createFakeElement("p"),
+    "#score-meta": createFakeElement("div"),
     'meta[name="geo-audit-api-url"]': apiMeta,
   };
 
@@ -1689,5 +1690,61 @@ test("renderReport on 10-category payload with 4 failures (crawl_access, ai_poli
     .map((c) => c.getAttribute("data-category"));
   assert.deepEqual(attentionCategories, ["crawl_access", "ai_policy", "markdown_delivery", "provenance"]);
   assert.equal(dom.getParsedSections().filter((s) => !s.hidden).length, 3);
+});
+
+test("renderReport displays backend summary score, tier, counts, and blocker badges without recomputing unweighted pass ratio", () => {
+  const dom = createFakeDom();
+  const fixture = createBaseAuditFixture();
+  // Client-side unweighted pass ratio on fixture would be 80/100 (8 passed, 2 attention, 0 untested),
+  // but backend summary reports weighted score 38/100 with critical blockers across 12 evaluated checks.
+  fixture.summary = {
+    score: 38,
+    tier: "Critical blockers",
+    has_critical_blockers: true,
+    evaluated_count: 12,
+    passed_count: 9,
+    attention_count: 3,
+    untested_count: 1,
+    severity_counts: { error: 2, warning: 4, info: 1 },
+    pillar_scores: {
+      crawl: { pillar: "crawl", title: "Crawl & access", score: 40, evaluated_count: 5, passed_count: 3, attention_count: 2, untested_count: 0, weight: 66 },
+      policy: { pillar: "policy", title: "AI policy & delivery", score: 75, evaluated_count: 4, passed_count: 3, attention_count: 1, untested_count: 0, weight: 15 },
+      content: { pillar: "content", title: "Content & trust", score: 100, evaluated_count: 3, passed_count: 3, attention_count: 0, untested_count: 1, weight: 24 },
+    },
+    findings: [
+      {
+        category: "crawl_access",
+        pillar: "crawl",
+        code: "crawl_waf_barrier",
+        severity: "error",
+        message: "WAF barrier detected.",
+        target: "https://example.com/",
+      },
+    ],
+  };
+
+  renderReport(fixture, dom);
+
+  assert.equal(dom.elements["#score-value"].textContent, 38);
+  assert.equal(dom.elements["#score-ring"].getAttribute("aria-valuenow"), "38");
+  assert.equal(dom.elements["#score-ring"].getAttribute("aria-valuetext"), "38 out of 100");
+  assert.equal(dom.elements["#score-title"].textContent, "Critical blockers");
+  assert.match(dom.elements["#score-description"].textContent, /Critical crawl or access blockers/i);
+  assert.equal(dom.elements["#passed-count"].textContent, 9);
+  assert.equal(dom.elements["#attention-count"].textContent, 3);
+  assert.equal(dom.elements["#untested-count"].textContent, 1);
+  assert.equal(dom.elements["#untested-stat"].hidden, false);
+  assert.equal(dom.elements["#score-meta"].hidden, false);
+  assert.ok(dom.elements["#score-meta"].innerHTML.includes("Critical blockers"));
+  assert.ok(dom.elements["#score-meta"].innerHTML.includes("2 errors"));
+  assert.ok(dom.elements["#score-meta"].innerHTML.includes("4 warnings"));
+  assert.ok(dom.elements["#score-meta"].innerHTML.includes("1 note"));
+
+  // Rendering a legacy payload without summary falls back cleanly and hides #score-meta
+  const legacyFixture = createBaseAuditFixture();
+  renderReport(legacyFixture, dom);
+  assert.equal(dom.elements["#score-value"].textContent, 80);
+  assert.equal(dom.elements["#score-meta"].hidden, true);
+  assert.equal(dom.elements["#score-meta"].innerHTML, "");
 });
 

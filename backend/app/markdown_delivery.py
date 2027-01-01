@@ -32,6 +32,7 @@ from .models import (
     MarkdownAlternateVerification,
     MarkdownDeliveryReport,
     MarkdownParityReport,
+    ValidationFinding,
 )
 from .security import validate_public_url
 from .token_budget import BPE_ENCODING_NAME, count_bpe_tokens
@@ -575,6 +576,15 @@ def _evaluate_negotiated_markdown_response(
 ) -> MarkdownDeliveryReport:
     cfg = config if config is not None else settings
     issues = list(header_issues)
+    findings: list[ValidationFinding] = [
+        ValidationFinding(
+            code="markdown_invalid_token_header",
+            severity="warning",
+            message=msg,
+            target=probed_final_url,
+        )
+        for msg in header_issues
+    ]
     serves_markdown = media_type in MARKDOWN_MEDIA_TYPES
     valid_markdown = False
     parity: MarkdownParityReport | None = None
@@ -588,22 +598,56 @@ def _evaluate_negotiated_markdown_response(
 
     if not serves_markdown:
         if media_type in HTML_MEDIA_TYPES or _looks_like_html(markdown_text):
-            issues.append("Server returned HTML fallback instead of Markdown for Accept: text/markdown")
+            msg = "Server returned HTML fallback instead of Markdown for Accept: text/markdown"
         else:
-            issues.append(
-                f"Server returned '{media_type or 'unknown'}' instead of text/markdown for Accept: text/markdown"
+            msg = f"Server returned '{media_type or 'unknown'}' instead of text/markdown for Accept: text/markdown"
+        issues.append(msg)
+        findings.append(
+            ValidationFinding(
+                code="markdown_not_served",
+                severity="warning",
+                message=msg,
+                target=probed_final_url,
             )
+        )
     else:
         is_disguised = bool(markdown_text.strip()) and _looks_like_html(markdown_text)
         if is_disguised:
-            issues.append("Returned HTML document disguised as text/markdown")
+            msg = "Returned HTML document disguised as text/markdown"
+            issues.append(msg)
+            findings.append(
+                ValidationFinding(
+                    code="markdown_html_disguised",
+                    severity="error",
+                    message=msg,
+                    target=probed_final_url,
+                )
+            )
         elif not markdown_text.strip():
-            issues.append("Returned empty Markdown document")
+            msg = "Returned empty Markdown document"
+            issues.append(msg)
+            findings.append(
+                ValidationFinding(
+                    code="markdown_empty",
+                    severity="error",
+                    message=msg,
+                    target=probed_final_url,
+                )
+            )
         else:
             tokens = MarkdownIt().enable("table").parse(markdown_text)
             valid_markdown = bool(tokens)
             if not valid_markdown:
-                issues.append("Markdown response did not parse into valid Markdown tokens")
+                msg = "Markdown response did not parse into valid Markdown tokens"
+                issues.append(msg)
+                findings.append(
+                    ValidationFinding(
+                        code="markdown_invalid",
+                        severity="error",
+                        message=msg,
+                        target=probed_final_url,
+                    )
+                )
 
         if not is_disguised:
             token_metrics = compute_token_metrics(
@@ -619,18 +663,45 @@ def _evaluate_negotiated_markdown_response(
             token_header_drift = token_metrics.token_header_drift
             token_header_drift_ratio = token_metrics.token_header_drift_ratio
             if token_header_drift and markdown_tokens is not None and token_header_drift_ratio is not None:
-                issues.append(
+                msg = (
                     f"x-markdown-tokens header ({markdown_tokens}) diverges from actual "
                     f"{BPE_ENCODING_NAME} BPE tokens ({actual_markdown_tokens}, "
                     f"drift {token_header_drift_ratio:.1%} > {cfg.markdown_token_header_drift_tolerance:.0%})."
                 )
+                issues.append(msg)
+                findings.append(
+                    ValidationFinding(
+                        code="markdown_token_header_drift",
+                        severity="warning",
+                        message=msg,
+                        target=probed_final_url,
+                    )
+                )
 
         if not vary_accept:
-            issues.append("Missing Vary: Accept header on Markdown response")
+            msg = "Missing Vary: Accept header on Markdown response"
+            issues.append(msg)
+            findings.append(
+                ValidationFinding(
+                    code="markdown_missing_vary_accept",
+                    severity="warning",
+                    message=msg,
+                    target=probed_final_url,
+                )
+            )
         if html_vary_accept is False:
-            issues.append(
+            msg = (
                 "Missing Vary: Accept header on baseline HTML response "
                 "(risk of cache poisoning when negotiating Markdown)"
+            )
+            issues.append(msg)
+            findings.append(
+                ValidationFinding(
+                    code="markdown_html_missing_vary_accept",
+                    severity="warning",
+                    message=msg,
+                    target=probed_final_url,
+                )
             )
 
         cs = content_structure
@@ -659,6 +730,14 @@ def _evaluate_negotiated_markdown_response(
                     and not (parity.is_html_disguised and any("disguised" in i.lower() for i in issues))
                 ):
                     issues.append(parity_issue)
+                    findings.append(
+                        ValidationFinding(
+                            code="markdown_parity_failed",
+                            severity="warning",
+                            message=parity_issue,
+                            target=probed_final_url,
+                        )
+                    )
 
     negotiated_passed = (
         valid_markdown
@@ -691,6 +770,7 @@ def _evaluate_negotiated_markdown_response(
         alternate_passed=False,
         passed=negotiated_passed,
         issues=issues,
+        findings=findings,
     )
 
 
@@ -752,6 +832,14 @@ async def probe_markdown_delivery(
             negotiated_passed=False,
             alternate_passed=False,
             passed=False,
+            findings=[
+                ValidationFinding(
+                    code="markdown_probe_error",
+                    severity="warning",
+                    message=f"Markdown negotiation probe failed: {exc}",
+                    target=final_url,
+                )
+            ],
             error=str(exc),
         )
         return NegotiatedMarkdownProbe(report=report, probed_final_url=final_url)
@@ -761,6 +849,10 @@ async def probe_markdown_delivery(
             resp_headers = getattr(exc.response, "headers", None)
             resp_url = getattr(exc.response, "url", None)
             resolved_url = str(resp_url) if resp_url is not None else final_url
+            not_acceptable_msg = (
+                "Server returned HTTP 406 Not Acceptable for Accept: text/markdown "
+                "(content negotiation for Markdown is not supported)"
+            )
             report = MarkdownDeliveryReport(
                 probed_url=resolved_url,
                 status_code=406,
@@ -774,9 +866,14 @@ async def probe_markdown_delivery(
                 negotiated_passed=False,
                 alternate_passed=False,
                 passed=False,
-                issues=[
-                    "Server returned HTTP 406 Not Acceptable for Accept: text/markdown "
-                    "(content negotiation for Markdown is not supported)"
+                issues=[not_acceptable_msg],
+                findings=[
+                    ValidationFinding(
+                        code="markdown_not_acceptable",
+                        severity="warning",
+                        message=not_acceptable_msg,
+                        target=resolved_url,
+                    )
                 ],
                 error=None,
             )
@@ -790,6 +887,14 @@ async def probe_markdown_delivery(
             negotiated_passed=False,
             alternate_passed=False,
             passed=False,
+            findings=[
+                ValidationFinding(
+                    code="markdown_probe_error",
+                    severity="warning",
+                    message=f"Markdown negotiation probe returned HTTP {status_code}.",
+                    target=final_url,
+                )
+            ],
             error=f"HTTP {status_code}",
         )
         return NegotiatedMarkdownProbe(report=report, probed_final_url=final_url)
@@ -802,6 +907,14 @@ async def probe_markdown_delivery(
             negotiated_passed=False,
             alternate_passed=False,
             passed=False,
+            findings=[
+                ValidationFinding(
+                    code="markdown_probe_error",
+                    severity="warning",
+                    message=f"Markdown negotiation probe failed: {exc}",
+                    target=final_url,
+                )
+            ],
             error=str(exc),
         )
         return NegotiatedMarkdownProbe(report=report, probed_final_url=final_url)
@@ -1110,8 +1223,18 @@ def build_direct_markdown_reports(
     """Validate a direct text/markdown response and populate MarkdownDeliveryReport and ContentStructureReport."""
     cfg = config if config is not None else settings
     md_issues: list[str] = []
+    md_findings: list[ValidationFinding] = []
     markdown_tokens, header_issues = _parse_x_markdown_tokens(response_headers)
     md_issues.extend(header_issues)
+    for msg in header_issues:
+        md_findings.append(
+            ValidationFinding(
+                code="markdown_invalid_token_header",
+                severity="warning",
+                message=msg,
+                target=final_url,
+            )
+        )
 
     is_empty = not markdown_text.strip()
     is_disguised = (not is_empty) and _looks_like_html(markdown_text)
@@ -1119,19 +1242,55 @@ def build_direct_markdown_reports(
     if is_empty:
         stats = MarkdownASTStats()
         valid_markdown = False
-        md_issues.append("Returned empty Markdown document")
+        msg = "Returned empty Markdown document"
+        md_issues.append(msg)
+        md_findings.append(
+            ValidationFinding(
+                code="markdown_empty",
+                severity="error",
+                message=msg,
+                target=final_url,
+            )
+        )
     elif is_disguised:
         stats = MarkdownASTStats()
         valid_markdown = False
-        md_issues.append("Returned HTML document disguised as text/markdown")
+        msg = "Returned HTML document disguised as text/markdown"
+        md_issues.append(msg)
+        md_findings.append(
+            ValidationFinding(
+                code="markdown_html_disguised",
+                severity="error",
+                message=msg,
+                target=final_url,
+            )
+        )
     else:
         stats = extract_markdown_ast_stats(markdown_text)
         valid_markdown = stats.has_tokens
         if not valid_markdown:
-            md_issues.append("Markdown response did not parse into valid Markdown tokens")
+            msg = "Markdown response did not parse into valid Markdown tokens"
+            md_issues.append(msg)
+            md_findings.append(
+                ValidationFinding(
+                    code="markdown_invalid",
+                    severity="error",
+                    message=msg,
+                    target=final_url,
+                )
+            )
 
     if truncated:
-        md_issues.append("Markdown response exceeded max_response_bytes and was truncated.")
+        msg = "Markdown response exceeded max_response_bytes and was truncated."
+        md_issues.append(msg)
+        md_findings.append(
+            ValidationFinding(
+                code="markdown_truncated",
+                severity="warning",
+                message=msg,
+                target=final_url,
+            )
+        )
 
     actual_markdown_tokens: int | None = None
     token_encoding: str | None = None
@@ -1150,10 +1309,19 @@ def build_direct_markdown_reports(
         token_header_drift = token_metrics.token_header_drift
         token_header_drift_ratio = token_metrics.token_header_drift_ratio
         if token_header_drift and markdown_tokens is not None and token_header_drift_ratio is not None:
-            md_issues.append(
+            msg = (
                 f"x-markdown-tokens header ({markdown_tokens}) diverges from actual "
                 f"{BPE_ENCODING_NAME} BPE tokens ({actual_markdown_tokens}, "
                 f"drift {token_header_drift_ratio:.1%} > {cfg.markdown_token_header_drift_tolerance:.0%})."
+            )
+            md_issues.append(msg)
+            md_findings.append(
+                ValidationFinding(
+                    code="markdown_token_header_drift",
+                    severity="warning",
+                    message=msg,
+                    target=final_url,
+                )
             )
 
     md_passed = valid_markdown and not truncated
@@ -1179,6 +1347,7 @@ def build_direct_markdown_reports(
         alternate_passed=False,
         passed=md_passed,
         issues=md_issues,
+        findings=md_findings,
     )
 
     heading_counts = {tag: 0 for tag in HEADING_TAGS}
