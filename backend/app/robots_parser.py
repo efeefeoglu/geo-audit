@@ -154,6 +154,7 @@ class RobotsTxtParser:
         self._group_display_names: dict[str, str] = {}
         self._crawl_delays: dict[str, float] = {}
         self._sitemaps: list[str] = []
+        self._licenses: list[str] = []
         self._byte_length: int = 0
         self._truncated: bool = False
         if content:
@@ -170,6 +171,10 @@ class RobotsTxtParser:
     @property
     def sitemaps(self) -> list[str]:
         return list(self._sitemaps)
+
+    @property
+    def licenses(self) -> list[str]:
+        return list(self._licenses)
 
     @property
     def crawl_delays(self) -> dict[str, float]:
@@ -191,6 +196,7 @@ class RobotsTxtParser:
         self._group_display_names.clear()
         self._crawl_delays.clear()
         self._sitemaps.clear()
+        self._licenses.clear()
 
         raw_bytes = content.encode("utf-8", errors="replace")
         self._byte_length = len(raw_bytes)
@@ -218,6 +224,11 @@ class RobotsTxtParser:
             if field_lower == "sitemap":
                 if value:
                     self._sitemaps.append(value)
+                continue
+
+            if field_lower == "license":
+                if value:
+                    self._licenses.append(value)
                 continue
 
             if field_lower == "user-agent":

@@ -199,6 +199,7 @@ class RobotsReport(BaseModel):
     tdm_reservation: Literal["reserved", "not_reserved", "not_declared"] = "not_declared"
     tdm_policy_url: str | None = None
     sitemaps: list[str] = Field(default_factory=list)
+    licenses: list[str] = Field(default_factory=list)
     redirect_count: int = 0
     redirect_hops: list[RedirectHop] = Field(default_factory=list)
     waf_detected: bool = False
@@ -489,6 +490,7 @@ class ProvenanceReport(BaseModel):
     same_as: list[str] = Field(default_factory=list)
     entity_ids: list[str] = Field(default_factory=list)
     license_urls: list[str] = Field(default_factory=list)
+    rsl_license_urls: list[str] = Field(default_factory=list)
     acquire_license_urls: list[str] = Field(default_factory=list)
     credit_texts: list[str] = Field(default_factory=list)
     copyright_notices: list[str] = Field(default_factory=list)
@@ -588,12 +590,51 @@ class TDMPolicyVerification(BaseModel):
     error: str | None = None
 
 
+RSLDiscoverySource = Literal["robots_txt", "html_link", "http_link_header", "well_known"]
+
+
+class RSLPaymentTerm(BaseModel):
+    type: str
+    standard: str | None = None
+    custom: str | None = None
+    amount: str | None = None
+    currency: str | None = None
+
+
+class RSLContentRule(BaseModel):
+    url_pattern: str = "/"
+    matched: bool = False
+    server: str | None = None
+    permits: dict[str, list[str]] = Field(default_factory=dict)
+    prohibits: dict[str, list[str]] = Field(default_factory=dict)
+    payments: list[RSLPaymentTerm] = Field(default_factory=list)
+
+
+class RSLDocumentReport(BaseModel):
+    url: str
+    source: RSLDiscoverySource
+    found: bool = False
+    valid: bool = False
+    content_rules: list[RSLContentRule] = Field(default_factory=list)
+    matched_rule_count: int = 0
+    permits: dict[str, list[str]] = Field(default_factory=dict)
+    prohibits: dict[str, list[str]] = Field(default_factory=dict)
+    payments: list[RSLPaymentTerm] = Field(default_factory=list)
+    issues: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
 class AIPolicyReport(BaseModel):
     content_signals: list[ContentSignalDirective] = Field(default_factory=list)
     malformed_content_signals: list[str] = Field(default_factory=list)
     content_usage: list[ContentUsageDirective] = Field(default_factory=list)
     malformed_content_usage: list[str] = Field(default_factory=list)
     ai_txt: AITxtReport | None = None
+    rsl_discovered_urls: list[str] = Field(default_factory=list)
+    rsl_documents: list[RSLDocumentReport] = Field(default_factory=list)
+    rsl_permits: dict[str, list[str]] = Field(default_factory=dict)
+    rsl_prohibits: dict[str, list[str]] = Field(default_factory=dict)
+    rsl_payments: list[RSLPaymentTerm] = Field(default_factory=list)
     tdm_signals: list[TDMSignal] = Field(default_factory=list)
     tdm_reservation: Literal["reserved", "not_reserved", "not_declared"] = "not_declared"
     tdm_reservation_source: Literal["http_header", "html_meta", "tdmrep_json"] | None = None

@@ -97,6 +97,8 @@ class Settings(BaseSettings):
     site_sample_max_total_candidates: int = 200
     freshness_drift_threshold_hours: float = 24.0
     conditional_probe_timeout_seconds: float = 4.0
+    max_rsl_bytes: int = 512_000
+    max_rsl_documents: int = 5
 
     model_config = SettingsConfigDict(env_prefix="GEO_AUDIT_", env_file=".env")
 

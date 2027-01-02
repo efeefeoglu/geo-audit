@@ -849,6 +849,47 @@ def extract_hreflang_links(
     return links
 
 
+RSL_MEDIA_TYPE = "application/rsl+xml"
+
+
+def _is_rsl_media_type(raw_type: object) -> bool:
+    if not isinstance(raw_type, str):
+        return False
+    media_type = raw_type.split(";", 1)[0].strip().lower()
+    return media_type == RSL_MEDIA_TYPE
+
+
+def extract_rsl_links(
+    html: str,
+    headers: httpx.Headers | Mapping[str, str] | None = None,
+    *,
+    base_url: str = "",
+    soup: BeautifulSoup | None = None,
+) -> list[tuple[str, Literal["html_link", "http_link_header"]]]:
+    """Extract deduplicated RSL 1.0 license URLs from HTML <link> tags and HTTP Link headers."""
+    results: list[tuple[str, Literal["html_link", "http_link_header"]]] = []
+    seen_urls: set[str] = set()
+
+    if soup is not None or html:
+        parsed_soup = soup if soup is not None else BeautifulSoup(html, "html.parser")
+        for tag in parsed_soup.find_all("link"):
+            tokens = rel_tokens(tag.get("rel"))
+            if "license" not in tokens or not _is_rsl_media_type(tag.get("type")):
+                continue
+            resolved = normalize_http_url(tag.get("href"), base_url=base_url)
+            if resolved and resolved not in seen_urls:
+                seen_urls.add(resolved)
+                results.append((resolved, "html_link"))
+
+    for parsed_link in parse_link_headers(headers, base_url=base_url):
+        if "license" in parsed_link.rel and _is_rsl_media_type(parsed_link.type):
+            if parsed_link.url not in seen_urls:
+                seen_urls.add(parsed_link.url)
+                results.append((parsed_link.url, "http_link_header"))
+
+    return results
+
+
 def analyze_provenance(
     html: str,
     base_url: str = "",
@@ -883,6 +924,7 @@ def analyze_provenance(
     same_as: list[str] = []
     entity_ids: list[str] = []
     license_urls: list[str] = []
+    rsl_license_urls: list[str] = []
     acquire_license_urls: list[str] = []
     credit_texts: list[str] = []
     copyright_notices: list[str] = []
@@ -939,6 +981,8 @@ def analyze_provenance(
                 resolved_license = normalize_http_url(tag.get("href"), base_url=base_url)
                 if resolved_license:
                     _append_unique(license_urls, resolved_license)
+                    if _is_rsl_media_type(tag.get("type")):
+                        _append_unique(rsl_license_urls, resolved_license)
             if "alternate" in tokens:
                 raw_hreflang = tag.get("hreflang")
                 if isinstance(raw_hreflang, str) and raw_hreflang.strip():
@@ -1092,6 +1136,8 @@ def analyze_provenance(
             header_canonicals.append(parsed_link.url)
         if "license" in parsed_link.rel:
             _append_unique(license_urls, parsed_link.url)
+            if _is_rsl_media_type(parsed_link.type):
+                _append_unique(rsl_license_urls, parsed_link.url)
         if "alternate" in parsed_link.rel and parsed_link.hreflangs:
             for raw_hreflang in parsed_link.hreflangs:
                 cleaned_hreflang = raw_hreflang.strip()
@@ -1451,6 +1497,7 @@ def analyze_provenance(
         same_as=same_as,
         entity_ids=entity_ids,
         license_urls=license_urls,
+        rsl_license_urls=rsl_license_urls,
         acquire_license_urls=acquire_license_urls,
         credit_texts=credit_texts,
         copyright_notices=copyright_notices,
