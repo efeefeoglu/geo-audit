@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Literal, NamedTuple
@@ -20,6 +21,10 @@ from .models import (
     ContentUsageDirective,
     PageDirective,
     PolicyConflict,
+    RSLContentRule,
+    RSLDiscoverySource,
+    RSLDocumentReport,
+    RSLPaymentTerm,
     RobotsReport,
     TDMRepFileReport,
     TDMSignal,
@@ -62,8 +67,25 @@ AI_AGENT_CATEGORIES: dict[str, Literal["search", "training"]] = {
 }
 VALID_CONTENT_SIGNAL_KEYS = frozenset({"ai-train", "search", "ai-input"})
 VALID_CONTENT_SIGNAL_VALUES = frozenset({"yes", "no"})
-VALID_CONTENT_USAGE_KEYS = frozenset({"bots", "train-ai", "train-genai", "ai-output", "search"})
+VALID_CONTENT_USAGE_KEYS = frozenset(
+    {"bots", "train-ai", "train-genai", "ai-output", "search", "tdm", "ai", "genai"}
+)
 VALID_CONTENT_USAGE_VALUES = frozenset({"y", "n"})
+MAX_RSL_BYTES = 512_000
+_UNSAFE_RSL_XML_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_RSL_USAGE_TOKEN_TO_DIMENSIONS: dict[str, tuple[str, ...]] = {
+    "all": ("search", "ai_train", "ai_input"),
+    "ai-all": ("ai_train", "ai_input"),
+    "ai-train": ("ai_train",),
+    "ai-input": ("ai_input",),
+    "search": ("search",),
+    "tdm": ("ai_train", "ai_input"),
+    "ai": ("ai_train", "ai_input"),
+    "genai": ("ai_train", "ai_input"),
+    "train-ai": ("ai_train",),
+    "train-genai": ("ai_train",),
+    "ai-output": ("ai_input",),
+}
 _AI_TXT_HTML_PREFIX_RE = re.compile(
     r"^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b|<title\b|<meta\b)",
     re.IGNORECASE,
@@ -293,7 +315,7 @@ def parse_content_signals_from_robots(
         field_lower = field.strip().lower()
         value = value.strip()
 
-        if field_lower == "sitemap":
+        if field_lower in ("sitemap", "license"):
             continue
 
         if field_lower == "user-agent":
@@ -452,29 +474,54 @@ def _content_usage_prefs_to_dimensions(
 ) -> dict[str, Literal["y", "n"]]:
     """Map IETF aipref Content-Usage vocabulary keys to (search, ai_train, ai_input) dimensions.
 
-    More specific categories override broader parent categories (`bots`):
+    Supports both current IETF aipref-vocab keys (`tdm`, `ai`, `genai`, `search`) and
+    legacy keys (`bots`, `train-ai`, `train-genai`, `ai-output`, `search`).
+    More specific categories override broader parent categories:
     - search: `search` > `bots`
-    - ai_train: (`train-genai`, `train-ai`) > `bots` (restrictive 'n' wins between train-ai and train-genai)
-    - ai_input: `ai-output` > `bots`
+    - ai_train: `genai` > `ai` > `tdm` > `bots` (with legacy `train-genai`/`train-ai` mapped cleanly)
+    - ai_input: `ai-output` > `genai` > `ai` > `tdm` > `bots`
     """
     dims: dict[str, Literal["y", "n"]] = {}
     bots_val = preferences.get("bots")
+    tdm_val = preferences.get("tdm")
 
+    # search dimension: search > bots
     if "search" in preferences:
         dims["search"] = preferences["search"]
     elif bots_val is not None:
         dims["search"] = bots_val
 
-    if "train-genai" in preferences or "train-ai" in preferences:
-        if preferences.get("train-genai") == "n" or preferences.get("train-ai") == "n":
+    # ai_train dimension: genai > ai > tdm > bots, preserving legacy train-ai/train-genai behavior
+    if "genai" in preferences:
+        if "train-genai" in preferences and preferences["train-genai"] == "n":
+            dims["ai_train"] = "n"
+        else:
+            dims["ai_train"] = preferences["genai"]
+    elif "train-genai" in preferences or "train-ai" in preferences:
+        if (
+            preferences.get("train-genai") == "n"
+            or preferences.get("train-ai") == "n"
+            or preferences.get("ai") == "n"
+        ):
             dims["ai_train"] = "n"
         else:
             dims["ai_train"] = "y"
+    elif "ai" in preferences:
+        dims["ai_train"] = preferences["ai"]
+    elif tdm_val is not None:
+        dims["ai_train"] = tdm_val
     elif bots_val is not None:
         dims["ai_train"] = bots_val
 
+    # ai_input dimension: ai-output > genai > ai > tdm > bots
     if "ai-output" in preferences:
         dims["ai_input"] = preferences["ai-output"]
+    elif "genai" in preferences:
+        dims["ai_input"] = preferences["genai"]
+    elif "ai" in preferences:
+        dims["ai_input"] = preferences["ai"]
+    elif tdm_val is not None:
+        dims["ai_input"] = tdm_val
     elif bots_val is not None:
         dims["ai_input"] = bots_val
 
@@ -513,7 +560,7 @@ def parse_content_usage_from_robots(
         field_lower = field.strip().lower()
         value = value.strip()
 
-        if field_lower == "sitemap":
+        if field_lower in ("sitemap", "license"):
             continue
 
         if field_lower == "user-agent":
@@ -974,6 +1021,257 @@ def parse_tdmrep_json(
     )
 
 
+def _xml_local_tag(tag: str) -> str:
+    if "}" in tag:
+        return tag.rsplit("}", 1)[1]
+    return tag
+
+
+def _match_rsl_content_url(pattern: str, target_url: str) -> bool:
+    """Match an RSL <content url='...'> pattern against target_url."""
+    cleaned = pattern.strip()
+    if not cleaned or cleaned == "/":
+        return True
+    parsed_pat = urlsplit(cleaned)
+    target_path = _extract_target_path(target_url)
+    if parsed_pat.scheme and parsed_pat.netloc:
+        parsed_target = urlsplit(target_url)
+        if (
+            parsed_pat.scheme.lower() != parsed_target.scheme.lower()
+            or parsed_pat.netloc.lower() != parsed_target.netloc.lower()
+        ):
+            return False
+        pat_path = parsed_pat.path or "/"
+        if parsed_pat.query:
+            pat_path = f"{pat_path}?{parsed_pat.query}"
+        return _match_tdmrep_location(pat_path, target_path)
+    return _match_tdmrep_location(cleaned, target_path)
+
+
+def _merge_rsl_token_map(
+    target: dict[str, list[str]],
+    source: Mapping[str, list[str]],
+) -> None:
+    for key, values in source.items():
+        bucket = target.setdefault(key, [])
+        for val in values:
+            if val not in bucket:
+                bucket.append(val)
+
+
+def _extract_rsl_license_elements(
+    container: ET.Element,
+    permits: dict[str, list[str]],
+    prohibits: dict[str, list[str]],
+    payments: list[RSLPaymentTerm],
+) -> None:
+    for child in container:
+        tag = _xml_local_tag(child.tag).lower()
+        if tag in ("permits", "prohibits"):
+            rule_type = (child.get("type") or "usage").strip().lower() or "usage"
+            raw_text = "".join(child.itertext()).strip()
+            tokens = [tok.strip().lower() for tok in re.split(r"[\s,]+", raw_text) if tok.strip()]
+            if tokens:
+                dest = permits if tag == "permits" else prohibits
+                bucket = dest.setdefault(rule_type, [])
+                for tok in tokens:
+                    if tok not in bucket:
+                        bucket.append(tok)
+        elif tag == "payment":
+            pay_type = (child.get("type") or "").strip().lower() or "unknown"
+            standard: str | None = None
+            custom: str | None = None
+            amount: str | None = None
+            currency: str | None = None
+            for pchild in child:
+                ptag = _xml_local_tag(pchild.tag).lower()
+                text_val = "".join(pchild.itertext()).strip() or None
+                if ptag == "standard" and text_val:
+                    standard = text_val
+                elif ptag == "custom" and text_val:
+                    custom = text_val
+                elif ptag == "amount" and text_val:
+                    amount = text_val
+                    raw_curr = (pchild.get("currency") or "").strip()
+                    if raw_curr:
+                        currency = raw_curr
+            term = RSLPaymentTerm(
+                type=pay_type,
+                standard=standard,
+                custom=custom,
+                amount=amount,
+                currency=currency,
+            )
+            if term not in payments:
+                payments.append(term)
+
+
+def parse_rsl_xml(
+    xml_text: str,
+    target_url: str,
+    url: str,
+    *,
+    source: RSLDiscoverySource,
+    max_bytes: int = MAX_RSL_BYTES,
+) -> RSLDocumentReport:
+    """Safely parse an RSL 1.0 XML document (blocking XXE and oversized payloads) and match rules to target_url."""
+    raw_bytes = xml_text.encode("utf-8", errors="replace")
+    if len(raw_bytes) > max_bytes:
+        return RSLDocumentReport(
+            url=url,
+            source=source,
+            found=True,
+            valid=False,
+            error=f"RSL XML exceeded maximum size limit ({max_bytes} bytes)",
+        )
+
+    cleaned = xml_text.lstrip("\ufeff").strip()
+    if not cleaned:
+        return RSLDocumentReport(
+            url=url,
+            source=source,
+            found=True,
+            valid=False,
+            error="RSL XML is empty",
+        )
+
+    if _UNSAFE_RSL_XML_RE.search(cleaned):
+        return RSLDocumentReport(
+            url=url,
+            source=source,
+            found=True,
+            valid=False,
+            error="RSL XML contains disallowed DOCTYPE or ENTITY declarations",
+        )
+
+    try:
+        root = ET.fromstring(cleaned)
+    except ET.ParseError as exc:
+        return RSLDocumentReport(
+            url=url,
+            source=source,
+            found=True,
+            valid=False,
+            error=f"Malformed RSL XML: {exc}",
+        )
+
+    if _xml_local_tag(root.tag).lower() != "rsl":
+        return RSLDocumentReport(
+            url=url,
+            source=source,
+            found=True,
+            valid=False,
+            error=f"Unexpected root element '<{_xml_local_tag(root.tag)}>'; expected '<rsl>'",
+        )
+
+    content_elements = [
+        child for child in root if _xml_local_tag(child.tag).lower() == "content"
+    ]
+    direct_licenses = [
+        child for child in root if _xml_local_tag(child.tag).lower() == "license"
+    ]
+
+    if not content_elements and not direct_licenses:
+        return RSLDocumentReport(
+            url=url,
+            source=source,
+            found=True,
+            valid=False,
+            error="RSL document contains no <content> or <license> rules",
+        )
+
+    content_rules: list[RSLContentRule] = []
+    agg_permits: dict[str, list[str]] = {}
+    agg_prohibits: dict[str, list[str]] = {}
+    agg_payments: list[RSLPaymentTerm] = []
+
+    if content_elements:
+        for content_el in content_elements:
+            url_pattern = (content_el.get("url") or "/").strip() or "/"
+            server = (content_el.get("server") or "").strip() or None
+            matched = _match_rsl_content_url(url_pattern, target_url)
+            rule_permits: dict[str, list[str]] = {}
+            rule_prohibits: dict[str, list[str]] = {}
+            rule_payments: list[RSLPaymentTerm] = []
+
+            license_children = [
+                child for child in content_el if _xml_local_tag(child.tag).lower() == "license"
+            ]
+            if license_children:
+                for lic_el in license_children:
+                    _extract_rsl_license_elements(
+                        lic_el, rule_permits, rule_prohibits, rule_payments
+                    )
+            else:
+                _extract_rsl_license_elements(
+                    content_el, rule_permits, rule_prohibits, rule_payments
+                )
+
+            rule = RSLContentRule(
+                url_pattern=url_pattern,
+                matched=matched,
+                server=server,
+                permits=rule_permits,
+                prohibits=rule_prohibits,
+                payments=rule_payments,
+            )
+            content_rules.append(rule)
+            if matched:
+                _merge_rsl_token_map(agg_permits, rule_permits)
+                _merge_rsl_token_map(agg_prohibits, rule_prohibits)
+                for term in rule_payments:
+                    if term not in agg_payments:
+                        agg_payments.append(term)
+    else:
+        rule_permits = {}
+        rule_prohibits = {}
+        rule_payments = []
+        for lic_el in direct_licenses:
+            _extract_rsl_license_elements(lic_el, rule_permits, rule_prohibits, rule_payments)
+        content_rules.append(
+            RSLContentRule(
+                url_pattern="/",
+                matched=True,
+                permits=rule_permits,
+                prohibits=rule_prohibits,
+                payments=rule_payments,
+            )
+        )
+        _merge_rsl_token_map(agg_permits, rule_permits)
+        _merge_rsl_token_map(agg_prohibits, rule_prohibits)
+        agg_payments.extend(rule_payments)
+
+    matched_count = sum(1 for rule in content_rules if rule.matched)
+    return RSLDocumentReport(
+        url=url,
+        source=source,
+        found=True,
+        valid=True,
+        content_rules=content_rules,
+        matched_rule_count=matched_count,
+        permits=agg_permits,
+        prohibits=agg_prohibits,
+        payments=agg_payments,
+    )
+
+
+def _rsl_doc_usage_dimensions(
+    doc: RSLDocumentReport,
+) -> tuple[set[str], set[str]]:
+    """Return (permitted_dims, prohibited_dims) derived from a valid RSLDocumentReport's usage rules."""
+    permitted: set[str] = set()
+    prohibited: set[str] = set()
+    if not doc.found or not doc.valid or doc.matched_rule_count == 0:
+        return permitted, prohibited
+    for token in doc.permits.get("usage", []):
+        for dim in _RSL_USAGE_TOKEN_TO_DIMENSIONS.get(token.lower(), ()):
+            permitted.add(dim)
+    for token in doc.prohibits.get("usage", []):
+        for dim in _RSL_USAGE_TOKEN_TO_DIMENSIONS.get(token.lower(), ()):
+            prohibited.add(dim)
+    return permitted, prohibited
+
+
 _DIMENSION_LABELS: dict[str, str] = {
     "search": "search",
     "ai_train": "AI training",
@@ -1001,7 +1299,9 @@ def _layer_sort_key(layer: str) -> tuple[int, str]:
         return (4, layer)
     if layer == "tdm" or layer.startswith("tdm:"):
         return (5, layer)
-    return (6, layer)
+    if layer == "rsl" or layer.startswith("rsl:"):
+        return (6, layer)
+    return (7, layer)
 
 
 def _detect_policy_conflicts(
@@ -1009,6 +1309,7 @@ def _detect_policy_conflicts(
     content_signals: list[ContentSignalDirective] | None = None,
     content_usage: list[ContentUsageDirective] | None = None,
     ai_txt_file: AITxtReport | None = None,
+    rsl_documents: list[RSLDocumentReport] | None = None,
     tdm_signals: list[TDMSignal],
     effective_tdm: Literal["reserved", "not_reserved", "not_declared"] = "not_declared",
     tdm_reservation_source: Literal["http_header", "html_meta", "tdmrep_json"] | None = None,
@@ -1016,7 +1317,7 @@ def _detect_policy_conflicts(
     now: datetime | None = None,
     reconciled_conflicts: list[PolicyConflict] | None = None,
 ) -> list[PolicyConflict]:
-    """Assemble deduplicated report-level policy conflicts from global TDM layer mismatches and reconciled agent votes."""
+    """Assemble deduplicated report-level policy conflicts from global TDM/RSL layer mismatches and reconciled agent votes."""
     conflicts: list[PolicyConflict] = []
     seen_messages: set[str] = set()
 
@@ -1040,6 +1341,27 @@ def _detect_policy_conflicts(
                     ),
                 )
 
+    # 1b. Global conflicts between multiple RSL documents
+    valid_rsl = [doc for doc in (rsl_documents or []) if doc.found and doc.valid and doc.matched_rule_count > 0]
+    for i in range(len(valid_rsl)):
+        first_perm, first_prohib = _rsl_doc_usage_dimensions(valid_rsl[i])
+        for j in range(i + 1, len(valid_rsl)):
+            second_perm, second_prohib = _rsl_doc_usage_dimensions(valid_rsl[j])
+            for dim in ("search", "ai_train", "ai_input"):
+                if (dim in first_perm and dim in second_prohib) or (
+                    dim in first_prohib and dim in second_perm
+                ):
+                    first_verb = "permits" if dim in first_perm else "prohibits"
+                    second_verb = "permits" if dim in second_perm else "prohibits"
+                    _add_conflict(
+                        [f"rsl:{valid_rsl[i].source}", f"rsl:{valid_rsl[j].source}"],
+                        (
+                            f"RSL policy conflict for {_DIMENSION_LABELS[dim]}: "
+                            f"{valid_rsl[i].source} ({valid_rsl[i].url}) {first_verb} {_DIMENSION_LABELS[dim]} "
+                            f"while {valid_rsl[j].source} ({valid_rsl[j].url}) {second_verb} {_DIMENSION_LABELS[dim]}."
+                        ),
+                    )
+
     # 2. Conflicts derived from unified per-agent policy reconciliation
     if reconciled_conflicts is None:
         _, reconciled_conflicts = _reconcile_agent_policies_with_conflicts(
@@ -1049,6 +1371,7 @@ def _detect_policy_conflicts(
             tdm_reservation_source=tdm_reservation_source,
             content_usage=content_usage,
             ai_txt_file=ai_txt_file,
+            rsl_documents=rsl_documents,
             now=now,
         )
 
@@ -1233,6 +1556,7 @@ def _reconcile_agent_policies_with_conflicts(
     tdm_reservation_source: Literal["http_header", "html_meta", "tdmrep_json"] | None,
     content_usage: list[ContentUsageDirective] | None = None,
     ai_txt_file: AITxtReport | None = None,
+    rsl_documents: list[RSLDocumentReport] | None = None,
     now: datetime | None = None,
 ) -> tuple[list[AgentEffectivePolicy], list[PolicyConflict]]:
     """Deterministically reconcile all policy layers per agent and derive deduplicated report-level conflicts."""
@@ -1257,6 +1581,12 @@ def _reconcile_agent_policies_with_conflicts(
         if ai_txt_valid and ai_txt_file is not None
         else set()
     )
+    rsl_permitted_dims: set[str] = set()
+    rsl_prohibited_dims: set[str] = set()
+    for rsl_doc in rsl_documents or []:
+        doc_perm, doc_prohib = _rsl_doc_usage_dimensions(rsl_doc)
+        rsl_permitted_dims.update(doc_perm)
+        rsl_prohibited_dims.update(doc_prohib)
 
     # Precompute category-wide robots.txt statuses strictly from robots.txt agent rules
     # (excluding WAF barriers and aggregate pass flags so single-bot blocks and WAFs
@@ -1472,6 +1802,29 @@ def _reconcile_agent_policies_with_conflicts(
                     )
                 )
 
+        # 7. RSL 1.0 usage rules (prohibits wins over permits within RSL)
+        for dim in ("search", "ai_train", "ai_input"):
+            if dim in rsl_prohibited_dims:
+                _add_source("rsl")
+                blocks[dim].append(
+                    _PolicyVote(
+                        "rsl",
+                        "rsl",
+                        "global",
+                        f"RSL prohibits {_DIMENSION_LABELS[dim]}",
+                    )
+                )
+            elif dim in rsl_permitted_dims:
+                _add_source("rsl")
+                allows[dim].append(
+                    _PolicyVote(
+                        "rsl",
+                        "rsl",
+                        "global",
+                        f"RSL permits {_DIMENSION_LABELS[dim]}",
+                    )
+                )
+
         # Resolve final effective permission per dimension (restrictive/opt-out wins;
         # undeclared dimensions remain 'unknown') and emit unified cross-layer conflicts.
         effective_dims: dict[str, Literal["allowed", "blocked", "unknown"]] = {}
@@ -1579,9 +1932,10 @@ def reconcile_agent_policies(
     tdm_reservation_source: Literal["http_header", "html_meta", "tdmrep_json"] | None,
     content_usage: list[ContentUsageDirective] | None = None,
     ai_txt_file: AITxtReport | None = None,
+    rsl_documents: list[RSLDocumentReport] | None = None,
     now: datetime | None = None,
 ) -> list[AgentEffectivePolicy]:
-    """Deterministically reconcile robots.txt, page directives, Content-Signal, Content-Usage, ai.txt, and W3C TDMRep per agent."""
+    """Deterministically reconcile robots.txt, page directives, Content-Signal, Content-Usage, ai.txt, W3C TDMRep, and RSL per agent."""
     policies, _ = _reconcile_agent_policies_with_conflicts(
         robots_report=robots_report,
         content_signals=content_signals,
@@ -1589,6 +1943,7 @@ def reconcile_agent_policies(
         tdm_reservation_source=tdm_reservation_source,
         content_usage=content_usage,
         ai_txt_file=ai_txt_file,
+        rsl_documents=rsl_documents,
         now=now,
     )
     return policies
@@ -1603,6 +1958,7 @@ def build_ai_policy_report(
     robots_report: RobotsReport | None,
     tdmrep_file: TDMRepFileReport,
     ai_txt_file: AITxtReport | None = None,
+    rsl_documents: list[RSLDocumentReport] | None = None,
     now: datetime | None = None,
 ) -> AIPolicyReport:
     """Assemble the complete AIPolicyReport with Content-Usage, ai.txt, Content-Signal, and W3C TDM precedence."""
@@ -1705,6 +2061,40 @@ def build_ai_policy_report(
             )
         )
 
+    rsl_docs = list(rsl_documents) if rsl_documents else []
+    rsl_discovered_urls: list[str] = []
+    rsl_permits: dict[str, list[str]] = {}
+    rsl_prohibits: dict[str, list[str]] = {}
+    rsl_payments: list[RSLPaymentTerm] = []
+    has_invalid_rsl = False
+
+    for doc in rsl_docs:
+        if doc.source != "well_known" or doc.found:
+            if doc.url not in rsl_discovered_urls:
+                rsl_discovered_urls.append(doc.url)
+        if doc.found and doc.valid:
+            _merge_rsl_token_map(rsl_permits, doc.permits)
+            _merge_rsl_token_map(rsl_prohibits, doc.prohibits)
+            for term in doc.payments:
+                if term not in rsl_payments:
+                    rsl_payments.append(term)
+        elif doc.source == "well_known" and not doc.found:
+            # Missing /.well-known/rsl.xml (404) is treated as not declared, not a policy failure
+            continue
+        else:
+            has_invalid_rsl = True
+            detail = doc.error or "invalid RSL policy document"
+            msg = f"Invalid RSL policy ({doc.source}) at '{doc.url}': {detail}"
+            issues.append(msg)
+            findings.append(
+                ValidationFinding(
+                    code="ai_policy_invalid_rsl",
+                    severity="error",
+                    message=msg,
+                    target=doc.url,
+                )
+            )
+
     # Resolve effective W3C TDM reservation using protocol precedence:
     # http_header > html_meta > tdmrep_json
     signals_by_source = {sig.source: sig for sig in tdm_signals if sig.reservation is not None}
@@ -1728,11 +2118,13 @@ def build_ai_policy_report(
         tdm_reservation_source=tdm_reservation_source,
         content_usage=content_usage,
         ai_txt_file=ai_txt_file,
+        rsl_documents=rsl_docs,
         now=now,
     )
 
     conflicts = _detect_policy_conflicts(
         tdm_signals=tdm_signals,
+        rsl_documents=rsl_docs,
         reconciled_conflicts=reconciled_conflicts,
     )
     for conflict in conflicts:
@@ -1751,6 +2143,7 @@ def build_ai_policy_report(
         or content_usage
         or tdm_signals
         or (ai_txt_file is not None and ai_txt_file.found and ai_txt_file.valid)
+        or any(doc.found and doc.valid for doc in rsl_docs)
     )
     passed = (
         not conflicts
@@ -1758,6 +2151,7 @@ def build_ai_policy_report(
         and not malformed_content_usage
         and not (tdmrep_file.found and not tdmrep_file.valid)
         and not (ai_txt_file is not None and ai_txt_file.found and not ai_txt_file.valid)
+        and not has_invalid_rsl
     )
 
     return AIPolicyReport(
@@ -1766,6 +2160,11 @@ def build_ai_policy_report(
         content_usage=content_usage,
         malformed_content_usage=malformed_content_usage,
         ai_txt=ai_txt_file,
+        rsl_discovered_urls=rsl_discovered_urls,
+        rsl_documents=[doc for doc in rsl_docs if doc.source != "well_known" or doc.found],
+        rsl_permits=rsl_permits,
+        rsl_prohibits=rsl_prohibits,
+        rsl_payments=rsl_payments,
         tdm_signals=tdm_signals,
         tdm_reservation=tdm_reservation,
         tdm_reservation_source=tdm_reservation_source,

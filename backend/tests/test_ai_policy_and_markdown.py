@@ -2016,6 +2016,394 @@ def test_ai_txt_contradictions_surface_report_conflicts_and_fail_passed():
     assert any(tuple(c.layers) == ("page_directive:meta", "ai.txt") for c in r5.conflicts)
 
 
+# ---------------------------------------------------------------------------
+# IETF aipref-vocab Content-Usage keys and RSL 1.0 discovery, parsing & conflicts
+# ---------------------------------------------------------------------------
+
+
+def test_ietf_aipref_vocab_content_usage_parsing_and_specificity():
+    from app.ai_policy import _content_usage_prefs_to_dimensions, parse_content_usage_value
+
+    # Current IETF aipref-vocab keys pass validation with zero malformed entries
+    prefs, malformed = parse_content_usage_value("tdm=n, ai=n, genai=n, search=y")
+    assert prefs == {"tdm": "n", "ai": "n", "genai": "n", "search": "y"}
+    assert malformed == []
+
+    # Broad tdm=n maps to ai_train and ai_input without setting search
+    assert _content_usage_prefs_to_dimensions({"tdm": "n"}) == {
+        "ai_train": "n",
+        "ai_input": "n",
+    }
+    # ai=n maps to ai_train and ai_input
+    assert _content_usage_prefs_to_dimensions({"ai": "n"}) == {
+        "ai_train": "n",
+        "ai_input": "n",
+    }
+    # genai=n, search=y maps search=y, ai_train=n, ai_input=n
+    assert _content_usage_prefs_to_dimensions({"genai": "n", "search": "y"}) == {
+        "search": "y",
+        "ai_train": "n",
+        "ai_input": "n",
+    }
+    # Specificity precedence: genai > ai > tdm > bots, and ai-output > genai
+    assert _content_usage_prefs_to_dimensions({"tdm": "n", "ai": "y"}) == {
+        "ai_train": "y",
+        "ai_input": "y",
+    }
+    assert _content_usage_prefs_to_dimensions({"ai": "n", "genai": "y"}) == {
+        "ai_train": "y",
+        "ai_input": "y",
+    }
+    assert _content_usage_prefs_to_dimensions({"tdm": "n", "ai-output": "y"}) == {
+        "ai_train": "n",
+        "ai_input": "y",
+    }
+    # Legacy keys remain backward compatible
+    assert _content_usage_prefs_to_dimensions({"bots": "n", "search": "y", "ai-output": "y"}) == {
+        "search": "y",
+        "ai_train": "n",
+        "ai_input": "y",
+    }
+
+    # End-to-end AIPolicyReport with IETF keys passes without malformed errors
+    report = build_ai_policy_report(
+        final_url="https://example.com/article",
+        response_headers={"Content-Usage": "genai=n, search=y"},
+        html="",
+        robots_text="User-agent: *\nAllow: /\n",
+        robots_report=_make_robots_report(found=False),
+        tdmrep_file=_missing_tdmrep(),
+    )
+    assert report.malformed_content_usage == []
+    assert report.has_policy_declarations is True
+    assert report.passed is True
+    by_agent = {p.agent: p for p in report.effective_policies}
+    assert by_agent["OAI-SearchBot"].search == "allowed"
+    assert by_agent["OAI-SearchBot"].ai_train == "blocked"
+    assert by_agent["OAI-SearchBot"].ai_input == "blocked"
+    assert by_agent["GPTBot"].ai_train == "blocked"
+
+
+def test_provenance_extracts_rsl_links_separately_from_generic_licenses():
+    from app.provenance import extract_provenance, extract_rsl_links
+
+    html = """
+    <html lang="en">
+      <head>
+        <link rel="canonical" href="https://example.com/articles/post" />
+        <link rel="license" href="https://creativecommons.org/licenses/by/4.0/" />
+        <link rel="license" type="application/rsl+xml" href="/rsl/article.xml" />
+      </head>
+      <body><p>Body text</p></body>
+    </html>
+    """
+    headers = httpx.Headers(
+        [
+            ("Link", '<https://example.com/legal/terms>; rel="license"'),
+            ("Link", '</rsl/header.xml>; rel="license"; type="application/rsl+xml; charset=utf-8"'),
+        ]
+    )
+
+    prov = extract_provenance(html, base_url="https://example.com/articles/post", headers=headers)
+    assert prov.rsl_license_urls == [
+        "https://example.com/rsl/article.xml",
+        "https://example.com/rsl/header.xml",
+    ]
+    assert "https://creativecommons.org/licenses/by/4.0/" in prov.license_urls
+    assert "https://example.com/legal/terms" in prov.license_urls
+    assert "https://creativecommons.org/licenses/by/4.0/" not in prov.rsl_license_urls
+
+    links = extract_rsl_links(html, headers, base_url="https://example.com/articles/post")
+    assert links == [
+        ("https://example.com/rsl/article.xml", "html_link"),
+        ("https://example.com/rsl/header.xml", "http_link_header"),
+    ]
+
+
+def test_parse_rsl_xml_valid_matching_payments_and_safety_guards():
+    from app.ai_policy import parse_rsl_xml
+
+    rsl_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rsl xmlns="https://rslstandard.org/rsl">
+      <content url="/articles/*" server="https://rsl.example.com">
+        <license>
+          <permits type="usage">search, ai-input</permits>
+          <prohibits type="usage">ai-train</prohibits>
+          <prohibits type="user">commercial</prohibits>
+          <payment type="attribution">
+            <standard>https://creativecommons.org/licenses/by/4.0/</standard>
+          </payment>
+          <payment type="crawl">
+            <amount currency="USD">0.01</amount>
+          </payment>
+        </license>
+      </content>
+      <content url="/private/*">
+        <license>
+          <prohibits type="usage">all</prohibits>
+        </license>
+      </content>
+    </rsl>
+    """
+    doc = parse_rsl_xml(
+        rsl_xml,
+        "https://example.com/articles/geo-audit",
+        "https://example.com/.well-known/rsl.xml",
+        source="well_known",
+    )
+    assert doc.found is True
+    assert doc.valid is True
+    assert doc.error is None
+    assert doc.matched_rule_count == 1
+    assert len(doc.content_rules) == 2
+    assert doc.content_rules[0].matched is True
+    assert doc.content_rules[0].server == "https://rsl.example.com"
+    assert doc.content_rules[1].matched is False
+    assert doc.permits == {"usage": ["search", "ai-input"]}
+    assert doc.prohibits == {"usage": ["ai-train"], "user": ["commercial"]}
+    assert len(doc.payments) == 2
+    assert doc.payments[0].type == "attribution"
+    assert doc.payments[0].standard == "https://creativecommons.org/licenses/by/4.0/"
+    assert doc.payments[1].type == "crawl"
+    assert doc.payments[1].amount == "0.01"
+    assert doc.payments[1].currency == "USD"
+
+    # XXE / DOCTYPE declaration is rejected before parsing
+    xxe_xml = (
+        '<?xml version="1.0"?>'
+        '<!DOCTYPE rsl [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+        '<rsl><content url="/"><license><permits type="usage">&xxe;</permits></license></content></rsl>'
+    )
+    xxe_doc = parse_rsl_xml(xxe_xml, "https://example.com/", "https://example.com/rsl.xml", source="robots_txt")
+    assert xxe_doc.valid is False
+    assert xxe_doc.error is not None and "DOCTYPE" in xxe_doc.error
+
+    # Malformed XML is rejected cleanly
+    bad_doc = parse_rsl_xml("<rsl><content>", "https://example.com/", "https://example.com/rsl.xml", source="html_link")
+    assert bad_doc.valid is False
+    assert bad_doc.error is not None and "Malformed" in bad_doc.error
+
+    # Oversized XML is rejected cleanly
+    oversized = parse_rsl_xml(
+        "<rsl>" + ("x" * 200) + "</rsl>",
+        "https://example.com/",
+        "https://example.com/rsl.xml",
+        source="well_known",
+        max_bytes=50,
+    )
+    assert oversized.valid is False
+    assert oversized.error is not None and "size limit" in oversized.error
+
+    # Wrong root element is rejected cleanly
+    wrong_root = parse_rsl_xml(
+        "<urlset><url><loc>https://example.com/</loc></url></urlset>",
+        "https://example.com/",
+        "https://example.com/rsl.xml",
+        source="well_known",
+    )
+    assert wrong_root.valid is False
+    assert wrong_root.error is not None and "Unexpected root" in wrong_root.error
+
+
+def test_rsl_cross_layer_conflicts_and_missing_well_known_behavior():
+    from app.ai_policy import parse_ai_txt, parse_rsl_xml
+    from app.models import RSLDocumentReport
+
+    # 1. Missing /.well-known/rsl.xml (404) is NOT a failure or policy declaration
+    missing_wk = RSLDocumentReport(
+        url="https://example.com/.well-known/rsl.xml",
+        source="well_known",
+        found=False,
+        valid=False,
+        error="HTTP 404",
+    )
+    clean_report = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={},
+        html="",
+        robots_text=None,
+        robots_report=_make_robots_report(found=False),
+        tdmrep_file=_missing_tdmrep(),
+        rsl_documents=[missing_wk],
+    )
+    assert clean_report.passed is True
+    assert clean_report.has_policy_declarations is False
+    assert clean_report.rsl_discovered_urls == []
+    assert clean_report.rsl_documents == []
+
+    # 2. Unreachable declared RSL link records validation issue and fails passed
+    broken_declared = RSLDocumentReport(
+        url="https://example.com/rsl/broken.xml",
+        source="html_link",
+        found=False,
+        valid=False,
+        error="HTTP 404",
+    )
+    broken_report = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={},
+        html="",
+        robots_text=None,
+        robots_report=_make_robots_report(found=False),
+        tdmrep_file=_missing_tdmrep(),
+        rsl_documents=[broken_declared],
+    )
+    assert broken_report.passed is False
+    assert broken_report.rsl_discovered_urls == ["https://example.com/rsl/broken.xml"]
+    assert any(f.code == "ai_policy_invalid_rsl" for f in broken_report.findings)
+
+    # 3. Cross-layer conflicts: RSL prohibits ai-train while robots.txt, Content-Usage,
+    # Content-Signal, ai.txt, and W3C TDM allow/do not reserve training
+    rsl_prohibit_train = parse_rsl_xml(
+        '<rsl><content url="/"><license><prohibits type="usage">ai-train</prohibits></license></content></rsl>',
+        "https://example.com/docs",
+        "https://example.com/.well-known/rsl.xml",
+        source="well_known",
+    )
+    ai_txt_allow = parse_ai_txt("User-agent: *\nTraining: allow\n", "https://example.com/docs", "https://example.com/ai.txt")
+    conflict_report = build_ai_policy_report(
+        final_url="https://example.com/docs",
+        response_headers={
+            "Content-Usage": "tdm=y",
+            "Content-Signal": "ai-train=yes",
+            "TDM-Reservation": "0",
+        },
+        html="",
+        robots_text="User-agent: *\nAllow: /\n",
+        robots_report=_make_robots_report(found=True),
+        tdmrep_file=_missing_tdmrep(),
+        ai_txt_file=ai_txt_allow,
+        rsl_documents=[rsl_prohibit_train],
+    )
+    assert conflict_report.passed is False
+    assert conflict_report.has_policy_declarations is True
+    assert conflict_report.rsl_prohibits == {"usage": ["ai-train"]}
+    conflict_layer_pairs = {tuple(c.layers) for c in conflict_report.conflicts}
+    assert ("robots.txt", "rsl") in conflict_layer_pairs
+    assert ("content_usage:http_header", "rsl") in conflict_layer_pairs
+    assert ("content_signal:http_header", "rsl") in conflict_layer_pairs
+    assert ("ai.txt", "rsl") in conflict_layer_pairs
+    assert ("tdm", "rsl") in conflict_layer_pairs
+
+    by_agent = {p.agent: p for p in conflict_report.effective_policies}
+    assert by_agent["GPTBot"].ai_train == "blocked"
+    assert "rsl" in by_agent["GPTBot"].sources
+
+
+def test_run_audit_discovers_rsl_across_all_channels_on_html_and_non_html_paths(monkeypatch):
+    from app import auditor
+    from app.auditor import run_audit
+
+    rsl_robots_xml = (
+        '<rsl xmlns="https://rslstandard.org/rsl">'
+        '<content url="/"><license>'
+        '<permits type="usage">search</permits>'
+        '<prohibits type="usage">ai-train</prohibits>'
+        '<payment type="attribution"><standard>https://creativecommons.org/licenses/by/4.0/</standard></payment>'
+        '</license></content></rsl>'
+    )
+    rsl_html_xml = (
+        '<rsl><content url="/docs/*"><license>'
+        '<permits type="usage">ai-input</permits>'
+        '</license></content></rsl>'
+    )
+    rsl_header_xml = (
+        '<rsl><content url="/data.json"><license>'
+        '<prohibits type="usage">ai-all</prohibits>'
+        '</license></content></rsl>'
+    )
+
+    page_html = (
+        '<html lang="en"><head>'
+        '<title>RSL Test</title>'
+        '<link rel="canonical" href="https://example.com/docs/guide" />'
+        '<link rel="license" type="application/rsl+xml" href="/rsl/page.xml" />'
+        '</head><body><main><h1>RSL Test</h1><p>Content with RSL.</p></main></body></html>'
+    )
+
+    validated_urls: list[str] = []
+
+    async def track_validate_url(url: str) -> None:
+        validated_urls.append(url)
+        if "127.0.0.1" in url:
+            raise ValueError("Blocked private address")
+
+    async def fake_render(url: str) -> str:
+        return page_html
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://example.com/docs/guide":
+            return httpx.Response(
+                200,
+                text=page_html,
+                headers={"Content-Type": "text/html; charset=utf-8", "Content-Usage": "search=y, tdm=n"},
+            )
+        if url == "https://example.com/data.json":
+            return httpx.Response(
+                200,
+                text='{"hello": "world"}',
+                headers={
+                    "Content-Type": "application/json",
+                    "Link": '</rsl/header.xml>; rel="license"; type="application/rsl+xml"',
+                },
+            )
+        if url == "https://example.com/robots.txt":
+            return httpx.Response(
+                200,
+                text=(
+                    "License: https://example.com/rsl/robots.xml\n"
+                    "User-agent: *\n"
+                    "Allow: /\n"
+                ),
+            )
+        if url == "https://example.com/rsl/robots.xml":
+            return httpx.Response(200, text=rsl_robots_xml, headers={"Content-Type": "application/rsl+xml"})
+        if url == "https://example.com/rsl/page.xml":
+            return httpx.Response(200, text=rsl_html_xml, headers={"Content-Type": "application/rsl+xml"})
+        if url == "https://example.com/rsl/header.xml":
+            return httpx.Response(200, text=rsl_header_xml, headers={"Content-Type": "application/rsl+xml"})
+        return httpx.Response(404, text="Not Found")
+
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auditor, "validate_public_url", track_validate_url)
+    monkeypatch.setattr(auditor, "render_html", fake_render)
+    monkeypatch.setattr(auditor.httpx, "AsyncClient", patched_async_client)
+
+    # HTML path
+    html_report = asyncio.run(run_audit("https://example.com/docs/guide"))
+    assert html_report.robots.licenses == ["https://example.com/rsl/robots.xml"]
+    assert html_report.provenance.rsl_license_urls == ["https://example.com/rsl/page.xml"]
+    assert html_report.ai_policy.malformed_content_usage == []
+    assert html_report.ai_policy.rsl_discovered_urls == [
+        "https://example.com/rsl/robots.xml",
+        "https://example.com/rsl/page.xml",
+    ]
+    assert html_report.ai_policy.rsl_permits == {"usage": ["search", "ai-input"]}
+    assert html_report.ai_policy.rsl_prohibits == {"usage": ["ai-train"]}
+    assert len(html_report.ai_policy.rsl_payments) == 1
+    assert html_report.ai_policy.rsl_payments[0].type == "attribution"
+    assert "https://example.com/.well-known/rsl.xml" in validated_urls
+    assert "https://example.com/rsl/robots.xml" in validated_urls
+    assert "https://example.com/rsl/page.xml" in validated_urls
+
+    # Non-HTML path
+    non_html_report = asyncio.run(run_audit("https://example.com/data.json"))
+    assert non_html_report.provenance.rsl_license_urls == ["https://example.com/rsl/header.xml"]
+    assert non_html_report.ai_policy.rsl_discovered_urls == [
+        "https://example.com/rsl/robots.xml",
+        "https://example.com/rsl/header.xml",
+    ]
+    assert "ai-all" in non_html_report.ai_policy.rsl_prohibits.get("usage", [])
+    assert "https://example.com/rsl/header.xml" in validated_urls
+
+
+
 
 
 

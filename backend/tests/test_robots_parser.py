@@ -291,3 +291,36 @@ def test_robots_over_512_kib_truncates_consistently():
     assert res.matched_rule == "Allow: /docs/"
     assert res.matched_group == "*"
 
+
+def test_license_directive_extraction_preserves_rfc9309_groups():
+    robots_txt = (
+        "License: https://example.com/rsl/site.xml\n"
+        "Sitemap: https://example.com/sitemap.xml\n"
+        "User-agent: GPTBot\n"
+        "License: /rsl/ai.xml # inline comment\n"
+        "User-agent: ClaudeBot\n"
+        "Crawl-delay: 3\n"
+        "Disallow: /private/\n"
+        "Allow: /private/public/\n"
+        "License:   \n"
+    )
+    parser = RobotsTxtParser(robots_txt)
+
+    assert parser.licenses == [
+        "https://example.com/rsl/site.xml",
+        "/rsl/ai.xml",
+    ]
+    assert parser.sitemaps == ["https://example.com/sitemap.xml"]
+
+    # License between consecutive User-agent lines must not split the group
+    gpt_private = parser.evaluate("GPTBot", "https://example.com/private/doc")
+    assert gpt_private.allowed is False
+    assert gpt_private.matched_group == "GPTBot"
+    assert gpt_private.crawl_delay == 3.0
+
+    claude_public = parser.evaluate("ClaudeBot", "https://example.com/private/public/doc")
+    assert claude_public.allowed is True
+    assert claude_public.matched_group == "ClaudeBot"
+    assert claude_public.crawl_delay == 3.0
+
+

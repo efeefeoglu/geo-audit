@@ -18,6 +18,7 @@ from playwright.async_api import async_playwright
 from .agent_discovery import check_agent_discovery
 from .ai_policy import (
     AI_AGENT_CATEGORIES,
+    _normalize_policy_url,
     build_ai_policy_report,
     is_blocking_max_snippet,
     is_expired_unavailable_after,
@@ -26,6 +27,7 @@ from .ai_policy import (
     parse_content_signals_from_robots,
     parse_content_usage_from_headers,
     parse_content_usage_from_robots,
+    parse_rsl_xml,
     parse_tdm_from_headers,
     parse_tdm_from_html,
     parse_tdmrep_json,
@@ -98,6 +100,8 @@ from .models import (
     MarkdownParityReport,
     PageDirective,
     ProvenanceReport,
+    RSLDiscoverySource,
+    RSLDocumentReport,
     RedirectHop,
     RobotsReport,
     SchemaReport,
@@ -111,6 +115,7 @@ from .models import (
 from .provenance import (
     analyze_provenance,
     extract_provenance,
+    extract_rsl_links,
     verify_provenance_deep,
 )
 from .render_parity import analyze_render_parity
@@ -766,6 +771,7 @@ async def _check_robots_with_text(
             )
         agents = _attach_live_probe_status(agents, crawler_probes)
         sitemaps = [entry.strip() for entry in parser.sitemaps if entry and entry.strip()]
+        licenses = [entry.strip() for entry in parser.licenses if entry and entry.strip()]
         crawl_delays = parser.crawl_delays
         findings: list[ValidationFinding] = []
         if truncated:
@@ -822,6 +828,7 @@ async def _check_robots_with_text(
                 tdm_reservation=tdm_reservation,
                 tdm_policy_url=tdm_policy_url,
                 sitemaps=sitemaps,
+                licenses=licenses,
                 redirect_count=len(redirect_hops),
                 redirect_hops=redirect_hops,
                 waf_detected=waf_detected,
@@ -1616,6 +1623,128 @@ async def fetch_ai_txt_file(
             error="ai.txt exceeded max_response_bytes",
         )
     return parse_ai_txt(text, final_url, final_ai_txt_url)
+
+
+async def fetch_rsl_file(
+    client: httpx.AsyncClient,
+    rsl_url: str,
+    final_url: str,
+    *,
+    source: RSLDiscoverySource,
+) -> RSLDocumentReport:
+    """Fetch and safely parse an RSL 1.0 XML policy document with SSRF and size guards."""
+    try:
+        await validate_public_url(rsl_url)
+        response, text, byte_length, truncated = await _get_text(
+            client,
+            rsl_url,
+            validate_redirects=True,
+        )
+        final_rsl_url = str(response.url)
+        if final_rsl_url != rsl_url:
+            await validate_public_url(final_rsl_url)
+    except ValueError as exc:
+        return RSLDocumentReport(url=rsl_url, source=source, found=False, valid=False, error=str(exc))
+    except httpx.HTTPStatusError as exc:
+        return RSLDocumentReport(
+            url=rsl_url,
+            source=source,
+            found=False,
+            valid=False,
+            error=f"HTTP {exc.response.status_code}",
+        )
+    except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+        return RSLDocumentReport(
+            url=rsl_url,
+            source=source,
+            found=False,
+            valid=False,
+            error=str(exc) or "Request timed out",
+        )
+
+    if truncated or byte_length > settings.max_rsl_bytes:
+        return RSLDocumentReport(
+            url=final_rsl_url,
+            source=source,
+            found=True,
+            valid=False,
+            error=f"RSL XML exceeded maximum size limit ({settings.max_rsl_bytes} bytes)",
+        )
+    return parse_rsl_xml(
+        text,
+        final_url,
+        final_rsl_url,
+        source=source,
+        max_bytes=settings.max_rsl_bytes,
+    )
+
+
+async def fetch_rsl_well_known(
+    client: httpx.AsyncClient,
+    root: str,
+    final_url: str,
+) -> RSLDocumentReport:
+    """Probe /.well-known/rsl.xml on the target origin."""
+    rsl_url = urljoin(root, ".well-known/rsl.xml")
+    return await fetch_rsl_file(client, rsl_url, final_url, source="well_known")
+
+
+async def fetch_discovered_rsl_policies(
+    client: httpx.AsyncClient,
+    *,
+    root: str,
+    final_url: str,
+    robots_text: str | None,
+    robots_report: RobotsReport | None,
+    page_rsl_links: list[tuple[str, Literal["html_link", "http_link_header"]]],
+    well_known_rsl: RSLDocumentReport,
+) -> list[RSLDocumentReport]:
+    """Discover RSL URLs from robots.txt, HTML links, and HTTP Link headers and fetch bounded policies."""
+    discovered: list[tuple[str, RSLDiscoverySource]] = []
+    seen_urls: set[str] = set()
+
+    raw_robots_licenses: list[str] = []
+    if robots_report is not None and robots_report.licenses:
+        raw_robots_licenses.extend(robots_report.licenses)
+    elif robots_text:
+        raw_robots_licenses.extend(RobotsTxtParser(robots_text).licenses)
+
+    for raw_license in raw_robots_licenses:
+        resolved = _normalize_policy_url(raw_license, base_url=root)
+        if resolved and resolved not in seen_urls:
+            seen_urls.add(resolved)
+            discovered.append((resolved, "robots_txt"))
+
+    for link_url, link_source in page_rsl_links:
+        if link_url not in seen_urls:
+            seen_urls.add(link_url)
+            discovered.append((link_url, link_source))
+
+    well_known_url = urljoin(root, ".well-known/rsl.xml")
+    documents: list[RSLDocumentReport] = []
+    well_known_reused = False
+    to_fetch: list[tuple[str, RSLDiscoverySource]] = []
+
+    for rsl_url, source in discovered[: settings.max_rsl_documents]:
+        if rsl_url == well_known_url or rsl_url == well_known_rsl.url:
+            well_known_reused = True
+            documents.append(well_known_rsl.model_copy(update={"source": source}))
+        else:
+            to_fetch.append((rsl_url, source))
+
+    if to_fetch:
+        fetched = await asyncio.gather(
+            *(
+                fetch_rsl_file(client, rsl_url, final_url, source=source)
+                for rsl_url, source in to_fetch
+            )
+        )
+        documents.extend(fetched)
+
+    if not well_known_reused:
+        documents.append(well_known_rsl)
+
+    return documents
 
 
 async def verify_tdm_policy_url(
@@ -2459,8 +2588,10 @@ async def run_audit(
                 f"Target URL returned non-HTML Content-Type '{media_label}'; "
                 "HTML provenance extraction was skipped."
             )
+            non_html_rsl_links = extract_rsl_links("", raw_response.headers, base_url=final_url)
             provenance_report = ProvenanceReport(
                 passed=False,
+                rsl_license_urls=[link_url for link_url, _ in non_html_rsl_links],
                 issues=[non_html_provenance_msg],
                 findings=[
                     ValidationFinding(
@@ -2475,6 +2606,7 @@ async def run_audit(
             robots_discovery_llms_task = _robots_discovery_and_llms()
             tdmrep_task = fetch_tdmrep_file(client, root, final_url)
             ai_txt_task = fetch_ai_txt_file(client, root, final_url)
+            rsl_well_known_task = fetch_rsl_well_known(client, root, final_url)
             agent_discovery_task = check_agent_discovery(
                 client,
                 root,
@@ -2504,6 +2636,7 @@ async def run_audit(
                 (robots, discovery, robots_text, llms_report),
                 tdmrep_file,
                 ai_txt_file,
+                rsl_well_known,
                 agent_discovery,
                 (crawler_probes, probe_parity_passed),
                 conditional_probe,
@@ -2511,6 +2644,7 @@ async def run_audit(
                 robots_discovery_llms_task,
                 tdmrep_task,
                 ai_txt_task,
+                rsl_well_known_task,
                 agent_discovery_task,
                 crawler_probes_task,
                 conditional_probe_task,
@@ -2529,6 +2663,15 @@ async def run_audit(
             if check_robots is _DEFAULT_CHECK_ROBOTS and crawler_probes:
                 robots = _apply_crawler_probes_to_robots(robots, crawler_probes)
 
+            rsl_documents = await fetch_discovered_rsl_policies(
+                client,
+                root=root,
+                final_url=final_url,
+                robots_text=robots_text,
+                robots_report=robots,
+                page_rsl_links=non_html_rsl_links,
+                well_known_rsl=rsl_well_known,
+            )
             ai_policy = build_ai_policy_report(
                 final_url=final_url,
                 response_headers=raw_response.headers,
@@ -2537,6 +2680,7 @@ async def run_audit(
                 robots_report=robots,
                 tdmrep_file=tdmrep_file,
                 ai_txt_file=ai_txt_file,
+                rsl_documents=rsl_documents,
             )
 
             if include_deep_verification:
@@ -2662,6 +2806,7 @@ async def run_audit(
         javascript_task = _javascript_with_snapshot()
         tdmrep_task = fetch_tdmrep_file(client, root, final_url)
         ai_txt_task = fetch_ai_txt_file(client, root, final_url)
+        rsl_well_known_task = fetch_rsl_well_known(client, root, final_url)
         agent_discovery_task = check_agent_discovery(
             client,
             root,
@@ -2718,6 +2863,7 @@ async def run_audit(
             (javascript, rendered_html, rendered_snapshot),
             tdmrep_file,
             ai_txt_file,
+            rsl_well_known,
             agent_discovery,
             (markdown_delivery, markdown_probe),
             (crawler_probes, probe_parity_passed),
@@ -2727,6 +2873,7 @@ async def run_audit(
             javascript_task,
             tdmrep_task,
             ai_txt_task,
+            rsl_well_known_task,
             agent_discovery_task,
             markdown_task,
             crawler_probes_task,
@@ -2746,6 +2893,16 @@ async def run_audit(
         if check_robots is _DEFAULT_CHECK_ROBOTS and crawler_probes:
             robots = _apply_crawler_probes_to_robots(robots, crawler_probes)
 
+        page_rsl_links = extract_rsl_links(raw_html, raw_response.headers, base_url=final_url)
+        rsl_documents = await fetch_discovered_rsl_policies(
+            client,
+            root=root,
+            final_url=final_url,
+            robots_text=robots_text,
+            robots_report=robots,
+            page_rsl_links=page_rsl_links,
+            well_known_rsl=rsl_well_known,
+        )
         ai_policy = build_ai_policy_report(
             final_url=final_url,
             response_headers=raw_response.headers,
@@ -2754,6 +2911,7 @@ async def run_audit(
             robots_report=robots,
             tdmrep_file=tdmrep_file,
             ai_txt_file=ai_txt_file,
+            rsl_documents=rsl_documents,
         )
 
         schema_report, provenance_report, author_profile_urls = _analyze_page_metadata_with_profiles(
